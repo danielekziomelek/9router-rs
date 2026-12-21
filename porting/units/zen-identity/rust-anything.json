@@ -1,0 +1,417 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "/tmp/bansos-zenid-src",
+  "unit": "internal/upstreams/",
+  "language": "go",
+  "kind": "ffi",
+  "crate_name": "zen-identity",
+  "exports": [
+    {
+      "name": "ZenUAJSON",
+      "file": "internal/upstreams/zen_identity_record_export.go",
+      "line": 259,
+      "params": [
+        {
+          "name": "uaEnv",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        },
+        {
+          "name": "count",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int64"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string)",
+      "prototype": "func ZenUAJSON(uaEnv string, count int64) string"
+    },
+    {
+      "name": "ZenRotationDisabledJSON",
+      "file": "internal/upstreams/zen_identity_record_export.go",
+      "line": 265,
+      "params": [
+        {
+          "name": "rotationEnv",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "boolean",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(bool)",
+      "prototype": "func ZenRotationDisabledJSON(rotationEnv string) bool"
+    },
+    {
+      "name": "ZenTimeHexJSON",
+      "file": "internal/upstreams/zen_identity_record_export.go",
+      "line": 271,
+      "params": [
+        {
+          "name": "value",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string, error)",
+      "prototype": "func ZenTimeHexJSON(value string) (string, error)"
+    },
+    {
+      "name": "ZenSessionIDJSON",
+      "file": "internal/upstreams/zen_identity_record_export.go",
+      "line": 281,
+      "params": [
+        {
+          "name": "tsMillis",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int64"
+        },
+        {
+          "name": "counter",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int64"
+        },
+        {
+          "name": "randomHexBytes",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string, error)",
+      "prototype": "func ZenSessionIDJSON(tsMillis int64, counter int64, randomHexBytes string) (string, error)"
+    },
+    {
+      "name": "ZenRequestIDJSON",
+      "file": "internal/upstreams/zen_identity_record_export.go",
+      "line": 291,
+      "params": [
+        {
+          "name": "tsMillis",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int64"
+        },
+        {
+          "name": "randomHexBytes",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string, error)",
+      "prototype": "func ZenRequestIDJSON(tsMillis int64, randomHexBytes string) (string, error)"
+    },
+    {
+      "name": "ZenIdentityFileJSON",
+      "file": "internal/upstreams/zen_identity_record_export.go",
+      "line": 309,
+      "params": [
+        {
+          "name": "identityJSON",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string, error)",
+      "prototype": "func ZenIdentityFileJSON(identityJSON string) (string, error)"
+    },
+    {
+      "name": "ZenLoadIdentityJSON",
+      "file": "internal/upstreams/zen_identity_record_export.go",
+      "line": 322,
+      "params": [
+        {
+          "name": "argsJSON",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string, error)",
+      "prototype": "func ZenLoadIdentityJSON(argsJSON string) (string, error)"
+    },
+    {
+      "name": "ZenOpencodeHeadersJSON",
+      "file": "internal/upstreams/zen_identity_record_export.go",
+      "line": 340,
+      "params": [
+        {
+          "name": "argsJSON",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string, error)",
+      "prototype": "func ZenOpencodeHeadersJSON(argsJSON string) (string, error)"
+    },
+    {
+      "name": "ZenRotateJSON",
+      "file": "internal/upstreams/zen_identity_record_export.go",
+      "line": 366,
+      "params": [
+        {
+          "name": "argsJSON",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string, error)",
+      "prototype": "func ZenRotateJSON(argsJSON string) (string, error)"
+    },
+    {
+      "name": "ZenLowerHeaderCloneJSON",
+      "file": "internal/upstreams/zen_identity_record_export.go",
+      "line": 388,
+      "params": [
+        {
+          "name": "headersJSON",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string, error)",
+      "prototype": "func ZenLowerHeaderCloneJSON(headersJSON string) (string, error)"
+    },
+    {
+      "name": "ZenSQLiteOrderKeyJSON",
+      "file": "internal/upstreams/zen_identity_record_export.go",
+      "line": 398,
+      "params": [
+        {
+          "name": "cellJSON",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string, error)",
+      "prototype": "func ZenSQLiteOrderKeyJSON(cellJSON string) (string, error)"
+    },
+    {
+      "name": "ZenQueryRowsJSON",
+      "file": "internal/upstreams/zen_identity_record_export.go",
+      "line": 417,
+      "params": [
+        {
+          "name": "argsJSON",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string, error)",
+      "prototype": "func ZenQueryRowsJSON(argsJSON string) (string, error)"
+    },
+    {
+      "name": "ZenIdentityCandidatesJSON",
+      "file": "internal/upstreams/zen_identity_record_export.go",
+      "line": 490,
+      "params": [
+        {
+          "name": "home",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        },
+        {
+          "name": "localAppData",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string)",
+      "prototype": "func ZenIdentityCandidatesJSON(home string, localAppData string) string"
+    }
+  ],
+  "classes": [],
+  "js_only": [
+    {
+      "name": "ModelDefFromJSONV",
+      "file": "internal/upstreams/clients.go",
+      "line": 117,
+      "reason": "catalog unit"
+    },
+    {
+      "name": "BuildUpstreams",
+      "file": "internal/upstreams/clients.go",
+      "line": 172,
+      "reason": "wiring"
+    },
+    {
+      "name": "SeededModels",
+      "file": "internal/upstreams/clients.go",
+      "line": 190,
+      "reason": "catalog unit"
+    },
+    {
+      "name": "PickSmartDefault",
+      "file": "internal/upstreams/clients.go",
+      "line": 200,
+      "reason": "later unit"
+    },
+    {
+      "name": "ZenRotationDisabled",
+      "file": "internal/upstreams/clients.go",
+      "line": 1205,
+      "reason": "recorded via ZenRotationDisabledJSON"
+    },
+    {
+      "name": "ZenFingerprintVariant",
+      "file": "internal/upstreams/clients.go",
+      "line": 2197,
+      "reason": "recorded via ZenRotateJSON state"
+    },
+    {
+      "name": "RotateZenFingerprint",
+      "file": "internal/upstreams/clients.go",
+      "line": 2223,
+      "reason": "recorded via ZenRotateJSON"
+    },
+    {
+      "name": "MakeModelDef",
+      "file": "internal/upstreams/upstreams.go",
+      "line": 178,
+      "reason": "catalog unit"
+    },
+    {
+      "name": "IsFreeKiloModel",
+      "file": "internal/upstreams/upstreams.go",
+      "line": 207,
+      "reason": "Kilo lane"
+    },
+    {
+      "name": "IsChatKiloModel",
+      "file": "internal/upstreams/upstreams.go",
+      "line": 229,
+      "reason": "Kilo lane"
+    },
+    {
+      "name": "KiloModel",
+      "file": "internal/upstreams/upstreams.go",
+      "line": 247,
+      "reason": "Kilo lane"
+    },
+    {
+      "name": "IsFreeLlm7Model",
+      "file": "internal/upstreams/upstreams.go",
+      "line": 331,
+      "reason": "out of scope"
+    },
+    {
+      "name": "CompareModelsByCapacity",
+      "file": "internal/upstreams/upstreams.go",
+      "line": 360,
+      "reason": "later unit"
+    },
+    {
+      "name": "PickSmartDefaultModel",
+      "file": "internal/upstreams/upstreams.go",
+      "line": 386,
+      "reason": "later unit"
+    },
+    {
+      "name": "ZenEntryIsFree",
+      "file": "internal/upstreams/upstreams.go",
+      "line": 453,
+      "reason": "catalog unit"
+    },
+    {
+      "name": "ZenModelFromIndex",
+      "file": "internal/upstreams/upstreams.go",
+      "line": 496,
+      "reason": "catalog unit"
+    }
+  ]
+}

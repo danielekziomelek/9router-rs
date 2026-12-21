@@ -1,0 +1,103 @@
+{"fn": "ZenUAJSON", "args": ["", 0]}
+{"fn": "ZenUAJSON", "args": ["", 1]}
+{"fn": "ZenUAJSON", "args": ["", 2]}
+{"fn": "ZenUAJSON", "args": ["", 3]}
+{"fn": "ZenUAJSON", "args": ["", 4]}
+{"fn": "ZenUAJSON", "args": ["", 7]}
+{"fn": "ZenUAJSON", "args": ["latest/2.6.4/cli", 0]}
+{"fn": "ZenUAJSON", "args": ["latest/2.6.4/cli", 1]}
+{"fn": "ZenUAJSON", "args": ["latest/2.6.4/cli", 2]}
+{"fn": "ZenUAJSON", "args": ["latest/2.6.4/cli", 3]}
+{"fn": "ZenUAJSON", "args": ["latest/2.6.4/cli", 4]}
+{"fn": "ZenUAJSON", "args": ["latest/2.6.4/cli", 7]}
+{"fn": "ZenUAJSON", "args": ["opencode/latest/9.9.9/cli", 0]}
+{"fn": "ZenUAJSON", "args": ["opencode/latest/9.9.9/cli", 1]}
+{"fn": "ZenUAJSON", "args": ["opencode/latest/9.9.9/cli", 2]}
+{"fn": "ZenUAJSON", "args": ["opencode/latest/9.9.9/cli", 3]}
+{"fn": "ZenUAJSON", "args": ["opencode/latest/9.9.9/cli", 4]}
+{"fn": "ZenUAJSON", "args": ["opencode/latest/9.9.9/cli", 7]}
+{"fn": "ZenUAJSON", "args": ["  local/1.0/cli  ", 0]}
+{"fn": "ZenUAJSON", "args": ["  local/1.0/cli  ", 1]}
+{"fn": "ZenUAJSON", "args": ["  local/1.0/cli  ", 2]}
+{"fn": "ZenUAJSON", "args": ["  local/1.0/cli  ", 3]}
+{"fn": "ZenUAJSON", "args": ["  local/1.0/cli  ", 4]}
+{"fn": "ZenUAJSON", "args": ["  local/1.0/cli  ", 7]}
+{"fn": "ZenUAJSON", "args": ["opencode/", 0]}
+{"fn": "ZenUAJSON", "args": ["opencode/", 1]}
+{"fn": "ZenUAJSON", "args": ["opencode/", 2]}
+{"fn": "ZenUAJSON", "args": ["opencode/", 3]}
+{"fn": "ZenUAJSON", "args": ["opencode/", 4]}
+{"fn": "ZenUAJSON", "args": ["opencode/", 7]}
+{"fn": "ZenUAJSON", "args": ["", -1]}
+{"fn": "ZenRotationDisabledJSON", "args": ["off"]}
+{"fn": "ZenRotationDisabledJSON", "args": ["OFF"]}
+{"fn": "ZenRotationDisabledJSON", "args": [" Off "]}
+{"fn": "ZenRotationDisabledJSON", "args": [""]}
+{"fn": "ZenRotationDisabledJSON", "args": ["false"]}
+{"fn": "ZenRotationDisabledJSON", "args": ["disabled"]}
+{"fn": "ZenRotationDisabledJSON", "args": ["on"]}
+{"fn": "ZenRotationDisabledJSON", "args": ["offf"]}
+{"fn": "ZenTimeHexJSON", "args": ["0"]}
+{"fn": "ZenTimeHexJSON", "args": ["1"]}
+{"fn": "ZenTimeHexJSON", "args": ["255"]}
+{"fn": "ZenTimeHexJSON", "args": ["4096"]}
+{"fn": "ZenTimeHexJSON", "args": ["281474976710655"]}
+{"fn": "ZenTimeHexJSON", "args": ["281474976710656"]}
+{"fn": "ZenTimeHexJSON", "args": ["18446744073709551615"]}
+{"fn": "ZenTimeHexJSON", "args": ["abc"]}
+{"fn": "ZenTimeHexJSON", "args": ["-1"]}
+{"fn": "ZenTimeHexJSON", "args": [""]}
+{"fn": "ZenSessionIDJSON", "args": [1767225600000, 1, "000102030405060708090a0b0c0d"]}
+{"fn": "ZenSessionIDJSON", "args": [1767225600000, 2, "ffffffffffffffffffffffffffff"]}
+{"fn": "ZenSessionIDJSON", "args": [0, 0, "0000000000000000000000000000"]}
+{"fn": "ZenSessionIDJSON", "args": [1767225600000, 1, "xyz"]}
+{"fn": "ZenRequestIDJSON", "args": [1767225600000, "000102030405060708090a0b0c0d"]}
+{"fn": "ZenRequestIDJSON", "args": [0, "3d3d3d3d3d3d3d3d3d3d3d3d3d3d"]}
+{"fn": "ZenIdentityFileJSON", "args": ["{\"session\":\"ses_a\",\"project\":\"proj_a\"}"]}
+{"fn": "ZenIdentityFileJSON", "args": ["{\"session\":\"ses_a\",\"project\":\"proj_a\",\"parent\":\"ses_p\",\"rotated\":true,\"supersedes\":\"ses_old\"}"]}
+{"fn": "ZenIdentityFileJSON", "args": ["{\"session\":\"<ses>&\",\"project\":\"p<>&\"}"]}
+{"fn": "ZenIdentityFileJSON", "args": ["{}"]}
+{"fn": "ZenIdentityFileJSON", "args": ["{\"session\":5,\"project\":\"p\"}"]}
+{"fn": "ZenIdentityFileJSON", "args": ["not json"]}
+{"fn": "ZenLoadIdentityJSON", "args": ["{\"file\":null,\"localDB\":\"\",\"cached\":null,\"cacheAgeMs\":0,\"burned\":\"\",\"rotationCount\":0,\"uaEnv\":\"\",\"rotationEnv\":\"\"}"]}
+{"fn": "ZenLoadIdentityJSON", "args": ["{\"file\":\"{\\n  \\\"session\\\": \\\"ses_file\\\",\\n  \\\"project\\\": \\\"proj_file\\\"\\n}\",\"localDB\":\"\",\"cached\":null,\"cacheAgeMs\":0,\"burned\":\"\",\"rotationCount\":0,\"uaEnv\":\"\",\"rotationEnv\":\"\"}"]}
+{"fn": "ZenLoadIdentityJSON", "args": ["{\"file\":\"{\\n  \\\"session\\\": \\\"ses_file\\\",\\n  \\\"project\\\": \\\"proj_file\\\"\\n}\",\"localDB\":\"both\",\"cached\":null,\"cacheAgeMs\":0,\"burned\":\"\",\"rotationCount\":0,\"uaEnv\":\"\",\"rotationEnv\":\"\"}"]}
+{"fn": "ZenLoadIdentityJSON", "args": ["{\"file\":null,\"localDB\":\"legacy\",\"cached\":null,\"cacheAgeMs\":0,\"burned\":\"\",\"rotationCount\":0,\"uaEnv\":\"\",\"rotationEnv\":\"\"}"]}
+{"fn": "ZenLoadIdentityJSON", "args": ["{\"file\":\"{\\n  \\\"session\\\": \\\"ses_rotated\\\",\\n  \\\"project\\\": \\\"proj_rotated\\\",\\n  \\\"parent\\\": \\\"ses_parent_rotated\\\",\\n  \\\"rotated\\\": true,\\n  \\\"supersedes\\\": \\\"ses_new\\\"\\n}\",\"localDB\":\"both\",\"cached\":null,\"cacheAgeMs\":0,\"burned\":\"\",\"rotationCount\":0,\"uaEnv\":\"\",\"rotationEnv\":\"\"}"]}
+{"fn": "ZenLoadIdentityJSON", "args": ["{\"file\":\"{\\n  \\\"session\\\": \\\"ses_rotated\\\",\\n  \\\"project\\\": \\\"proj_rotated\\\",\\n  \\\"parent\\\": \\\"ses_parent_rotated\\\",\\n  \\\"rotated\\\": true,\\n  \\\"supersedes\\\": \\\"ses_other\\\"\\n}\",\"localDB\":\"both\",\"cached\":null,\"cacheAgeMs\":0,\"burned\":\"\",\"rotationCount\":0,\"uaEnv\":\"\",\"rotationEnv\":\"\"}"]}
+{"fn": "ZenLoadIdentityJSON", "args": ["{\"file\":\"{bad json\",\"localDB\":\"both\",\"cached\":null,\"cacheAgeMs\":0,\"burned\":\"\",\"rotationCount\":0,\"uaEnv\":\"\",\"rotationEnv\":\"\"}"]}
+{"fn": "ZenLoadIdentityJSON", "args": ["{\"file\":\"{\\n  \\\"session\\\": \\\"\\\",\\n  \\\"project\\\": \\\"p\\\"\\n}\",\"localDB\":\"\",\"cached\":null,\"cacheAgeMs\":0,\"burned\":\"\",\"rotationCount\":0,\"uaEnv\":\"\",\"rotationEnv\":\"\"}"]}
+{"fn": "ZenLoadIdentityJSON", "args": ["{\"file\":\"{\\n  \\\"session\\\": \\\"ses_file\\\",\\n  \\\"project\\\": \\\"proj_file\\\"\\n}\",\"localDB\":\"\",\"cached\":{\"session\":\"ses_cached\",\"project\":\"proj_cached\",\"supersedes\":\"ses_burned_x\"},\"cacheAgeMs\":1000,\"burned\":\"\",\"rotationCount\":0,\"uaEnv\":\"\",\"rotationEnv\":\"\"}"]}
+{"fn": "ZenLoadIdentityJSON", "args": ["{\"file\":\"{\\n  \\\"session\\\": \\\"ses_file\\\",\\n  \\\"project\\\": \\\"proj_file\\\"\\n}\",\"localDB\":\"\",\"cached\":{\"session\":\"ses_cached\",\"project\":\"proj_cached\"},\"cacheAgeMs\":60000,\"burned\":\"\",\"rotationCount\":0,\"uaEnv\":\"\",\"rotationEnv\":\"\"}"]}
+{"fn": "ZenLoadIdentityJSON", "args": ["{\"file\":null,\"localDB\":\"\",\"cached\":{\"session\":\"ses_cached\",\"project\":\"proj_cached\"},\"cacheAgeMs\":29999,\"burned\":\"\",\"rotationCount\":0,\"uaEnv\":\"\",\"rotationEnv\":\"\"}"]}
+{"fn": "ZenLoadIdentityJSON", "args": ["not json"]}
+{"fn": "ZenOpencodeHeadersJSON", "args": ["{\"state\":{\"file\":\"{\\n  \\\"session\\\": \\\"ses_file\\\",\\n  \\\"project\\\": \\\"proj_file\\\"\\n}\",\"localDB\":\"\",\"cached\":null,\"cacheAgeMs\":0,\"burned\":\"\",\"rotationCount\":0,\"uaEnv\":\"\",\"rotationEnv\":\"\"},\"caller\":null,\"withRequestHeader\":false}"]}
+{"fn": "ZenOpencodeHeadersJSON", "args": ["{\"state\":{\"file\":\"{\\n  \\\"session\\\": \\\"ses_file\\\",\\n  \\\"project\\\": \\\"proj_file\\\"\\n}\",\"localDB\":\"\",\"cached\":null,\"cacheAgeMs\":0,\"burned\":\"\",\"rotationCount\":0,\"uaEnv\":\"\",\"rotationEnv\":\"\"},\"caller\":null,\"withRequestHeader\":true}"]}
+{"fn": "ZenOpencodeHeadersJSON", "args": ["{\"state\":{\"file\":\"{\\n  \\\"session\\\": \\\"ses_file\\\",\\n  \\\"project\\\": \\\"proj_file\\\"\\n}\",\"localDB\":\"\",\"cached\":null,\"cacheAgeMs\":0,\"burned\":\"\",\"rotationCount\":0,\"uaEnv\":\"\",\"rotationEnv\":\"\"},\"caller\":{\"User-Agent\":[\"opencode/latest/9.9.9/cli\"],\"X-Opencode-Session\":[\"ses_caller\"],\"X-Opencode-Project\":[\"proj_caller\"],\"X-Opencode-Parent-Session-Id\":[\"ses_parent\"],\"X-Opencode-Client\":[\"desktop\"]},\"withRequestHeader\":false}"]}
+{"fn": "ZenOpencodeHeadersJSON", "args": ["{\"state\":{\"file\":\"{\\n  \\\"session\\\": \\\"ses_file\\\",\\n  \\\"project\\\": \\\"proj_file\\\"\\n}\",\"localDB\":\"\",\"cached\":null,\"cacheAgeMs\":0,\"burned\":\"\",\"rotationCount\":0,\"uaEnv\":\"\",\"rotationEnv\":\"\"},\"caller\":{\"User-Agent\":[\"curl/8.0\"],\"X-Opencode-Session\":[\"ses_caller\"]},\"withRequestHeader\":false}"]}
+{"fn": "ZenOpencodeHeadersJSON", "args": ["{\"state\":{\"file\":\"{\\n  \\\"session\\\": \\\"ses_rot\\\",\\n  \\\"project\\\": \\\"proj_rot\\\",\\n  \\\"parent\\\": \\\"ses_par\\\",\\n  \\\"rotated\\\": true,\\n  \\\"supersedes\\\": \\\"ses_burned\\\"\\n}\",\"localDB\":\"\",\"cached\":null,\"cacheAgeMs\":0,\"burned\":\"ses_burned\",\"rotationCount\":1,\"uaEnv\":\"\",\"rotationEnv\":\"\"},\"caller\":{\"X-Opencode-Session\":[\"ses_burned\"],\"X-Opencode-Project\":[\"proj_burned\"],\"User-Agent\":[\"opencode/latest/9.9.9/cli\"]},\"withRequestHeader\":false}"]}
+{"fn": "ZenOpencodeHeadersJSON", "args": ["{\"state\":{\"file\":\"{\\n  \\\"session\\\": \\\"ses_file\\\",\\n  \\\"project\\\": \\\"proj_file\\\"\\n}\",\"localDB\":\"\",\"cached\":null,\"cacheAgeMs\":0,\"burned\":\"\",\"rotationCount\":0,\"uaEnv\":\"latest/9.9.9/cli\",\"rotationEnv\":\"\"},\"caller\":{\"User-Agent\":[\"opencode/latest/1.0/cli\"]},\"withRequestHeader\":false}"]}
+{"fn": "ZenOpencodeHeadersJSON", "args": ["{\"state\":{\"file\":null,\"localDB\":\"\",\"cached\":{\"session\":\"ses_burned\",\"project\":\"proj_b\"},\"cacheAgeMs\":1000,\"burned\":\"ses_burned\",\"rotationCount\":0,\"uaEnv\":\"\",\"rotationEnv\":\"\"},\"caller\":null,\"withRequestHeader\":false}"]}
+{"fn": "ZenOpencodeHeadersJSON", "args": ["{\"state\":{\"file\":null,\"localDB\":\"\",\"cached\":{\"session\":\"ses_burned\",\"project\":\"proj_b\"},\"cacheAgeMs\":1000,\"burned\":\"ses_burned\",\"rotationCount\":0,\"uaEnv\":\"\",\"rotationEnv\":\"off\"},\"caller\":null,\"withRequestHeader\":false}"]}
+{"fn": "ZenOpencodeHeadersJSON", "args": ["{\"state\":{\"file\":\"{\\n  \\\"session\\\": \\\"ses_file\\\",\\n  \\\"project\\\": \\\"proj_file\\\"\\n}\",\"localDB\":\"\",\"cached\":null,\"cacheAgeMs\":0,\"burned\":\"\",\"rotationCount\":0,\"uaEnv\":\"\",\"rotationEnv\":\"\"},\"caller\":{\"X-Session-Affinity\":[\"aff\"],\"X-Session-Id\":[\"sid\"],\"X-Parent-Session-Id\":[\"pid\"]},\"withRequestHeader\":false}"]}
+{"fn": "ZenRotateJSON", "args": ["{\"state\":{\"file\":\"{\\n  \\\"session\\\": \\\"ses_old\\\",\\n  \\\"project\\\": \\\"proj_old\\\"\\n}\",\"localDB\":\"\",\"cached\":null,\"cacheAgeMs\":0,\"burned\":\"\",\"rotationCount\":0,\"uaEnv\":\"\",\"rotationEnv\":\"\"},\"prev\":{\"authorization\":[\"Bearer <redacted>\"],\"content-type\":[\"application/json\"],\"x-opencode-session\":[\"ses_old\"],\"user-agent\":[\"opencode/latest/2.1.3/cli\"],\"traceparent\":[\"00-old\"]}}"]}
+{"fn": "ZenRotateJSON", "args": ["{\"state\":{\"file\":\"{\\n  \\\"session\\\": \\\"ses_old\\\",\\n  \\\"project\\\": \\\"proj_old\\\"\\n}\",\"localDB\":\"\",\"cached\":null,\"cacheAgeMs\":0,\"burned\":\"\",\"rotationCount\":3,\"uaEnv\":\"\",\"rotationEnv\":\"\"},\"prev\":{\"authorization\":[\"Bearer <redacted>\"],\"content-type\":[\"application/json\"],\"x-opencode-session\":[\"ses_old\"],\"user-agent\":[\"opencode/latest/2.1.3/cli\"],\"traceparent\":[\"00-old\"]}}"]}
+{"fn": "ZenRotateJSON", "args": ["{\"state\":{\"file\":\"{\\n  \\\"session\\\": \\\"ses_old\\\",\\n  \\\"project\\\": \\\"proj_old\\\"\\n}\",\"localDB\":\"\",\"cached\":null,\"cacheAgeMs\":0,\"burned\":\"\",\"rotationCount\":0,\"uaEnv\":\"opencode/latest/9.9.9/cli\",\"rotationEnv\":\"\"},\"prev\":{\"authorization\":[\"Bearer <redacted>\"],\"content-type\":[\"application/json\"],\"x-opencode-session\":[\"ses_old\"],\"user-agent\":[\"opencode/latest/2.1.3/cli\"],\"traceparent\":[\"00-old\"]}}"]}
+{"fn": "ZenRotateJSON", "args": ["{\"state\":{\"file\":null,\"localDB\":\"\",\"cached\":null,\"cacheAgeMs\":0,\"burned\":\"\",\"rotationCount\":0,\"uaEnv\":\"\",\"rotationEnv\":\" OFF \"},\"prev\":{\"Authorization\":[\"Bearer <redacted>\"],\"X-Opencode-Session\":[\"ses_keep\"],\"User-Agent\":[\"opencode/latest/2.1.3/cli\"]}}"]}
+{"fn": "ZenRotateJSON", "args": ["{\"state\":{\"file\":null,\"localDB\":\"\",\"cached\":null,\"cacheAgeMs\":0,\"burned\":\"\",\"rotationCount\":0,\"uaEnv\":\"\",\"rotationEnv\":\"\"},\"prev\":{}}"]}
+{"fn": "ZenLowerHeaderCloneJSON", "args": ["{\"Authorization\":[\"a\"],\"authorization\":[\"b\"],\"X-Foo\":[\"1\",\"2\"]}"]}
+{"fn": "ZenLowerHeaderCloneJSON", "args": ["{\"x-foo\":[\"1\"]}"]}
+{"fn": "ZenLowerHeaderCloneJSON", "args": ["not json"]}
+{"fn": "ZenSQLiteOrderKeyJSON", "args": ["{\"kind\":\"int\",\"int\":300}"]}
+{"fn": "ZenSQLiteOrderKeyJSON", "args": ["{\"kind\":\"float\",\"float\":1.5}"]}
+{"fn": "ZenSQLiteOrderKeyJSON", "args": ["{\"kind\":\"text\",\"text\":\"2026-01-01\"}"]}
+{"fn": "ZenSQLiteOrderKeyJSON", "args": ["{\"kind\":\"text\",\"text\":\"123.5\"}"]}
+{"fn": "ZenSQLiteOrderKeyJSON", "args": ["{\"kind\":\"null\"}"]}
+{"fn": "ZenSQLiteOrderKeyJSON", "args": ["{\"kind\":\"blob\",\"text\":\"x\"}"]}
+{"fn": "ZenQueryRowsJSON", "args": ["{\"sessionV2\":[{\"id\":{\"kind\":\"text\",\"text\":\"ses_old\"},\"project_id\":{\"kind\":\"text\",\"text\":\"p1\"},\"time_updated\":{\"kind\":\"int\",\"int\":100},\"time_created\":{\"kind\":\"int\",\"int\":100}},{\"id\":{\"kind\":\"text\",\"text\":\"ses_new\"},\"project_id\":{\"kind\":\"text\",\"text\":\"p2\"},\"time_updated\":{\"kind\":\"int\",\"int\":300},\"time_created\":{\"kind\":\"int\",\"int\":300}}],\"session\":[{\"id\":{\"kind\":\"text\",\"text\":\"ses_legacy\"},\"project_id\":{\"kind\":\"text\",\"text\":\"p3\"},\"time_updated\":{\"kind\":\"int\",\"int\":999},\"time_created\":{\"kind\":\"int\",\"int\":999}}]}"]}
+{"fn": "ZenQueryRowsJSON", "args": ["{\"sessionV2\":[],\"session\":[{\"id\":{\"kind\":\"text\",\"text\":\"ses_a\"},\"project_id\":{\"kind\":\"text\",\"text\":\"pa\"},\"time_updated\":{\"kind\":\"text\",\"text\":\"2026-01-01\"},\"time_created\":{\"kind\":\"text\",\"text\":\"2026-01-01\"}},{\"id\":{\"kind\":\"text\",\"text\":\"ses_b\"},\"project_id\":{\"kind\":\"text\",\"text\":\"pb\"},\"time_updated\":{\"kind\":\"text\",\"text\":\"2026-02-01\"},\"time_created\":{\"kind\":\"text\",\"text\":\"2026-02-01\"}}]}"]}
+{"fn": "ZenQueryRowsJSON", "args": ["{\"sessionV2\":[{\"id\":{\"kind\":\"text\",\"text\":\"\"},\"project_id\":{\"kind\":\"text\",\"text\":\"p\"},\"time_updated\":{\"kind\":\"int\",\"int\":5},\"time_created\":{\"kind\":\"int\",\"int\":5}}],\"session\":[]}"]}
+{"fn": "ZenQueryRowsJSON", "args": ["{\"sessionV2\":[],\"session\":[]}"]}
+{"fn": "ZenIdentityCandidatesJSON", "args": ["/home/jayden", ""]}
+{"fn": "ZenIdentityCandidatesJSON", "args": ["/home/jayden", "C:\\Users\\jayden\\AppData\\Local"]}
+{"fn": "ZenIdentityCandidatesJSON", "args": ["", ""]}

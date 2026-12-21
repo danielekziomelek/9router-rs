@@ -4,6 +4,18 @@
 
 ### Added
 
+- Fourth ported unit: Zen identity/headers (UA pin/pool, session and
+  request id layout, identity file + load state machine, opencode
+  header shaping, fingerprint rotation, SQLite row selection) from
+  bansos-router-go `internal/upstreams`, recorded/diffed/gated with
+  rust-anything (1648/1648 exact, fuzz 840/840 + 845/845 +
+  3530/3530), landed as `router-providers::zen_identity`. Recording
+  injected the full identity state and normalized minted values;
+  burned-session passthrough is discarded before the rotated identity
+  fills headers, UA precedence is env pin > rotated pool > caller >
+  fallback, and authorization defaults to `Bearer public`.
+
+
 - Third ported unit: Zen catalog classification (`ZenEntryIsFree`,
   `ZenModelFromIndex`, seed catalog, listing/index merge, catalog
   filter loop) from bansos-router-go `internal/upstreams`,

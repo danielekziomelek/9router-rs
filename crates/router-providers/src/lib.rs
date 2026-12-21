@@ -9,6 +9,7 @@
 
 pub mod fingerprint;
 pub mod zen_catalog;
+pub mod zen_identity;
 
 use serde::{Deserialize, Serialize};
 
