@@ -11,7 +11,10 @@ the LLM routing gateway that connects coding tools to free and paid model
 providers behind one OpenAI/Anthropic-compatible endpoint. It is ported from
 [9router-go](https://github.com/luqman-v1/9router-go), the Go implementation,
 with the original [9Router](https://github.com/decolua/9router) as the
-behavior reference where the two differ.
+behavior reference where the two differ. The Zen free and Kilo free lanes
+are ported from [bansos-router-go](https://github.com/jamesandrs/bansos-router-go)
+instead: it is device-verified against those gates, and the original
+9router-go Zen free lane does not work.
 
 This is not a line-by-line copy and it does not reuse either project's
 repository layout or configuration. The crate structure, tooling and
@@ -90,6 +93,9 @@ Architecture, porting rules, roadmap and decision records live in
 - [9router-go](https://github.com/luqman-v1/9router-go) by
   [Luqmanul Hakim](https://github.com/luqman-v1) — the Go implementation
   this port records behavior from.
+- [bansos-router-go](https://github.com/jamesandrs/bansos-router-go) —
+  the device-verified Zen/Kilo free-lane implementation this port records
+  those lanes from.
 - [rust-anything](https://github.com/erkamyaman/rust-anything) by
   [erkamyaman](https://github.com/erkamyaman) — the record/replay/gate
   tooling every ported unit must pass.

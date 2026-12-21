@@ -1,7 +1,7 @@
 # AGENTS.md
 
 9router-rs: Rust rewrite of [9Router](https://github.com/decolua/9router),
-ported from [9router-go](https://github.com/luqman-v1/9router-go). Credits
+ported from [9router-go](https://github.com/luqman-v1/9router-go), with Zen/Kilo free lanes from [bansos-router-go](https://github.com/jamesandrs/bansos-router-go) (device-verified; 9router-go Zen free does not work). Credits
 and links stay in the README; structure and config are our own.
 
 ## Non-negotiables

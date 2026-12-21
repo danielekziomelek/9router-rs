@@ -1,9 +1,17 @@
 # Porting with rust-anything
 
-Every behavior in this repository is ported from
-[9router-go](https://github.com/luqman-v1/9router-go) (with
-[9Router](https://github.com/decolua/9router) as reference where they
-differ) using [rust-anything](https://github.com/erkamyaman/rust-anything).
+Behavior is ported using
+[rust-anything](https://github.com/erkamyaman/rust-anything), from the
+source that actually works per lane:
+
+- **Zen free + Kilo free:** [bansos-router-go](https://github.com/jamesandrs/bansos-router-go)
+  — device-verified against the gates. The original
+  [9router-go](https://github.com/luqman-v1/9router-go) Zen free lane
+  does not work, so it is a secondary reference for these lanes, never
+  the recording source.
+- **Everything else:** [9router-go](https://github.com/luqman-v1/9router-go),
+  with [9Router](https://github.com/decolua/9router) as reference where
+  they differ.
 This is mandatory, not a preference: hand-written behavior without a
 recorded parity check does not land.
 
@@ -45,5 +53,6 @@ and rejected. Lanes land one at a time, each gated, each usable.
 | Bun TLS fingerprint client | spike vs Bun capture | done (pre-repo) | Local `ClientHello` capture: JA4 `t13d1713h1`, JA3 `1523504b38f0fae0d881d4b6554aac1b`, 17 ciphers / 13 extensions exact. Device A/B vs the Go lane still owed before the Zen lane ships. |
 | Workspace foundation (config, provider registry, health) | new code, no original behavior | done | `cargo test`, clippy pedantic, `doctor` + `serve`/`/healthz` smoke. |
 | Source analysis | [9router-go](https://github.com/luqman-v1/9router-go) @ `82f140b` | done | `rust-anything analyze` 6.3.0: 247,554 lines, 97 units, 17 ready / 80 caution / 0 blocked. Full plan: `porting/analyze-9router-go-2026-12-21.md`. |
-| Zen free lane | `internal/proxy`, `internal/translator`, `internal/providers` | next | — |
-| Kilo free lane | `internal/proxy`, `internal/providers` | queued | — |
+| jsonv string core (`AppendString`, `Units`, `SliceText`) | bansos-router-go `internal/jsonv` | **done** | Recorded 208 cases, diff 208/208 exact, gate passed, fuzz 316/316. Landed as `router-translator::json_string`. Rest of jsonv (`Value`/`Parse`) is unbridgeable (unexported fields) and lands as native types with its consumers. |
+| Zen free lane | bansos-router-go `internal/upstreams`, `internal/server/ordered.go` | next | — |
+| Kilo free lane | bansos-router-go `internal/upstreams` | queued | — |
