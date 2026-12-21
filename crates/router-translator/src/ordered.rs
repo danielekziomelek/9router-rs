@@ -172,6 +172,7 @@ pub fn ordered_marshal_with_order(body: &[(String, Value)], order: &[String]) ->
             .iter()
             .find(|(k, _)| k == key)
             .map(|(_, v)| *v)
+            // INFALLIBLE: key was collected from these same entries
             .expect("key from entries");
         append_ordered(&mut dst, value);
     }
@@ -296,7 +297,10 @@ mod tests {
     }
 
     fn text(bytes: Vec<u8>) -> String {
-        String::from_utf8(bytes).expect("valid utf8")
+        String::from_utf8(bytes).expect(
+            // INFALLIBLE: ordered marshal of a parsed body cannot fail
+            "valid utf8",
+        )
     }
 
     #[test]

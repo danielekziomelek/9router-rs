@@ -4,6 +4,14 @@
 
 ### Added
 
+- Sixth ported unit: Zen executor cores (max-token clamp,
+  retry-after parsing, client error mapping, attempt build, catalog
+  fetch classification) from bansos-router-go, recorded/diffed/gated
+  with rust-anything (768/768 exact, fuzz 306/306 + 303/303 +
+  1566/1566), landed as `router-providers::zen_executor` with the
+  async 429 fingerprint-rotation driver.
+
+
 - Fifth ported unit: Zen request transforms (fingerprint read+shell
   tools, `<env>` system prompt, edit to `apply_edit`, read path-key
   normalization, gated-tool restriction with `mcp__bansos__`

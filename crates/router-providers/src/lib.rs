@@ -9,6 +9,7 @@
 
 pub mod fingerprint;
 pub mod zen_catalog;
+pub mod zen_executor;
 pub mod zen_identity;
 pub mod zen_transform;
 

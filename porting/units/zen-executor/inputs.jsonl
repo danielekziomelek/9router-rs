@@ -1,0 +1,64 @@
+{"fn": "ZenClampJSON", "args": ["{\"max_tokens\":100}", 8192, true]}
+{"fn": "ZenClampJSON", "args": ["{\"max_tokens\":100}", 8192, false]}
+{"fn": "ZenClampJSON", "args": ["{\"max_tokens\":100}", 0, true]}
+{"fn": "ZenClampJSON", "args": ["{\"max_tokens\":100}", 100000, true]}
+{"fn": "ZenClampJSON", "args": ["{\"max_tokens\":100000}", 8192, true]}
+{"fn": "ZenClampJSON", "args": ["{\"max_tokens\":100000}", 8192, false]}
+{"fn": "ZenClampJSON", "args": ["{\"max_tokens\":100000}", 0, true]}
+{"fn": "ZenClampJSON", "args": ["{\"max_tokens\":100000}", 100000, true]}
+{"fn": "ZenClampJSON", "args": ["{\"max_completion_tokens\":500,\"max_tokens\":200}", 8192, true]}
+{"fn": "ZenClampJSON", "args": ["{\"max_completion_tokens\":500,\"max_tokens\":200}", 8192, false]}
+{"fn": "ZenClampJSON", "args": ["{\"max_completion_tokens\":500,\"max_tokens\":200}", 0, true]}
+{"fn": "ZenClampJSON", "args": ["{\"max_completion_tokens\":500,\"max_tokens\":200}", 100000, true]}
+{"fn": "ZenClampJSON", "args": ["{\"max_tokens\":0}", 8192, true]}
+{"fn": "ZenClampJSON", "args": ["{\"max_tokens\":0}", 8192, false]}
+{"fn": "ZenClampJSON", "args": ["{\"max_tokens\":0}", 0, true]}
+{"fn": "ZenClampJSON", "args": ["{\"max_tokens\":0}", 100000, true]}
+{"fn": "ZenClampJSON", "args": ["{\"max_tokens\":-5}", 8192, true]}
+{"fn": "ZenClampJSON", "args": ["{\"max_tokens\":-5}", 8192, false]}
+{"fn": "ZenClampJSON", "args": ["{\"max_tokens\":-5}", 0, true]}
+{"fn": "ZenClampJSON", "args": ["{\"max_tokens\":-5}", 100000, true]}
+{"fn": "ZenClampJSON", "args": ["{\"max_tokens\":\"100\"}", 8192, true]}
+{"fn": "ZenClampJSON", "args": ["{\"max_tokens\":\"100\"}", 8192, false]}
+{"fn": "ZenClampJSON", "args": ["{\"max_tokens\":\"100\"}", 0, true]}
+{"fn": "ZenClampJSON", "args": ["{\"max_tokens\":\"100\"}", 100000, true]}
+{"fn": "ZenClampJSON", "args": ["{}", 8192, true]}
+{"fn": "ZenClampJSON", "args": ["{}", 8192, false]}
+{"fn": "ZenClampJSON", "args": ["{}", 0, true]}
+{"fn": "ZenClampJSON", "args": ["{}", 100000, true]}
+{"fn": "ZenRetryAfterJSON", "args": ["120", "", ""]}
+{"fn": "ZenRetryAfterJSON", "args": ["0", "", ""]}
+{"fn": "ZenRetryAfterJSON", "args": ["-5", "", ""]}
+{"fn": "ZenRetryAfterJSON", "args": ["1.5", "", ""]}
+{"fn": "ZenRetryAfterJSON", "args": ["", "2500", ""]}
+{"fn": "ZenRetryAfterJSON", "args": ["", "0", ""]}
+{"fn": "ZenRetryAfterJSON", "args": ["", "", "retry after 30s"]}
+{"fn": "ZenRetryAfterJSON", "args": ["", "", "Retry in 2 minutes"]}
+{"fn": "ZenRetryAfterJSON", "args": ["", "", "retry after 500ms"]}
+{"fn": "ZenRetryAfterJSON", "args": ["", "", "retry after 1.5 sec"]}
+{"fn": "ZenRetryAfterJSON", "args": ["abc", "", ""]}
+{"fn": "ZenRetryAfterJSON", "args": ["", "", "no hint"]}
+{"fn": "ZenRetryAfterJSON", "args": ["60", "9999", "retry after 1s"]}
+{"fn": "ZenClientErrorJSON", "args": [429, "", "rate limited", 0]}
+{"fn": "ZenClientErrorJSON", "args": [429, "", "x", 1800000]}
+{"fn": "ZenClientErrorJSON", "args": [401, "", "no", 0]}
+{"fn": "ZenClientErrorJSON", "args": [403, "", "no", 90000]}
+{"fn": "ZenClientErrorJSON", "args": [404, "", "no", 0]}
+{"fn": "ZenClientErrorJSON", "args": [500, "", "boom", 0]}
+{"fn": "ZenClientErrorJSON", "args": [502, "", "boom", 3000]}
+{"fn": "ZenClientErrorJSON", "args": [400, "", "unknown model: x", 0]}
+{"fn": "ZenClientErrorJSON", "args": [400, "", "bad", 0]}
+{"fn": "ZenClientErrorJSON", "args": [403, "security_policy_error", "blocked", 0]}
+{"fn": "ZenClientErrorJSON", "args": [401, "authentication_error", "auth", 0]}
+{"fn": "ZenClientErrorJSON", "args": [200, "", "ok", 0]}
+{"fn": "ZenAttemptPlanJSON", "args": ["{\"model\":\"combo/x\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":100}", "big-pickle", "chat", 8192, true, "ses_1"]}
+{"fn": "ZenAttemptPlanJSON", "args": ["{\"model\":\"combo/x\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":100}", "big-pickle", "responses", 8192, true, "ses_1"]}
+{"fn": "ZenAttemptPlanJSON", "args": ["{\"model\":\"combo/x\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":100}", "big-pickle", "responses", 8192, true, ""]}
+{"fn": "ZenAttemptPlanJSON", "args": ["not json", "m", "chat", 0, false, ""]}
+{"fn": "ZenCatalogFetchJSON", "args": [200, "{\"data\":[{\"id\":\"big-pickle\",\"type\":\"chat\"},{\"id\":\"paid-model\",\"type\":\"chat\"},{\"id\":\"free-x\",\"type\":\"chat\"}]}", 200, "{\"opencode\":{\"models\":{\"big-pickle\":{\"cost\":{\"input\":0,\"output\":0}},\"paid-model\":{\"cost\":{\"input\":1,\"output\":2}},\"free-x\":{\"cost\":{\"input\":0,\"output\":0}}}}}"]}
+{"fn": "ZenCatalogFetchJSON", "args": [500, "{\"data\":[{\"id\":\"big-pickle\",\"type\":\"chat\"},{\"id\":\"paid-model\",\"type\":\"chat\"},{\"id\":\"free-x\",\"type\":\"chat\"}]}", 200, "{\"opencode\":{\"models\":{\"big-pickle\":{\"cost\":{\"input\":0,\"output\":0}},\"paid-model\":{\"cost\":{\"input\":1,\"output\":2}},\"free-x\":{\"cost\":{\"input\":0,\"output\":0}}}}}"]}
+{"fn": "ZenCatalogFetchJSON", "args": [200, "not json", 200, "{\"opencode\":{\"models\":{\"big-pickle\":{\"cost\":{\"input\":0,\"output\":0}},\"paid-model\":{\"cost\":{\"input\":1,\"output\":2}},\"free-x\":{\"cost\":{\"input\":0,\"output\":0}}}}}"]}
+{"fn": "ZenCatalogFetchJSON", "args": [200, "{\"data\":[{\"id\":\"big-pickle\",\"type\":\"chat\"},{\"id\":\"paid-model\",\"type\":\"chat\"},{\"id\":\"free-x\",\"type\":\"chat\"}]}", 500, ""]}
+{"fn": "ZenCatalogFetchJSON", "args": [200, "{\"data\":[{\"id\":\"big-pickle\",\"type\":\"chat\"},{\"id\":\"paid-model\",\"type\":\"chat\"},{\"id\":\"free-x\",\"type\":\"chat\"}]}", 200, "not json"]}
+{"fn": "ZenCatalogFetchJSON", "args": [200, "{\"data\":[]}", 200, "{\"opencode\":{\"models\":{\"big-pickle\":{\"cost\":{\"input\":0,\"output\":0}},\"paid-model\":{\"cost\":{\"input\":1,\"output\":2}},\"free-x\":{\"cost\":{\"input\":0,\"output\":0}}}}}"]}
+{"fn": "ZenCatalogFetchJSON", "args": [200, "{\"data\":[{\"id\":\"big-pickle\",\"type\":\"chat\"},{\"id\":\"paid-model\",\"type\":\"chat\"},{\"id\":\"free-x\",\"type\":\"chat\"}]}", 200, "{\"other\":{}}"]}
