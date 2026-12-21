@@ -9,3 +9,4 @@
 //! does not work against the gate.
 
 pub mod json_string;
+pub mod ordered;

@@ -1,7 +1,13 @@
 # Unit 2 plan — ordered JSON marshal (Zen gate shaping)
 
-Status: planned 2026-12-22, not started. Unit 1 (jsonv string core,
-commit `54f496e`) is done; this is the next unit in the ledger.
+Status: **done 2026-12-22**. Recorded 851 cases through exported
+wrappers in a throwaway bansos copy (`--from-tests` captured 0),
+diff 851/851 exact, gate passed, fuzz 820/820 + 815/815 + 1256/1256.
+Landed as `router-translator::ordered` over a native `Value` — not
+`serde_json::Value`, which normalizes exponent literals (`1e2` →
+`1e+2`) where Go `json.Number` preserves them byte-exact. Evidence
+and named gaps: `porting/units/ordered/README.md`. The plan below is
+kept as written.
 
 ## Why this unit
 

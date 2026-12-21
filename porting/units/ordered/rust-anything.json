@@ -1,0 +1,186 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "/tmp/bansos-ordered-src",
+  "unit": "internal/server/",
+  "language": "go",
+  "kind": "ffi",
+  "crate_name": "ordered",
+  "exports": [
+    {
+      "name": "OrderedMarshalJSON",
+      "file": "internal/server/ordered_record_export.go",
+      "line": 32,
+      "params": [
+        {
+          "name": "bodyJSON",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        },
+        {
+          "name": "order",
+          "ts_type": "string[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string)",
+      "prototype": "func OrderedMarshalJSON(bodyJSON string, order []string) string"
+    },
+    {
+      "name": "OrderedMarshalValueJSON",
+      "file": "internal/server/ordered_record_export.go",
+      "line": 42,
+      "params": [
+        {
+          "name": "valueJSON",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string)",
+      "prototype": "func OrderedMarshalValueJSON(valueJSON string) string"
+    },
+    {
+      "name": "OrderedBodyKeyOrder",
+      "file": "internal/server/ordered_record_export.go",
+      "line": 53,
+      "params": [
+        {
+          "name": "keys",
+          "ts_type": "string[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]string"
+        },
+        {
+          "name": "stream",
+          "ts_type": "boolean",
+          "optional": false,
+          "rest": false,
+          "native_type": "bool"
+        }
+      ],
+      "returns": "string[]",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "([]string)",
+      "prototype": "func OrderedBodyKeyOrder(keys []string, stream bool) []string"
+    },
+    {
+      "name": "OrderedMarshalFloat64",
+      "file": "internal/server/ordered_record_export.go",
+      "line": 69,
+      "params": [
+        {
+          "name": "x",
+          "ts_type": "number",
+          "optional": false,
+          "rest": false,
+          "native_type": "float64"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string)",
+      "prototype": "func OrderedMarshalFloat64(x float64) string"
+    },
+    {
+      "name": "OrderedMarshalInt64",
+      "file": "internal/server/ordered_record_export.go",
+      "line": 74,
+      "params": [
+        {
+          "name": "x",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int64"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string)",
+      "prototype": "func OrderedMarshalInt64(x int64) string"
+    },
+    {
+      "name": "OrderedMarshalStringSlice",
+      "file": "internal/server/ordered_record_export.go",
+      "line": 80,
+      "params": [
+        {
+          "name": "xs",
+          "ts_type": "string[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "[]string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string)",
+      "prototype": "func OrderedMarshalStringSlice(xs []string) string"
+    },
+    {
+      "name": "OrderedMarshalStringMap",
+      "file": "internal/server/ordered_record_export.go",
+      "line": 86,
+      "params": [
+        {
+          "name": "m",
+          "ts_type": "Record<string, string>",
+          "optional": false,
+          "rest": false,
+          "native_type": "map[string]string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string)",
+      "prototype": "func OrderedMarshalStringMap(m map[string]string) string"
+    }
+  ],
+  "classes": [],
+  "js_only": [
+    {
+      "name": "New",
+      "file": "internal/server/server.go",
+      "line": 118,
+      "reason": "server constructor, not ordered-marshal behavior"
+    },
+    {
+      "name": "DetectHarness",
+      "file": "internal/server/server.go",
+      "line": 358,
+      "reason": "HTTP request inspection, not ordered-marshal behavior"
+    }
+  ]
+}

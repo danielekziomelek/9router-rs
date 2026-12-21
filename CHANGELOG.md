@@ -4,6 +4,15 @@
 
 ### Added
 
+- Second ported unit: ordered JSON marshal (Zen gate body shaping)
+  from [bansos-router-go](https://github.com/jamesandrs/bansos-router-go)
+  `internal/server/ordered.go`, recorded/diffed/gated with
+  rust-anything (851/851 exact, fuzz 820/820 + 815/815 + 1256/1256),
+  landed as `router-translator::ordered`. Recording went through
+  exported wrappers in a throwaway bansos copy (the originals are
+  unexported); the native `Value` keeps number literals byte-exact,
+  which `serde_json` cannot promise.
+
 - First ported unit: jsonv string core (`AppendString`, `Units`,
   `SliceText`) from
   [bansos-router-go](https://github.com/jamesandrs/bansos-router-go),
