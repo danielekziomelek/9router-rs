@@ -1,0 +1,256 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "/tmp/bansos-zen-tr-src",
+  "unit": "internal/upstreams/",
+  "language": "go",
+  "kind": "ffi",
+  "crate_name": "zen-transform",
+  "exports": [
+    {
+      "name": "ZenTransformJSON",
+      "file": "internal/upstreams/zen_transform_record_export.go",
+      "line": 28,
+      "params": [
+        {
+          "name": "bodyJSON",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        },
+        {
+          "name": "wireAPI",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string, error)",
+      "prototype": "func ZenTransformJSON(bodyJSON string, wireAPI string) (string, error)"
+    },
+    {
+      "name": "ZenRetryShapeJSON",
+      "file": "internal/upstreams/zen_transform_record_export.go",
+      "line": 42,
+      "params": [
+        {
+          "name": "bodyJSON",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        },
+        {
+          "name": "wireAPI",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string, error)",
+      "prototype": "func ZenRetryShapeJSON(bodyJSON string, wireAPI string) (string, error)"
+    },
+    {
+      "name": "ZenFingerprintToolsJSON",
+      "file": "internal/upstreams/zen_transform_record_export.go",
+      "line": 59,
+      "params": [
+        {
+          "name": "shape",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string)",
+      "prototype": "func ZenFingerprintToolsJSON(shape string) string"
+    },
+    {
+      "name": "ZenMcpAliasJSON",
+      "file": "internal/upstreams/zen_transform_record_export.go",
+      "line": 65,
+      "params": [
+        {
+          "name": "name",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string)",
+      "prototype": "func ZenMcpAliasJSON(name string) string"
+    },
+    {
+      "name": "ZenMcpAliasOriginJSON",
+      "file": "internal/upstreams/zen_transform_record_export.go",
+      "line": 71,
+      "params": [
+        {
+          "name": "alias",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string)",
+      "prototype": "func ZenMcpAliasOriginJSON(alias string) string"
+    },
+    {
+      "name": "ZenRestoreBridgedCallsJSON",
+      "file": "internal/upstreams/zen_transform_record_export.go",
+      "line": 81,
+      "params": [
+        {
+          "name": "messagesJSON",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        },
+        {
+          "name": "toolsJSON",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string, error)",
+      "prototype": "func ZenRestoreBridgedCallsJSON(messagesJSON string, toolsJSON string) (string, error)"
+    }
+  ],
+  "classes": [],
+  "js_only": [
+    {
+      "name": "ModelDefFromJSONV",
+      "file": "internal/upstreams/clients.go",
+      "line": 117,
+      "reason": "catalog unit"
+    },
+    {
+      "name": "BuildUpstreams",
+      "file": "internal/upstreams/clients.go",
+      "line": 172,
+      "reason": "wiring"
+    },
+    {
+      "name": "SeededModels",
+      "file": "internal/upstreams/clients.go",
+      "line": 190,
+      "reason": "catalog unit"
+    },
+    {
+      "name": "PickSmartDefault",
+      "file": "internal/upstreams/clients.go",
+      "line": 200,
+      "reason": "later unit"
+    },
+    {
+      "name": "ZenRotationDisabled",
+      "file": "internal/upstreams/clients.go",
+      "line": 1205,
+      "reason": "identity unit"
+    },
+    {
+      "name": "ZenFingerprintVariant",
+      "file": "internal/upstreams/clients.go",
+      "line": 2197,
+      "reason": "identity unit"
+    },
+    {
+      "name": "RotateZenFingerprint",
+      "file": "internal/upstreams/clients.go",
+      "line": 2223,
+      "reason": "identity unit"
+    },
+    {
+      "name": "MakeModelDef",
+      "file": "internal/upstreams/upstreams.go",
+      "line": 178,
+      "reason": "catalog unit"
+    },
+    {
+      "name": "IsFreeKiloModel",
+      "file": "internal/upstreams/upstreams.go",
+      "line": 207,
+      "reason": "Kilo lane"
+    },
+    {
+      "name": "IsChatKiloModel",
+      "file": "internal/upstreams/upstreams.go",
+      "line": 229,
+      "reason": "Kilo lane"
+    },
+    {
+      "name": "KiloModel",
+      "file": "internal/upstreams/upstreams.go",
+      "line": 247,
+      "reason": "Kilo lane"
+    },
+    {
+      "name": "IsFreeLlm7Model",
+      "file": "internal/upstreams/upstreams.go",
+      "line": 331,
+      "reason": "out of scope"
+    },
+    {
+      "name": "CompareModelsByCapacity",
+      "file": "internal/upstreams/upstreams.go",
+      "line": 360,
+      "reason": "later unit"
+    },
+    {
+      "name": "PickSmartDefaultModel",
+      "file": "internal/upstreams/upstreams.go",
+      "line": 386,
+      "reason": "later unit"
+    },
+    {
+      "name": "ZenEntryIsFree",
+      "file": "internal/upstreams/upstreams.go",
+      "line": 453,
+      "reason": "catalog unit"
+    },
+    {
+      "name": "ZenModelFromIndex",
+      "file": "internal/upstreams/upstreams.go",
+      "line": 496,
+      "reason": "catalog unit"
+    }
+  ]
+}

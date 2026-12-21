@@ -4,6 +4,16 @@
 
 ### Added
 
+- Fifth ported unit: Zen request transforms (fingerprint read+shell
+  tools, `<env>` system prompt, edit to `apply_edit`, read path-key
+  normalization, gated-tool restriction with `mcp__bansos__`
+  aliasing, history/`tool_choice` retargeting, responses sanitizing,
+  retry shape, bridged-call restoration) from bansos-router-go,
+  recorded/diffed/gated with rust-anything (891/891 exact, fuzz
+  603/603 + 600/600 + 1660/1660), landed as
+  `router-providers::zen_transform`.
+
+
 - Fourth ported unit: Zen identity/headers (UA pin/pool, session and
   request id layout, identity file + load state machine, opencode
   header shaping, fingerprint rotation, SQLite row selection) from
