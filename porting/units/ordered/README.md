@@ -32,7 +32,7 @@ duplicate keys, appended-key order, unknown keys, invalid JSON).
 Recreate the recording source (the `root` in `rust-anything.json`):
 
 ```sh
-./make-original.sh   # copies bansos-router-go to /tmp/bansos-ordered-src
+bash make-original.sh  # copies bansos-router-go to /tmp/bansos-ordered-src
                      # and adds ordered_record_export.go to internal/server
 ```
 
@@ -53,7 +53,7 @@ Recreate the recording source (the `root` in `rust-anything.json`):
 rust-anything record . --count 100 --inputs inputs.jsonl \
   --from-tests -- go test ./internal/server/ -run TestOrderedMarshalWithOrder -count=1
 rust-anything build . && rust-anything diff . && rust-anything gate .
-rust-anything fuzz . --generator ./fuzz-generator.py
+rust-anything fuzz . --generator "python3 ./fuzz-generator.py"
 ```
 
 ## Findings that shaped the landing

@@ -7,7 +7,7 @@ valid synthetic bodies instead: priority and unknown keys scrambled,
 fingerprint tool/message shapes, number literals, `<env>` strings,
 unicode and escapes. Synthetic only — no real keys or traffic.
 
-Usage: rust-anything fuzz . --generator ./fuzz-generator.py
+Usage: rust-anything fuzz . --generator "python3 ./fuzz-generator.py"
 """
 
 import json
