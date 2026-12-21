@@ -4,6 +4,17 @@
 
 ### Added
 
+- Third ported unit: Zen catalog classification (`ZenEntryIsFree`,
+  `ZenModelFromIndex`, seed catalog, listing/index merge, catalog
+  filter loop) from bansos-router-go `internal/upstreams`,
+  recorded/diffed/gated with rust-anything (1022/1022 exact, fuzz
+  990/990 + 991/991 + 1855/1855), landed as
+  `router-providers::zen_catalog` over the new native
+  `router-translator::value` (jsonv shape with `undefined` and JS
+  coercions). Diff caught jsonv `AsString` returning number literals
+  as text; fuzz caught Go amd64 float→int overflow semantics.
+
+
 - Second ported unit: ordered JSON marshal (Zen gate body shaping)
   from [bansos-router-go](https://github.com/jamesandrs/bansos-router-go)
   `internal/server/ordered.go`, recorded/diffed/gated with

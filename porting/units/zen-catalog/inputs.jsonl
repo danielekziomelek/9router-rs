@@ -1,0 +1,74 @@
+{"fn": "ZenEntryIsFreeJSON", "args": ["{\"id\":\"x\",\"cost\":{\"text\":{\"input\":{\"price\":0},\"output\":{\"price\":0}}}}", "{}"]}
+{"fn": "ZenEntryIsFreeJSON", "args": ["{\"id\":\"x\",\"cost\":{\"text\":{\"input\":{\"price\":1},\"output\":{\"price\":0}}}}", "{}"]}
+{"fn": "ZenEntryIsFreeJSON", "args": ["{\"id\":\"x\",\"cost\":{\"text\":{\"input\":{\"price\":0},\"output\":{\"price\":2}}}}", "{}"]}
+{"fn": "ZenEntryIsFreeJSON", "args": ["{\"id\":\"x\",\"cost\":{\"text\":{\"input\":{\"price\":0}}}}", "{}"]}
+{"fn": "ZenEntryIsFreeJSON", "args": ["{\"id\":\"x-free\",\"cost\":{\"text\":{\"output\":{\"price\":0}}}}", "{}"]}
+{"fn": "ZenEntryIsFreeJSON", "args": ["{\"id\":\"x-free\"}", "{}"]}
+{"fn": "ZenEntryIsFreeJSON", "args": ["{\"id\":\"big-pickle\"}", "{}"]}
+{"fn": "ZenEntryIsFreeJSON", "args": ["{}", "{}"]}
+{"fn": "ZenEntryIsFreeJSON", "args": ["{\"id\":5}", "{}"]}
+{"fn": "ZenEntryIsFreeJSON", "args": ["{\"id\":\"x\"}", "{\"cost\":{\"input\":0}}"]}
+{"fn": "ZenEntryIsFreeJSON", "args": ["{\"id\":\"x\"}", "{\"cost\":{\"input\":5}}"]}
+{"fn": "ZenEntryIsFreeJSON", "args": ["{\"id\":\"x\"}", "{\"cost\":{\"input\":\"0\"}}"]}
+{"fn": "ZenEntryIsFreeJSON", "args": ["{\"id\":\"x\",\"cost\":{\"text\":{\"input\":{\"price\":\"0\"},\"output\":{\"price\":0}}}}", "{}"]}
+{"fn": "ZenEntryIsFreeJSON", "args": ["{\"id\":\"x\",\"cost\":{\"text\":{\"input\":{\"price\":0.0},\"output\":{\"price\":0}}}}", "{}"]}
+{"fn": "ZenEntryIsFreeJSON", "args": ["{\"id\":\"x\",\"cost\":null}", "{}"]}
+{"fn": "ZenEntryIsFreeJSON", "args": ["{\"id\":\"y-free\",\"cost\":{\"text\":{\"input\":{\"price\":null}}}}", "{\"cost\":{\"input\":0}}"]}
+{"fn": "ZenEntryIsFreeJSON", "args": ["\"str\"", "{}"]}
+{"fn": "ZenEntryIsFreeJSON", "args": ["[]", "{}"]}
+{"fn": "ZenEntryIsFreeJSON", "args": ["{\"id\":\"x-free\",\"cost\":{\"text\":{}}}", "{\"cost\":{}}"]}
+{"fn": "ZenEntryIsFreeJSON", "args": ["{\"id\":\"x\",\"cost\":{\"text\":{\"input\":{\"price\":-0},\"output\":{\"price\":0e10}}}}", "{}"]}
+{"fn": "ZenEntryIsFreeJSON", "args": ["{\"id\":\"a-free\",\"id\":\"b-paid\"}", "{}"]}
+{"fn": "ZenEntryIsFreeJSON", "args": ["null", "{}"]}
+{"fn": "ZenEntryIsFreeJSON", "args": ["", "{}"]}
+{"fn": "ZenEntryIsFreeJSON", "args": ["{\"id\":\"x-free\"}", ""]}
+{"fn": "ZenEntryIsFreeJSON", "args": ["not json", "{}"]}
+{"fn": "ZenEntryIsFreeJSON", "args": ["{\"id\":\"x-free\"}", "{bad"]}
+{"fn": "ZenModelFromIndexJSON", "args": ["iceman-free", "{}"]}
+{"fn": "ZenModelFromIndexJSON", "args": ["hy4-flash-free", "{}"]}
+{"fn": "ZenModelFromIndexJSON", "args": ["tidepool-alpha-free", "{}"]}
+{"fn": "ZenModelFromIndexJSON", "args": ["flint-40b-free", "{}"]}
+{"fn": "ZenModelFromIndexJSON", "args": ["big-pickle", "{}"]}
+{"fn": "ZenModelFromIndexJSON", "args": ["nemotron-3.5-lightning-free", "{}"]}
+{"fn": "ZenModelFromIndexJSON", "args": ["nemotron-3.5-super-vl-free", "{}"]}
+{"fn": "ZenModelFromIndexJSON", "args": ["deepseek-v4.1-flash-free", "{}"]}
+{"fn": "ZenModelFromIndexJSON", "args": ["mimo-v2.6-flash-free", "{}"]}
+{"fn": "ZenModelFromIndexJSON", "args": ["beam-free", "{}"]}
+{"fn": "ZenModelFromIndexJSON", "args": ["unknown-model", "{}"]}
+{"fn": "ZenModelFromIndexJSON", "args": ["big-pickle", ""]}
+{"fn": "ZenModelFromIndexJSON", "args": ["big-pickle", "null"]}
+{"fn": "ZenModelFromIndexJSON", "args": ["m", "{\"name\":\"M\",\"reasoning\":true,\"limit\":{\"context\":200000,\"output\":32000},\"modalities\":{\"input\":[\"text\",\"image\",\"pdf\",\"audio\"]}}"]}
+{"fn": "ZenModelFromIndexJSON", "args": ["m", "{\"modalities\":{\"input\":[]}}"]}
+{"fn": "ZenModelFromIndexJSON", "args": ["m", "{\"modalities\":{\"input\":[\"pdf\"]}}"]}
+{"fn": "ZenModelFromIndexJSON", "args": ["m", "{\"modalities\":{\"input\":\"text\"}}"]}
+{"fn": "ZenModelFromIndexJSON", "args": ["m", "{\"modalities\":{\"input\":5}}"]}
+{"fn": "ZenModelFromIndexJSON", "args": ["deepseek-v4.1-flash-free", "{\"modalities\":null}"]}
+{"fn": "ZenModelFromIndexJSON", "args": ["m", "{\"modalities\":\"x\"}"]}
+{"fn": "ZenModelFromIndexJSON", "args": ["big-pickle", "{\"name\":null,\"reasoning\":null,\"limit\":null}"]}
+{"fn": "ZenModelFromIndexJSON", "args": ["m", "{\"name\":\"\",\"reasoning\":\"yes\",\"limit\":{\"context\":\"200000\",\"output\":45.5}}"]}
+{"fn": "ZenModelFromIndexJSON", "args": ["m", "{\"name\":5,\"reasoning\":0,\"limit\":{\"context\":1234567.5,\"output\":0}}"]}
+{"fn": "ZenModelFromIndexJSON", "args": ["m", "{\"limit\":{\"context\":1e999,\"output\":2}}"]}
+{"fn": "ZenModelFromIndexJSON", "args": ["m", "{\"limit\":{\"context\":true,\"output\":false}}"]}
+{"fn": "ZenModelFromIndexJSON", "args": ["m", "{\"name\":\"first\",\"name\":\"second\"}"]}
+{"fn": "ZenModelFromIndexJSON", "args": ["m", "not json"]}
+{"fn": "ZenEntryToIndexJSON", "args": ["{\"name\":\"Fresh\",\"limit\":{\"context\":123},\"modalities\":{\"input\":[\"text\",\"image/png\",\"application/pdf\",\"audio\"]},\"capabilities\":{\"reasoning\":{\"supported\":true}}}", "{\"name\":\"Idx\",\"reasoning\":false,\"cost\":{\"input\":0},\"limit\":{\"context\":999,\"output\":45},\"modalities\":{\"input\":[\"text\"]}}"]}
+{"fn": "ZenEntryToIndexJSON", "args": ["{}", "{\"name\":\"Idx\",\"reasoning\":true,\"cost\":{\"input\":0,\"output\":0},\"limit\":{\"context\":1,\"output\":2},\"modalities\":{\"input\":[\"image\"]}}"]}
+{"fn": "ZenEntryToIndexJSON", "args": ["{}", ""]}
+{"fn": "ZenEntryToIndexJSON", "args": ["null", "null"]}
+{"fn": "ZenEntryToIndexJSON", "args": ["{\"modalities\":{\"input\":[]}}", "{\"modalities\":{\"input\":[\"image\"]}}"]}
+{"fn": "ZenListingModalitiesJSON", "args": ["{\"modalities\":{\"input\":[\"text\",\"image/png\",\"image/\",\"application/pdf\",\"audio\",5,null]}}"]}
+{"fn": "ZenListingModalitiesJSON", "args": ["{}"]}
+{"fn": "ZenListingModalitiesJSON", "args": ["{\"modalities\":{\"input\":\"text\"}}"]}
+{"fn": "ZenListingModalitiesJSON", "args": ["null"]}
+{"fn": "ZenListingModalitiesJSON", "args": [""]}
+{"fn": "ZenSeedModelsJSON", "args": []}
+{"fn": "ZenClassifyCatalogJSON", "args": ["{\"data\":[{\"id\":\"big-pickle\",\"type\":\"chat\",\"cost\":{\"text\":{\"input\":{\"price\":0},\"output\":{\"price\":0}}}},{\"id\":\"paid-model\",\"type\":\"chat\",\"cost\":{\"text\":{\"input\":{\"price\":1},\"output\":{\"price\":2}}}},{\"id\":\"old-free\",\"type\":\"chat\"},{\"id\":\"embed-free\",\"type\":\"embedding\"},{\"id\":\"fresh-free\",\"type\":\"chat\",\"name\":\"Fresh\",\"limit\":{\"context\":123,\"output\":45},\"modalities\":{\"input\":[\"text\",\"image/png\",\"application/pdf\"]},\"capabilities\":{\"reasoning\":{\"supported\":true}}}]}", "{\"big-pickle\":{\"name\":\"Big Pickle\",\"reasoning\":true,\"limit\":{\"context\":200000,\"output\":32000},\"modalities\":{\"input\":[\"text\"]}},\"old-free\":{\"status\":\"deprecated\"}}"]}
+{"fn": "ZenClassifyCatalogJSON", "args": ["{\"data\":[{\"id\":\"big-pickle\",\"type\":\"chat\",\"cost\":{\"text\":{\"input\":{\"price\":0},\"output\":{\"price\":0}}}},{\"id\":\"paid-model\",\"type\":\"chat\",\"cost\":{\"text\":{\"input\":{\"price\":1},\"output\":{\"price\":2}}}},{\"id\":\"old-free\",\"type\":\"chat\"},{\"id\":\"embed-free\",\"type\":\"embedding\"},{\"id\":\"fresh-free\",\"type\":\"chat\",\"name\":\"Fresh\",\"limit\":{\"context\":123,\"output\":45},\"modalities\":{\"input\":[\"text\",\"image/png\",\"application/pdf\"]},\"capabilities\":{\"reasoning\":{\"supported\":true}}}]}", ""]}
+{"fn": "ZenClassifyCatalogJSON", "args": ["{\"data\":[{\"id\":\"big-pickle\",\"type\":\"chat\",\"cost\":{\"text\":{\"input\":{\"price\":0},\"output\":{\"price\":0}}}},{\"id\":\"paid-model\",\"type\":\"chat\",\"cost\":{\"text\":{\"input\":{\"price\":1},\"output\":{\"price\":2}}}},{\"id\":\"old-free\",\"type\":\"chat\"},{\"id\":\"embed-free\",\"type\":\"embedding\"},{\"id\":\"fresh-free\",\"type\":\"chat\",\"name\":\"Fresh\",\"limit\":{\"context\":123,\"output\":45},\"modalities\":{\"input\":[\"text\",\"image/png\",\"application/pdf\"]},\"capabilities\":{\"reasoning\":{\"supported\":true}}}]}", "{bad"]}
+{"fn": "ZenClassifyCatalogJSON", "args": ["not json", "{\"big-pickle\":{\"name\":\"Big Pickle\",\"reasoning\":true,\"limit\":{\"context\":200000,\"output\":32000},\"modalities\":{\"input\":[\"text\"]}},\"old-free\":{\"status\":\"deprecated\"}}"]}
+{"fn": "ZenClassifyCatalogJSON", "args": ["{}", "{\"big-pickle\":{\"name\":\"Big Pickle\",\"reasoning\":true,\"limit\":{\"context\":200000,\"output\":32000},\"modalities\":{\"input\":[\"text\"]}},\"old-free\":{\"status\":\"deprecated\"}}"]}
+{"fn": "ZenClassifyCatalogJSON", "args": ["{\"data\":[]}", "{\"big-pickle\":{\"name\":\"Big Pickle\",\"reasoning\":true,\"limit\":{\"context\":200000,\"output\":32000},\"modalities\":{\"input\":[\"text\"]}},\"old-free\":{\"status\":\"deprecated\"}}"]}
+{"fn": "ZenClassifyCatalogJSON", "args": ["{\"data\":[{\"type\":\"chat\"}]}", "{\"big-pickle\":{\"name\":\"Big Pickle\",\"reasoning\":true,\"limit\":{\"context\":200000,\"output\":32000},\"modalities\":{\"input\":[\"text\"]}},\"old-free\":{\"status\":\"deprecated\"}}"]}
+{"fn": "ZenClassifyCatalogJSON", "args": ["{\"data\":\"x\"}", "{\"big-pickle\":{\"name\":\"Big Pickle\",\"reasoning\":true,\"limit\":{\"context\":200000,\"output\":32000},\"modalities\":{\"input\":[\"text\"]}},\"old-free\":{\"status\":\"deprecated\"}}"]}
+{"fn": "ZenClassifyCatalogJSON", "args": ["{\"data\":[{\"id\":\"a-free\"},{\"id\":\"a-free\"},{\"id\":\"b\",\"type\":null,\"cost\":{\"text\":{\"input\":{\"price\":0}}}},{\"id\":\"c-free\",\"type\":5},{\"id\":7,\"type\":\"chat\"}]}", "{}"]}
+{"fn": "ZenClassifyCatalogJSON", "args": ["{\"data\":[{\"id\":\"paid\",\"type\":\"chat\",\"cost\":{\"text\":{\"input\":{\"price\":3}}}}]}", "{}"]}

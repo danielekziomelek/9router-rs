@@ -26,99 +26,7 @@
 use std::cmp::Ordering;
 
 use crate::json_string::append_json_string;
-
-/// A JSON value with byte-exact number literals and insertion-ordered
-/// object members.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Value {
-    Null,
-    Bool(bool),
-    /// A JSON number literal, emitted verbatim like Go `json.Number`.
-    /// The caller supplies a valid literal; see [`Value::float`] and
-    /// [`Value::from`] conversions for constructed numbers.
-    Number(String),
-    String(String),
-    Array(Vec<Value>),
-    Object(Vec<(String, Value)>),
-}
-
-impl Value {
-    /// A number from a literal, preserved exactly (`"1E+2"` stays
-    /// `"1E+2"`).
-    pub fn number_literal(literal: impl Into<String>) -> Self {
-        Value::Number(literal.into())
-    }
-
-    /// A constructed float, formatted as Go `encoding/json` formats a
-    /// `float64` (`8192`, `0.7`, `1e+21`, `1e-7`). `NaN` and infinities
-    /// become [`Value::Null`], matching the original's fallback.
-    #[must_use]
-    pub fn float(x: f64) -> Self {
-        if x.is_finite() {
-            Value::Number(format_go_float(x))
-        } else {
-            Value::Null
-        }
-    }
-}
-
-impl From<bool> for Value {
-    fn from(b: bool) -> Self {
-        Value::Bool(b)
-    }
-}
-
-impl From<i64> for Value {
-    fn from(n: i64) -> Self {
-        Value::Number(n.to_string())
-    }
-}
-
-impl From<&str> for Value {
-    fn from(s: &str) -> Self {
-        Value::String(s.to_string())
-    }
-}
-
-impl From<String> for Value {
-    fn from(s: String) -> Self {
-        Value::String(s)
-    }
-}
-
-impl From<Vec<Value>> for Value {
-    fn from(items: Vec<Value>) -> Self {
-        Value::Array(items)
-    }
-}
-
-impl From<Vec<(String, Value)>> for Value {
-    fn from(members: Vec<(String, Value)>) -> Self {
-        Value::Object(members)
-    }
-}
-
-impl From<serde_json::Value> for Value {
-    /// Converts a constructed `serde_json::Value`. Number literals come
-    /// from `serde_json`'s own formatting, so an exponent literal it
-    /// parsed (`1e2`) is already normalized (`1e+2`) before it gets
-    /// here; parsed caller bodies that need byte-exact literals must
-    /// not route through `serde_json`.
-    fn from(value: serde_json::Value) -> Self {
-        match value {
-            serde_json::Value::Null => Value::Null,
-            serde_json::Value::Bool(b) => Value::Bool(b),
-            serde_json::Value::Number(n) => Value::Number(n.to_string()),
-            serde_json::Value::String(s) => Value::String(s),
-            serde_json::Value::Array(items) => {
-                Value::Array(items.into_iter().map(Value::from).collect())
-            }
-            serde_json::Value::Object(map) => {
-                Value::Object(map.into_iter().map(|(k, v)| (k, Value::from(v))).collect())
-            }
-        }
-    }
-}
+pub use crate::value::Value;
 
 /// One flat priority table for every nesting level, exactly as the
 /// original: top-level, tool, message and tool-arg keys share it, ties
@@ -179,6 +87,9 @@ fn deduped(members: &[(String, Value)]) -> Vec<(&str, &Value)> {
 pub fn append_ordered(dst: &mut Vec<u8>, value: &Value) {
     match value {
         Value::Null => dst.extend_from_slice(b"null"),
+        // jsonv undefined serializes as its sentinel object; the Go map
+        // path never contains it, but the native Value can.
+        Value::Undefined => dst.extend_from_slice(b"{\"$undefined\":true}"),
         Value::Bool(true) => dst.extend_from_slice(b"true"),
         Value::Bool(false) => dst.extend_from_slice(b"false"),
         Value::Number(literal) => dst.extend_from_slice(literal.as_bytes()),
@@ -307,7 +218,10 @@ pub fn format_go_float(x: f64) -> String {
             "0".to_string()
         };
     }
-    let ryu = serde_json::Number::from_f64(x).expect("finite").to_string();
+    let Some(number) = serde_json::Number::from_f64(x) else {
+        return "0".to_string(); // unreachable: finite checked above
+    };
+    let ryu = number.to_string();
     let (digits, exponent) = shortest_digits(&ryu);
     let mut out = String::new();
     if x < 0.0 {
@@ -349,7 +263,7 @@ pub fn format_go_float(x: f64) -> String {
 
 /// From a Ryu shortest string (`8192.0`, `0.7`, `1e+21`, `1.5e-7`), the
 /// significant digits and the base-10 exponent of the leading digit.
-fn shortest_digits(ryu: &str) -> (String, i32) {
+pub(crate) fn shortest_digits(ryu: &str) -> (String, i32) {
     let text = ryu.strip_prefix('-').unwrap_or(ryu);
     let (mantissa, exp_part) = match text.split_once(['e', 'E']) {
         Some((m, e)) => (m, e.parse::<i32>().unwrap_or(0)),

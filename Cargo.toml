@@ -42,6 +42,7 @@ wreq = { version = "=6.0.0-rc.31", features = ["json", "system-proxy"] }
 router-core = { path = "crates/router-core" }
 router-providers = { path = "crates/router-providers" }
 router-server = { path = "crates/router-server" }
+router-translator = { path = "crates/router-translator" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

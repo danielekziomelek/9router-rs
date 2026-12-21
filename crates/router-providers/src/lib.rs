@@ -8,6 +8,7 @@
 //! recorded parity check (see `docs/PORTING.md`).
 
 pub mod fingerprint;
+pub mod zen_catalog;
 
 use serde::{Deserialize, Serialize};
 

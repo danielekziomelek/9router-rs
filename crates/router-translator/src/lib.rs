@@ -10,3 +10,4 @@
 
 pub mod json_string;
 pub mod ordered;
+pub mod value;
