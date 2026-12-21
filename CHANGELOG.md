@@ -4,6 +4,12 @@
 
 ### Added
 
+- Zen lane wired into the server: `GET /v1/models` (live catalog
+  fetch, seed fallback) and `POST /v1/chat/completions` (attempt
+  build + 429 rotation executor over the Bun-fingerprint client).
+  Device A/B steps in `docs/DEVICE-AB.md`.
+
+
 - Sixth ported unit: Zen executor cores (max-token clamp,
   retry-after parsing, client error mapping, attempt build, catalog
   fetch classification) from bansos-router-go, recorded/diffed/gated

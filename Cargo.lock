@@ -932,6 +932,7 @@ dependencies = [
  "tower",
  "tower-http",
  "tracing",
+ "wreq",
 ]
 
 [[package]]
