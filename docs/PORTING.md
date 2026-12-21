@@ -54,5 +54,6 @@ and rejected. Lanes land one at a time, each gated, each usable.
 | Workspace foundation (config, provider registry, health) | new code, no original behavior | done | `cargo test`, clippy pedantic, `doctor` + `serve`/`/healthz` smoke. |
 | Source analysis | [9router-go](https://github.com/luqman-v1/9router-go) @ `82f140b` | done | `rust-anything analyze` 6.3.0: 247,554 lines, 97 units, 17 ready / 80 caution / 0 blocked. Full plan: `porting/analyze-9router-go-2026-12-21.md`. |
 | jsonv string core (`AppendString`, `Units`, `SliceText`) | bansos-router-go `internal/jsonv` | **done** | Recorded 208 cases, diff 208/208 exact, gate passed, fuzz 316/316. Landed as `router-translator::json_string`. Rest of jsonv (`Value`/`Parse`) is unbridgeable (unexported fields) and lands as native types with its consumers. |
-| Zen free lane | bansos-router-go `internal/upstreams`, `internal/server/ordered.go` | next | — |
+| Ordered JSON marshal | bansos-router-go `internal/server/ordered.go` | **next — planned** | Full plan: [`porting/UNIT-2-PLAN.md`](../porting/UNIT-2-PLAN.md). Unexported + `any` types: record via `--from-tests` first, else exported wrapper in a throwaway bansos copy. Lands as `router-translator::ordered`. |
+| Zen free lane | bansos-router-go `internal/upstreams` | queued | After ordered marshal; sequence in the unit 2 plan. |
 | Kilo free lane | bansos-router-go `internal/upstreams` | queued | — |
