@@ -1,0 +1,31 @@
+name: Provider request
+description: Ask for a new provider lane
+labels: [provider]
+body:
+  - type: input
+    id: provider
+    attributes:
+      label: Provider
+      description: Name and link to its API docs / model catalog.
+    validations:
+      required: true
+  - type: textarea
+    id: parity
+    attributes:
+      label: Upstream parity
+      description: >
+        Does 9router-go or 9Router already support it? Link the upstream
+        implementation — lanes are ported from there through the
+        rust-anything gate, in ledger order.
+    validations:
+      required: true
+  - type: dropdown
+    id: auth
+    attributes:
+      label: Auth model
+      options:
+        - Free / no key
+        - API key
+        - OAuth / account login
+    validations:
+      required: true

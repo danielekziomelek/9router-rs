@@ -1,0 +1,13 @@
+services:
+  9router-rs:
+    build: .
+    image: 9router-rs:latest
+    container_name: 9router-rs
+    restart: unless-stopped
+    ports:
+      - "20128:20128"
+    volumes:
+      - 9router-rs-data:/home/router/data
+
+volumes:
+  9router-rs-data:

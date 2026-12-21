@@ -1,0 +1,24 @@
+[package]
+name = "router-cli"
+description = "9router-rs command line interface"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "9router-rs"
+path = "src/main.rs"
+
+[dependencies]
+router-core.workspace = true
+router-providers.workspace = true
+router-server.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

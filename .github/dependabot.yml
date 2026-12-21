@@ -1,0 +1,15 @@
+# Latest everything: weekly bumps for crates and Actions.
+# PRs are reviewed against the parity gates before merging; CI itself is
+# manual-dispatch only, so a bump PR costs no Actions minutes until run.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 10
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5

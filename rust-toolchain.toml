@@ -1,0 +1,5 @@
+# Always latest stable; rustup/CI resolve what "stable" is today.
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

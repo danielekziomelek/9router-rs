@@ -1,0 +1,26 @@
+name: Bug report
+description: Behavior differs from the original, or something is broken
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: Synthetic inputs only — never paste real API keys or session tokens.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What does 9router-go / 9Router do with the same input? Link or paste the evidence.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Environment
+      description: Output of `9router-rs doctor`, OS/arch, how you installed it.
+      render: text
+    validations:
+      required: true

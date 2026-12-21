@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security report
+    url: https://github.com/jamesandrs/9router-rs/security/advisories/new
+    about: Report vulnerabilities privately, never in a public issue.
+  - name: Upstream 9Router
+    url: https://github.com/decolua/9router
+    about: Behavior questions about the original project belong upstream.
+  - name: Upstream 9router-go
+    url: https://github.com/luqman-v1/9router-go
+    about: The Go implementation this port records behavior from.

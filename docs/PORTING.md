@@ -1,0 +1,49 @@
+# Porting with rust-anything
+
+Every behavior in this repository is ported from
+[9router-go](https://github.com/luqman-v1/9router-go) (with
+[9Router](https://github.com/decolua/9router) as reference where they
+differ) using [rust-anything](https://github.com/erkamyaman/rust-anything).
+This is mandatory, not a preference: hand-written behavior without a
+recorded parity check does not land.
+
+## The loop, per unit
+
+```bash
+cargo install rust-anything        # latest, always
+rust-anything analyze <9router-go> # ranked units, readiness, risks
+rust-anything bridge <9router-go> <unit>
+rust-anything record <crate>       # what the original returns/throws/prints
+# write the Rust unit
+rust-anything diff <crate>         # replay the recording against Rust
+rust-anything gate <crate>         # behavior + build + tests + review checks
+```
+
+A unit is done when `gate` passes. The gate report's first line names what
+the recording did not cover; that gap is recorded in the ledger below, not
+waved away. Recordings use synthetic inputs only — no real keys, sessions
+or user traffic.
+
+For whole-server behavior (streaming frames, error reshaping, header
+order) the `app` commands (`app capture`, `app replay`, `app shadow`) are
+the equivalent loop against the running Go server.
+
+## Scope order
+
+1. OpenCode Zen (free) lane end to end.
+2. Kilo Code (free) lane.
+3. Translator formats, storage, dashboard, remaining providers — ordered
+   by `rust-anything analyze`, not by enthusiasm.
+
+The full Go tree is ~246k lines; porting all of it up front was assessed
+and rejected. Lanes land one at a time, each gated, each usable.
+
+## Unit ledger
+
+| Unit | Source | Status | Gate evidence |
+| --- | --- | --- | --- |
+| Bun TLS fingerprint client | spike vs Bun capture | done (pre-repo) | Local `ClientHello` capture: JA4 `t13d1713h1`, JA3 `1523504b38f0fae0d881d4b6554aac1b`, 17 ciphers / 13 extensions exact. Device A/B vs the Go lane still owed before the Zen lane ships. |
+| Workspace foundation (config, provider registry, health) | new code, no original behavior | done | `cargo test`, clippy pedantic, `doctor` + `serve`/`/healthz` smoke. |
+| Source analysis | [9router-go](https://github.com/luqman-v1/9router-go) @ `82f140b` | done | `rust-anything analyze` 6.3.0: 247,554 lines, 97 units, 17 ready / 80 caution / 0 blocked. Full plan: `porting/analyze-9router-go-2026-12-21.md`. |
+| Zen free lane | `internal/proxy`, `internal/translator`, `internal/providers` | next | — |
+| Kilo free lane | `internal/proxy`, `internal/providers` | queued | — |

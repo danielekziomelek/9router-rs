@@ -1,0 +1,11 @@
+# Proper names that doc_markdown should not demand backticks for.
+doc-valid-idents = [
+    "OpenCode",
+    "BoringSSL",
+    "ClientHello",
+    "JavaScript",
+    "TypeScript",
+    "GitHub",
+    "Termux",
+    "SQLite",
+]

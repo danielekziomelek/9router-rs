@@ -1,0 +1,19 @@
+[package]
+name = "router-providers"
+description = "Upstream providers for 9router-rs (OpenCode Zen free, Kilo free first)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+wreq.workspace = true
+# btls/btls-sys are declared directly so the `mlkem` feature is enabled on
+# both; btls does not forward it to btls-sys. Without it the MLKEM key
+# share disappears and the Bun ClientHello match breaks.
+btls.workspace = true
+btls-sys.workspace = true
+
+[lints]
+workspace = true

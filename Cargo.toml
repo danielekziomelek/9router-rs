@@ -1,0 +1,57 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/router-core",
+    "crates/router-providers",
+    "crates/router-server",
+    "crates/router-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/jamesandrs/9router-rs"
+
+# Always the latest release of every dependency, plugin and tool.
+# Versions below were resolved against crates.io on 2026-12-21;
+# Dependabot (.github/dependabot.yml) keeps them moving and
+# `cargo update` is run before every release. wreq's latest is the
+# 6.0.0 release-candidate line (no newer stable exists); it is the
+# BoringSSL client whose ClientHello matches Bun exactly.
+[workspace.dependencies]
+anyhow = "1.0.105"
+axum = "0.8.9"
+btls = { version = "0.5.6", features = ["mlkem"] }
+btls-sys = { version = "0.5.6", features = ["mlkem"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+thiserror = "2.0.21"
+tokio = { version = "1.55.0", features = ["full"] }
+tower-http = { version = "0.7.1", features = ["trace", "cors"] }
+tracing = "0.1.45"
+tower = { version = "0.5.3", features = ["util"] }
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
+wreq = { version = "=6.0.0-rc.31", features = ["json", "system-proxy"] }
+
+router-core = { path = "crates/router-core" }
+router-providers = { path = "crates/router-providers" }
+router-server = { path = "crates/router-server" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Pedantic lints that fight this codebase's shape; everything else stays on.
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
