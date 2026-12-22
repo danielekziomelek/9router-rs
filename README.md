@@ -67,7 +67,8 @@ cargo run --release -- serve    # HTTP router on 127.0.0.1:20128
 ```
 
 Configuration is environment-only and optional: `ROUTER_HOST`,
-`ROUTER_PORT`, `ROUTER_DATA_DIR`.
+`ROUTER_PORT`, `ROUTER_DATA_DIR` (state defaults to `~/.9router-rs`,
+so `start --bg` / `stop` / `status` need no env setup).
 
 Or with Docker: `docker compose up --build` (port 20128, named volume for
 data).

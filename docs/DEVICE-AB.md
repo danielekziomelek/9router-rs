@@ -33,7 +33,7 @@ Termux 2026-12-22.
 ## Probe (fish)
 
 ```fish
-env ROUTER_PORT=20129 ROUTER_DATA_DIR=$HOME/.9router-rs ./target/release/9router-rs start --bg
+env ROUTER_PORT=20129 ./target/release/9router-rs start --bg
 sleep 2
 curl -s http://127.0.0.1:20129/v1/models | head -c 300; echo
 curl -s -w '\nHTTP:%{http_code}\n' http://127.0.0.1:20129/v1/chat/completions -H 'content-type: application/json' -d '{"model":"big-pickle","messages":[{"role":"user","content":"Reply with exactly: pong"}]}'
@@ -53,9 +53,10 @@ and whether content streamed back.
   diff the outbound body/headers against bansos for the same prompt.
 - Build failure: bionic/BoringSSL linkage — capture and report.
 
-Stop it with `env ROUTER_DATA_DIR=$HOME/.9router-rs ./target/release/9router-rs stop`
-(log: `$HOME/.9router-rs/9router-rs.log`). `stop`/`status` need the
-same `ROUTER_DATA_DIR` as `start --bg`: without it the pid file is not
-found, the old binary keeps running, and copying a rebuilt binary over
-it fails with `Text file busy` — stop first (same env), then `cp`, then
-start.
+Stop it with `./target/release/9router-rs stop`
+(log: `$HOME/.9router-rs/9router-rs.log`). State defaults to
+`~/.9router-rs`, so `start --bg` / `stop` / `status` agree on the pid
+file with no env setup; `ROUTER_DATA_DIR` overrides when set, and then
+every lifecycle command needs the same value or the pid file is missed,
+the old binary keeps running, and copying a rebuilt binary over it
+fails with `Text file busy` — stop first, then `cp`, then start.

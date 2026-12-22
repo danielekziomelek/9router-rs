@@ -29,7 +29,7 @@ pub struct Config {
     /// Address the HTTP server binds. Env: `ROUTER_HOST`, `ROUTER_PORT`.
     pub bind: SocketAddr,
     /// Directory for runtime state and `config.json`.
-    /// Env: `ROUTER_DATA_DIR`.
+    /// Env: `ROUTER_DATA_DIR`; default `~/.9router-rs`.
     pub data_dir: PathBuf,
     /// Normalized stored config (`<data_dir>/config.json`, or
     /// defaults when absent/invalid).
@@ -44,11 +44,23 @@ pub struct Config {
     pub bind_flag: bool,
 }
 
+/// Default state directory: `~/.9router-rs`, so `start --bg`,
+/// `stop` and `status` agree on the pid file with no env setup
+/// (a relative `./data` default made `stop` miss the pid file
+/// whenever `start` ran with `ROUTER_DATA_DIR` set). Falls back
+/// to `./data` only when `HOME` is unset or empty.
+fn default_data_dir(home: Option<std::ffi::OsString>) -> PathBuf {
+    match home {
+        Some(home) if !home.is_empty() => PathBuf::from(home).join(".9router-rs"),
+        _ => PathBuf::from("data"),
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
             bind: SocketAddr::from(([127, 0, 0, 1], 20128)),
-            data_dir: PathBuf::from("data"),
+            data_dir: default_data_dir(std::env::var_os("HOME")),
             stored: config_store::default_config(),
             config_invalid: false,
             port_flag: false,
@@ -124,5 +136,15 @@ mod tests {
         assert!(config.bind.ip().is_loopback());
         assert_eq!(config.stored.combos.len(), 0);
         assert!(!config.config_invalid);
+    }
+
+    #[test]
+    fn default_data_dir_is_home_dotdir() {
+        assert_eq!(
+            default_data_dir(Some("/home/x".into())),
+            PathBuf::from("/home/x/.9router-rs")
+        );
+        assert_eq!(default_data_dir(None), PathBuf::from("data"));
+        assert_eq!(default_data_dir(Some("".into())), PathBuf::from("data"));
     }
 }

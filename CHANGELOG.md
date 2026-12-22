@@ -19,6 +19,13 @@
 
 ### Fixed
 
+- State now defaults to `~/.9router-rs` instead of a relative
+  `./data`, so `start --bg` / `stop` / `status` agree on the pid
+  file with no env setup. Before, `stop` without the
+  `ROUTER_DATA_DIR` used at start missed the pid file, the old
+  binary kept running, and copying a rebuild over it failed
+  with `Text file busy`. `ROUTER_DATA_DIR` still overrides;
+  Docker already pinned its own directory.
 - Connection toggle from the dashboard now lands: the UI sends
   numeric `isActive: 1/0`, which the update handler ignored
   (bool-only parsing), answering `isActive: true` either way.
