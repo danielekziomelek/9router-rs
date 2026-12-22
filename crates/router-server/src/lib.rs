@@ -9,14 +9,21 @@
 //! the Anthropic translator/encoder). Upstream bodies are buffered
 //! whole, then translated on a blocking thread; the translation
 //! itself is the recorded translator sub-unit B behavior.
+//!
+//! Dashboard reads (`/health`, `/bansos-go/status|usage|events|
+//! config|logs|doctor|relay`) are [`dashboard`] over the
+//! [`activity`] store; completed forwards record activity there.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod activity;
+pub mod dashboard;
 pub mod failover;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
 use axum::routing::{get, post};
@@ -40,12 +47,20 @@ use tower_http::trace::TraceLayer;
 struct AppState {
     store: tokio::sync::Mutex<ZenIdentityStore>,
     catalog: Mutex<Option<Vec<ModelDef>>>,
+    catalog_ready: AtomicBool,
+    catalog_refreshing: AtomicBool,
     kilo_config: KiloConfig,
     kilo_pacer: tokio::sync::Mutex<KiloPacer>,
     stored: router_core::config_store::StoredConfig,
     cooldowns: Mutex<failover::Cooldowns>,
     config_invalid: bool,
     config_file: std::path::PathBuf,
+    data_dir: std::path::PathBuf,
+    bind: std::net::SocketAddr,
+    port_flag: bool,
+    bind_flag: bool,
+    started_at: std::time::Instant,
+    activity: Mutex<activity::ActivityStore>,
 }
 
 /// Build the application router.
@@ -75,10 +90,41 @@ pub fn app(config: &Config) -> Router {
         cooldowns: Mutex::new(failover::Cooldowns::new()),
         config_invalid: config.config_invalid,
         config_file: router_core::config_store::config_file(&config.data_dir),
+        data_dir: config.data_dir.clone(),
+        bind: config.bind,
+        port_flag: config.port_flag,
+        bind_flag: config.bind_flag,
+        started_at: std::time::Instant::now(),
+        catalog_ready: AtomicBool::new(false),
+        catalog_refreshing: AtomicBool::new(false),
+        activity: Mutex::new(activity::ActivityStore::open(&config.data_dir)),
     });
-    Router::new()
+    // Dashboard reads keep the bansos `/bansos-go/*` prefix for
+    // parity; trailing-slash variants match the original's
+    // trim-trailing-slash routing. Health/status accept
+    // GET/POST/PUT there, the rest are GET-only reads.
+    let mut router = Router::new()
         .route("/healthz", get(healthz))
-        .route("/api/providers", get(providers))
+        .route("/api/providers", get(providers));
+    for path in ["/health", "/health/"] {
+        router = router.route(path, get(health).post(health).put(health));
+    }
+    for path in ["/bansos-go/status", "/bansos-go/status/"] {
+        router = router.route(path, get(status).post(status).put(status));
+    }
+    router
+        .route("/bansos-go/usage", get(usage))
+        .route("/bansos-go/usage/", get(usage))
+        .route("/bansos-go/events", get(events))
+        .route("/bansos-go/events/", get(events))
+        .route("/bansos-go/config", get(dashboard_config))
+        .route("/bansos-go/config/", get(dashboard_config))
+        .route("/bansos-go/logs", get(dashboard_logs))
+        .route("/bansos-go/logs/", get(dashboard_logs))
+        .route("/bansos-go/doctor", get(dashboard_doctor))
+        .route("/bansos-go/doctor/", get(dashboard_doctor))
+        .route("/bansos-go/relay", get(dashboard_relay))
+        .route("/bansos-go/relay/", get(dashboard_relay))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(messages))
@@ -118,12 +164,213 @@ async fn providers(State(state): State<std::sync::Arc<AppState>>) -> Json<Value>
     }))
 }
 
+// ---------- dashboard reads (dashboard module) ----------
+
+fn uptime_seconds(state: &AppState) -> i64 {
+    i64::try_from(state.started_at.elapsed().as_secs()).unwrap_or(i64::MAX)
+}
+
+/// Catalog snapshot for dashboard reads: the cached live
+/// catalog, else the Zen seed (the original serves its seeded
+/// catalog before the first refresh; health never fetches).
+fn catalog_snapshot(state: &AppState) -> Vec<ModelDef> {
+    state
+        .catalog
+        .lock()
+        .ok()
+        .and_then(|cached| cached.clone())
+        .unwrap_or_else(zen_seed_models)
+}
+
+fn relay_visible(state: &AppState) -> dashboard::RelayState {
+    let content = std::fs::read(state.data_dir.join("relay-state.json")).ok();
+    dashboard::visible_relay(
+        dashboard::parse_relay_state(content.as_deref()),
+        &state.stored.security,
+    )
+}
+
+async fn health(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
+    Json(dashboard::health_view(
+        uptime_seconds(&state),
+        &catalog_snapshot(&state),
+        state.catalog_ready.load(Ordering::Relaxed),
+        state.catalog_refreshing.load(Ordering::Relaxed),
+        &relay_visible(&state),
+        &state.stored.security,
+    ))
+}
+
+async fn status(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
+    Json(dashboard::status_view(
+        env!("CARGO_PKG_VERSION"),
+        uptime_seconds(&state),
+        i64::from(state.bind.port()),
+        &catalog_snapshot(&state),
+        &relay_visible(&state),
+        &state.stored.security,
+    ))
+}
+
+async fn usage(State(state): State<std::sync::Arc<AppState>>, uri: axum::http::Uri) -> Json<Value> {
+    let view = state.activity.lock().map_or_else(
+        |_| json!({}),
+        |store| dashboard::usage_view(&store, uri.query(), now_ms()),
+    );
+    Json(view)
+}
+
+async fn events(
+    State(state): State<std::sync::Arc<AppState>>,
+    uri: axum::http::Uri,
+) -> Json<Value> {
+    let view = state.activity.lock().map_or_else(
+        |_| json!({ "events": [], "inFlight": [] }),
+        |mut store| dashboard::events_view(&mut store, uri.query(), now_ms()),
+    );
+    Json(view)
+}
+
+/// Peer address: `ConnectInfo` over a socket, `None`
+/// in-process. Admin reads are loopback-only with the
+/// original's 403; a missing peer fails closed.
+#[derive(Clone, Copy)]
+struct PeerAddr(Option<std::net::SocketAddr>);
+
+impl<S> axum::extract::FromRequestParts<S> for PeerAddr
+where
+    S: Send + Sync,
+{
+    type Rejection = std::convert::Infallible;
+
+    #[allow(clippy::unused_async_trait_impl)] // trait shape
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            parts
+                .extensions
+                .get::<ConnectInfo<std::net::SocketAddr>>()
+                .map(|ConnectInfo(addr)| *addr),
+        ))
+    }
+}
+
+fn admin_guard(peer: PeerAddr) -> Result<(), Response> {
+    let allowed = peer
+        .0
+        .is_some_and(|addr| dashboard::is_loopback_host(&addr.ip().to_string()));
+    if allowed {
+        Ok(())
+    } else {
+        Err(reply_response(
+            403,
+            Some("application/json"),
+            dashboard::err_body(dashboard::ADMIN_FORBIDDEN_MESSAGE)
+                .to_string()
+                .into_bytes(),
+        ))
+    }
+}
+
+async fn dashboard_config(
+    State(state): State<std::sync::Arc<AppState>>,
+    peer: PeerAddr,
+) -> Response {
+    if let Err(response) = admin_guard(peer) {
+        return response;
+    }
+    let content = std::fs::read(&state.config_file).ok();
+    let (saved, invalid) = router_core::config_store::load_from_bytes(content.as_deref());
+    let path = state.config_file.display().to_string();
+    let warnings = router_core::config_store::load_config_warnings(&path, content.as_deref());
+    // Running settings: stored config with the effective
+    // bind/port this process actually serves.
+    let mut running = state.stored.clone();
+    running.port = i64::from(state.bind.port());
+    running.bind = state.bind.ip().to_string();
+    let view = dashboard::config_view(&dashboard::ConfigViewInput {
+        path: &path,
+        exists: state.config_file.exists(),
+        invalid,
+        warnings,
+        saved: &saved,
+        running: &running,
+        upstreams: vec!["zen".to_string(), "kilo".to_string()],
+        port_flag: state.port_flag,
+        bind_flag: state.bind_flag,
+        unsafe_allow_non_loopback: false,
+        can_restart: false,
+    });
+    reply_response(200, Some("application/json"), view.to_string().into_bytes())
+}
+
+async fn dashboard_logs(
+    State(state): State<std::sync::Arc<AppState>>,
+    peer: PeerAddr,
+    uri: axum::http::Uri,
+) -> Response {
+    if let Err(response) = admin_guard(peer) {
+        return response;
+    }
+    // Our daemon log (`start --bg`); the original tails
+    // `logs/bansosd.log` under its state dir.
+    let file = state.data_dir.join("9router-rs.log");
+    let tail = read_tail(&file, 512 * 1024);
+    let view = dashboard::logs_view(
+        &file.display().to_string(),
+        tail.as_ref()
+            .map(|(buf, truncated)| (buf.as_slice(), *truncated)),
+        uri.query(),
+    );
+    reply_response(200, Some("application/json"), view.to_string().into_bytes())
+}
+
+/// Last `cap` bytes of a file plus whether it was longer
+/// (`tailLines` reads at most the final 512KiB).
+fn read_tail(file: &std::path::Path, cap: u64) -> Option<(Vec<u8>, bool)> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut handle = std::fs::File::open(file).ok()?;
+    let size = handle.metadata().ok()?.len();
+    let start = size.saturating_sub(cap);
+    handle.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::new();
+    handle.read_to_end(&mut buf).ok()?;
+    Some((buf, start > 0))
+}
+
+async fn dashboard_doctor(
+    State(state): State<std::sync::Arc<AppState>>,
+    peer: PeerAddr,
+) -> Response {
+    if let Err(response) = admin_guard(peer) {
+        return response;
+    }
+    let content = std::fs::read(&state.config_file).ok();
+    let warnings = router_core::config_store::load_config_warnings(
+        &state.config_file.display().to_string(),
+        content.as_deref(),
+    );
+    let view = dashboard::doctor_view(env!("CARGO_PKG_VERSION"), &warnings, &state.stored.security);
+    reply_response(200, Some("application/json"), view.to_string().into_bytes())
+}
+
+async fn dashboard_relay(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
+    let content = std::fs::read(state.data_dir.join("relay-state.json")).ok();
+    Json(dashboard::relay_view(
+        content.as_deref(),
+        &state.stored.security,
+    ))
+}
+
 async fn fetch_catalog(state: &AppState) -> Vec<ModelDef> {
     if let Ok(cached) = state.catalog.lock()
         && let Some(models) = cached.clone()
     {
         return models;
     }
+    state.catalog_refreshing.store(true, Ordering::Relaxed);
     let fetched = fetch_catalog_live(state).await;
     let mut models = fetched.unwrap_or_else(zen_seed_models);
     if let Some(kilo) = fetch_kilo_catalog_live(state).await {
@@ -132,6 +379,8 @@ async fn fetch_catalog(state: &AppState) -> Vec<ModelDef> {
     if let Ok(mut cached) = state.catalog.lock() {
         *cached = Some(models.clone());
     }
+    state.catalog_ready.store(true, Ordering::Relaxed);
+    state.catalog_refreshing.store(false, Ordering::Relaxed);
     models
 }
 
@@ -282,6 +531,8 @@ struct UpstreamReply {
     headers: BTreeMap<String, String>,
     body: Vec<u8>,
     model_id: String,
+    /// Serving upstream id (`zen`/`kilo`), for activity.
+    source: String,
     responses_wire: bool,
 }
 
@@ -290,6 +541,10 @@ struct ForwardError {
     message: String,
     typ: String,
     retry_after_ms: i64,
+    /// Model/upstream the attempt died on, for activity;
+    /// empty when resolution never got that far.
+    model: String,
+    source: String,
 }
 
 fn forward_error(status: i64, message: String) -> ForwardError {
@@ -298,7 +553,16 @@ fn forward_error(status: i64, message: String) -> ForwardError {
         message,
         typ: String::new(),
         retry_after_ms: 0,
+        model: String::new(),
+        source: String::new(),
     }
+}
+
+fn forward_error_for(model: &ModelDef, status: i64, message: String) -> ForwardError {
+    let mut error = forward_error(status, message);
+    error.model.clone_from(&model.id);
+    error.source.clone_from(&model.source);
+    error
 }
 
 async fn chat_completions(
@@ -306,10 +570,11 @@ async fn chat_completions(
     caller_headers: HeaderMap,
     body: String,
 ) -> Response {
+    let started = std::time::Instant::now();
     let Some(parsed) = parse_request_body(&body) else {
         return error_response(400, "", "invalid request body", 0);
     };
-    match forward_chat(&state, &caller_headers, &parsed).await {
+    match forward_chat(&state, &caller_headers, &parsed, "chat", started).await {
         Ok(reply) => {
             // CPU-bound wire translation (responses decode, tool
             // filter) off the async workers.
@@ -347,8 +612,157 @@ fn reply_response(status: u16, content_type: Option<&str>, body: Vec<u8>) -> Res
 /// stored retry budget) and failover (combo order, else
 /// closest-shape pick), per bansos `forward`. Decision cores are
 /// recorded in `porting/units/combo-failover`.
-#[allow(clippy::too_many_lines)] // attempt driver mirrors bansos forward
+/// Forward + activity recording: in-flight registration while
+/// the attempt driver runs, then one completed/error event
+/// (`recordCompletion`/`recordError` in the original).
 async fn forward_chat(
+    state: &std::sync::Arc<AppState>,
+    caller_headers: &HeaderMap,
+    parsed: &router_translator::value::Value,
+    kind: &str,
+    started: std::time::Instant,
+) -> Result<UpstreamReply, ForwardError> {
+    let requested = parsed
+        .get("model")
+        .and_then(|m| m.as_str())
+        .unwrap_or("big-pickle")
+        .to_string();
+    let client = dashboard::detect_harness(
+        caller_headers
+            .get("x-bansos-client")
+            .and_then(|v| v.to_str().ok()),
+        caller_headers
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok()),
+    );
+    let source_of = |model: &str| {
+        failover::resolve_model(&catalog_snapshot(state), model)
+            .map_or_else(|| "unknown".to_string(), |found| found.source.clone())
+    };
+    let flight = state.activity.lock().map_or(0, |mut store| {
+        store.start_request(activity::InFlight {
+            id: 0,
+            timestamp: now_ms(),
+            client: client.clone(),
+            model: requested.clone(),
+            requested_model: requested.clone(),
+            upstream: source_of(&requested),
+        })
+    });
+    let result = forward_chat_inner(state, caller_headers, parsed).await;
+    let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+    if let Ok(mut store) = state.activity.lock() {
+        store.end_request(flight);
+        match &result {
+            Ok(reply) => {
+                let usage = usage_from_reply(reply);
+                store.record(
+                    activity::Input {
+                        kind: kind.to_string(),
+                        model: reply.model_id.clone(),
+                        requested_model: requested.clone(),
+                        upstream: reply.source.clone(),
+                        input_tokens: usage.map_or(0, |u| u.input),
+                        output_tokens: usage.map_or(0, |u| u.output),
+                        // recordCompletion always sets cachedTokens
+                        // (0 when the upstream reported none).
+                        cached_tokens: Some(usage.map_or(0, |u| u.cached)),
+                        duration_ms,
+                        status: "ok".to_string(),
+                        status_code: None,
+                        finish_reason: finish_reason_from_reply(reply),
+                        tool_calls: None,
+                        failover_from: if reply.model_id == requested {
+                            String::new()
+                        } else {
+                            requested.clone()
+                        },
+                        client,
+                    },
+                    now_ms(),
+                );
+            }
+            Err(error) => {
+                let model = if error.model.is_empty() {
+                    requested.clone()
+                } else {
+                    error.model.clone()
+                };
+                let upstream = if error.source.is_empty() {
+                    source_of(&requested)
+                } else {
+                    error.source.clone()
+                };
+                store.record(
+                    activity::Input {
+                        kind: kind.to_string(),
+                        model,
+                        requested_model: requested.clone(),
+                        upstream,
+                        duration_ms,
+                        status: "error".to_string(),
+                        status_code: Some(error.status),
+                        client,
+                        ..activity::Input::default()
+                    },
+                    now_ms(),
+                );
+            }
+        }
+    }
+    result
+}
+
+/// Usage from a buffered reply: JSON body directly, SSE by
+/// scanning frames for the last usage-bearing chunk.
+fn usage_from_reply(reply: &UpstreamReply) -> Option<dashboard::TokenUsage> {
+    if let Ok(value) = serde_json::from_slice::<Value>(&reply.body)
+        && let Some(usage) = dashboard::extract_usage(&value)
+    {
+        return Some(usage);
+    }
+    let text = String::from_utf8_lossy(&reply.body);
+    let mut found = None;
+    for line in text.lines() {
+        if let Some(data) = line.strip_prefix("data:")
+            && let Ok(value) = serde_json::from_str::<Value>(data.trim())
+            && let Some(usage) = dashboard::extract_usage(&value)
+        {
+            found = Some(usage);
+        }
+    }
+    found
+}
+
+fn finish_reason_from_reply(reply: &UpstreamReply) -> String {
+    let from_value = |value: &Value| {
+        value
+            .get("choices")
+            .and_then(|choices| choices.get(0))
+            .and_then(|choice| choice.get("finish_reason"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    if let Ok(value) = serde_json::from_slice::<Value>(&reply.body)
+        && let Some(reason) = from_value(&value)
+    {
+        return reason;
+    }
+    let text = String::from_utf8_lossy(&reply.body);
+    let mut found = String::new();
+    for line in text.lines() {
+        if let Some(data) = line.strip_prefix("data:")
+            && let Ok(value) = serde_json::from_str::<Value>(data.trim())
+            && let Some(reason) = from_value(&value)
+        {
+            found = reason;
+        }
+    }
+    found
+}
+
+#[allow(clippy::too_many_lines)] // attempt driver mirrors bansos forward
+async fn forward_chat_inner(
     state: &std::sync::Arc<AppState>,
     caller_headers: &HeaderMap,
     parsed: &router_translator::value::Value,
@@ -404,7 +818,8 @@ async fn forward_chat(
     };
     if allowed && failover::capability(parsed, &current).2 {
         let what = failover::capability(parsed, &current).3;
-        transient = Some(forward_error(
+        transient = Some(forward_error_for(
+            &current,
             400,
             format!("model {} does not support {what}", current.id),
         ));
@@ -429,7 +844,8 @@ async fn forward_chat(
             }
         });
         if remaining > 0 {
-            let mut error = forward_error(
+            let mut error = forward_error_for(
+                &current,
                 429,
                 "model is cooling down after a recent rate limit; retry shortly or pick another model"
                     .to_string(),
@@ -471,7 +887,7 @@ async fn forward_chat(
                     current.source
                 )
             };
-            let mut error = forward_error(403, message);
+            let mut error = forward_error_for(&current, 403, message);
             error.typ = "security_policy_error".to_string();
             return Err(error);
         }
@@ -479,7 +895,7 @@ async fn forward_chat(
         let mut reply = match send_once(state, caller_headers, &current, parsed.clone()).await {
             Ok(reply) => reply,
             Err(error) => {
-                transient = Some(forward_error(502, error.message));
+                transient = Some(forward_error_for(&current, 502, error.message));
                 match failover::select_failover(
                     &current,
                     &catalog,
@@ -539,6 +955,7 @@ async fn forward_chat(
                     headers: BTreeMap::new(),
                     body: Vec::new(),
                     model_id: current.id.clone(),
+                    source: current.source.clone(),
                     responses_wire: false,
                 };
                 break;
@@ -551,7 +968,8 @@ async fn forward_chat(
                 err_msg = format!("upstream returned HTTP {}", reply.status);
             }
             if err_code == "PAID_MODEL_AUTH_REQUIRED" {
-                let mut error = forward_error(
+                let mut error = forward_error_for(
+                    &current,
                     401,
                     format!(
                         "{} is a paid {} model and needs a signed-in account with credits or a BYOK route (set KILO_API_KEY, or kiloApiKey + kiloModels in ~/.bansos/config.json, then restart). Anonymous access only covers free models, rate-limited per IP.",
@@ -573,7 +991,11 @@ async fn forward_chat(
                     .get("retry-after-ms")
                     .map_or("", String::as_str),
             ) else {
-                return Err(forward_error(i64::from(reply.status), err_msg));
+                return Err(forward_error_for(
+                    &current,
+                    i64::from(reply.status),
+                    err_msg,
+                ));
             };
             let wait_ms = state
                 .cooldowns
@@ -581,7 +1003,7 @@ async fn forward_chat(
                 .map_or(classified.wait_ms.max(0), |mut c| {
                     c.apply_mark(&current.id, classified, now_ms())
                 });
-            let mut error = forward_error(i64::from(reply.status), err_msg);
+            let mut error = forward_error_for(&current, i64::from(reply.status), err_msg);
             error.retry_after_ms = wait_ms;
             transient = Some(error);
             match failover::select_failover(
@@ -603,7 +1025,7 @@ async fn forward_chat(
 
         if let Some(message) = failover::envelope_error(&reply.body, reply.content_type.as_deref())
         {
-            transient = Some(forward_error(502, message));
+            transient = Some(forward_error_for(&current, 502, message));
             match failover::select_failover(
                 &current,
                 &catalog,
@@ -622,7 +1044,7 @@ async fn forward_chat(
         }
         let peeked = failover::peek_stream_error(&reply.body, reply.content_type.as_deref());
         if !peeked.is_empty() {
-            transient = Some(forward_error(502, peeked));
+            transient = Some(forward_error_for(&current, 502, peeked));
             match failover::select_failover(
                 &current,
                 &catalog,
@@ -804,6 +1226,7 @@ async fn send_once(
                 headers: outcome.headers.clone(),
                 body: outcome.body,
                 model_id: model.id.clone(),
+                source: model.source.clone(),
                 responses_wire: plan.responses_wire,
             })
         }
@@ -878,6 +1301,7 @@ async fn kilo_chat(
                         headers: resp_headers,
                         body: bytes.to_vec(),
                         model_id: model.id.clone(),
+                        source: model.source.clone(),
                         responses_wire: false,
                     })
                 }
@@ -1349,6 +1773,7 @@ async fn messages(
     caller_headers: HeaderMap,
     body: String,
 ) -> Response {
+    let started = std::time::Instant::now();
     // CPU-bound parse/translation off the async workers.
     let parsed = tokio::task::spawn_blocking(move || {
         let value = TtValue::parse(&body).map_err(|_| "invalid JSON body".to_string())?;
@@ -1381,7 +1806,8 @@ async fn messages(
         Err(_) => return anthropic_error_response(500, "translation failed"),
     };
     let _ = &model;
-    let reply = match forward_chat(&state, &caller_headers, &chat_body).await {
+    let reply = match forward_chat(&state, &caller_headers, &chat_body, "anthropic", started).await
+    {
         Ok(reply) => reply,
         Err(e) => {
             let status = u16::try_from(e.status).unwrap_or(502);
@@ -1530,6 +1956,7 @@ async fn responses(
     caller_headers: HeaderMap,
     body: String,
 ) -> Response {
+    let started = std::time::Instant::now();
     let parsed = tokio::task::spawn_blocking(move || {
         let value = TtValue::parse(&body).map_err(|_| "invalid JSON body".to_string())?;
         let envelope = router_translator::responses::parse_responses_turn(&value);
@@ -1569,7 +1996,8 @@ async fn responses(
     let Ok(chat_body) = chat_body else {
         return responses_err_body(500, "translation failed");
     };
-    let reply = match forward_chat(&state, &caller_headers, &chat_body).await {
+    let reply = match forward_chat(&state, &caller_headers, &chat_body, "responses", started).await
+    {
         Ok(reply) => reply,
         Err(e) => return responses_forward_error(e.status, &e.message),
     };
@@ -1591,7 +2019,11 @@ async fn responses(
 pub async fn serve(config: Config) -> Result<(), router_core::Error> {
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
     tracing::info!(bind = %config.bind, "9router-rs listening");
-    axum::serve(listener, app(&config)).await?;
+    axum::serve(
+        listener,
+        app(&config).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -1645,6 +2077,95 @@ mod tests {
         assert!(!text.contains("secret-key"), "{text}");
     }
 
+    #[tokio::test]
+    async fn dashboard_reads_and_admin_guard() {
+        async fn get(
+            config: &Config,
+            uri: &str,
+            peer: Option<std::net::SocketAddr>,
+        ) -> (StatusCode, String) {
+            let mut request = Request::builder().uri(uri);
+            if let Some(addr) = peer {
+                request = request.extension(ConnectInfo(addr));
+            }
+            let response = app(config)
+                .oneshot(request.body(Body::empty()).expect("request builds"))
+                .await
+                .expect("router responds");
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body reads");
+            (status, String::from_utf8(body.to_vec()).expect("utf8 body"))
+        }
+        let dir = std::env::temp_dir().join(format!("dashboard-reads-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(
+            dir.join("config.json"),
+            br#"{"port":20128,"combos":[{"name":"fast","models":["big-pickle"]}],"kiloApiKey":"secret-key"}"#,
+        )
+        .expect("config writes");
+        std::fs::write(dir.join("9router-rs.log"), "one\ntwo\n").expect("log writes");
+        let (stored, invalid) = router_core::config_store::load_from_bytes(Some(
+            br#"{"port":20128,"combos":[{"name":"fast","models":["big-pickle"]}],"kiloApiKey":"secret-key"}"#,
+        ));
+        assert!(!invalid);
+        let config = Config {
+            data_dir: dir.clone(),
+            stored,
+            ..Config::default()
+        };
+
+        let loopback: std::net::SocketAddr = "127.0.0.1:5000".parse().expect("addr");
+        let remote: std::net::SocketAddr = "192.168.1.9:5000".parse().expect("addr");
+
+        let (status, text) = get(&config, "/health", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(text.contains(r#""catalogReady":false"#), "{text}");
+        assert!(text.contains(r#""modelCount":10"#), "{text}");
+
+        let (status, text) = get(&config, "/bansos-go/status", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(text.contains(r#""id":"zen","models":10"#), "{text}");
+        assert!(!text.contains("secret-key"), "{text}");
+
+        let (status, text) = get(&config, "/bansos-go/usage?window=today", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(text.contains(r#""totalRequests":0"#), "{text}");
+
+        let (status, text) = get(&config, "/bansos-go/events?limit=5", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(text.contains(r#""events":[]"#), "{text}");
+
+        // Admin reads: remote and missing peer fail closed.
+        for peer in [Some(remote), None] {
+            let (status, text) = get(&config, "/bansos-go/config", peer).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert!(text.contains("settings can only be changed"), "{text}");
+        }
+        let (status, text) = get(&config, "/bansos-go/config", Some(loopback)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(text.contains(r#""exists":true"#), "{text}");
+        assert!(text.contains(r#""canRestart":false"#), "{text}");
+        assert!(!text.contains("secret-key"), "{text}");
+
+        let (status, text) = get(&config, "/bansos-go/logs?lines=1", Some(loopback)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(text.contains(r#""lines":["two"]"#), "{text}");
+
+        let (status, text) = get(&config, "/bansos-go/doctor", Some(loopback)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(text.contains(r#""update":null"#), "{text}");
+        assert!(text.contains(r#""harnesses":[]"#), "{text}");
+
+        let (status, text) = get(&config, "/bansos-go/relay", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(text.contains(r#""locked":false"#), "{text}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn reply(status: u16, content_type: &str, body: &str, responses_wire: bool) -> UpstreamReply {
         UpstreamReply {
             status,
@@ -1652,6 +2173,7 @@ mod tests {
             headers: BTreeMap::new(),
             body: body.as_bytes().to_vec(),
             model_id: "big-pickle".to_string(),
+            source: "zen".to_string(),
             responses_wire,
         }
     }

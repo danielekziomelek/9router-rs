@@ -18,6 +18,18 @@
 
 ### Added
 
+- Dashboard READ APIs + activity recording, ported from
+  bansos-router-go under rust-anything (3713/3713 exact, gate
+  passed, fuzz 204/204 + 201/201 + 4054/4054 + 4057/4057),
+  landed as `router-server::{dashboard,activity}`: `GET
+  /health`, `/bansos-go/status|config|logs|doctor|relay|usage|
+  events` under the bansos prefix (config/logs/doctor
+  loopback-only; settings views never expose keys), doctor-lite
+  (`update: null`, `harnesses: []`), and completed/error forward
+  activity persisted as month JSONL + day rollups. Backup,
+  adapters, autostart, write endpoints and the UI bundle remain
+  unported.
+
 - Combo failover execution + same-model retry enforcement:
   `combo/<name>` requests walk members in order (else
   closest-shape failover), 429/5xx retries with

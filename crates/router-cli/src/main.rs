@@ -94,11 +94,15 @@ fn start_bg(config: &Config) -> anyhow::Result<()> {
     cmd.arg("serve")
         .arg("--port")
         .arg(config.bind.port().to_string())
-        .env("ROUTER_HOST", config.bind.ip().to_string())
         .env("ROUTER_DATA_DIR", &config.data_dir)
-        .stdin(std::process::Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log);
+        .stdin(std::process::Stdio::null());
+    // Only pin the host in the child when it is not the default,
+    // so the dashboard bind flag reflects a real pin, not the
+    // daemon handoff. A file-set bind is re-read by the child.
+    if !config.bind.ip().is_loopback() || config.bind_flag {
+        cmd.env("ROUTER_HOST", config.bind.ip().to_string());
+    }
+    cmd.stdout(log.try_clone()?).stderr(log);
     let mut child = cmd.spawn()?;
     let pid = child.id();
     std::fs::write(pid_file(config), format!("{pid} {}", config.bind.port()))?;
@@ -256,6 +260,7 @@ async fn main() -> anyhow::Result<()> {
             let mut config = Config::from_env()?;
             if let Some(port) = port {
                 config.bind.set_port(port);
+                config.port_flag = true;
             }
             router_server::serve(config).await?;
         }
@@ -263,6 +268,7 @@ async fn main() -> anyhow::Result<()> {
             let mut config = Config::from_env()?;
             if let Some(port) = port {
                 config.bind.set_port(port);
+                config.port_flag = true;
             }
             if bg {
                 start_bg(&config)?;

@@ -37,6 +37,11 @@ pub struct Config {
     /// The config file existed but was not a valid config object;
     /// defaults are in effect.
     pub config_invalid: bool,
+    /// Port pinned by CLI flag or `ROUTER_PORT` (dashboard
+    /// `flags.port`; a restart would keep it).
+    pub port_flag: bool,
+    /// Bind pinned by `ROUTER_HOST` (dashboard `flags.bind`).
+    pub bind_flag: bool,
 }
 
 impl Default for Config {
@@ -46,6 +51,8 @@ impl Default for Config {
             data_dir: PathBuf::from("data"),
             stored: config_store::default_config(),
             config_invalid: false,
+            port_flag: false,
+            bind_flag: false,
         }
     }
 }
@@ -79,12 +86,14 @@ impl Config {
         }
         config.stored = stored;
         if let Ok(host) = std::env::var("ROUTER_HOST") {
+            config.bind_flag = true;
             let ip = host
                 .parse()
                 .map_err(|_| Error::Config(format!("ROUTER_HOST is not an IP address: {host}")))?;
             config.bind.set_ip(ip);
         }
         if let Ok(port) = std::env::var("ROUTER_PORT") {
+            config.port_flag = true;
             let port = port
                 .parse()
                 .map_err(|_| Error::Config(format!("ROUTER_PORT is not a port: {port}")))?;
