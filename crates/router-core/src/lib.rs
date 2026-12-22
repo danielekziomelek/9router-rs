@@ -80,6 +80,14 @@ impl Config {
         if let Ok(dir) = std::env::var("ROUTER_DATA_DIR") {
             config.data_dir = PathBuf::from(dir);
         }
+        for line in config_store::import_legacy_bansos_config(
+            &config.data_dir,
+            std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .as_deref(),
+        ) {
+            eprintln!("9router-rs: {line}");
+        }
         let (stored, invalid) =
             config_store::load_file(&config_store::config_file(&config.data_dir));
         config.config_invalid = invalid;

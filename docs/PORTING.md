@@ -82,6 +82,8 @@ and rejected. Lanes land one at a time, each gated, each usable.
 
 | F1 combo execution | Go `resolution.go:85` @`82f140b` | **done** | Lane-scoped `resolve_entry`: `oc/`/`opencode/`/`zen/`→Zen, `kc/`/`kilocode/`/`kilo/`→Kilo, remainder exact/suffix only in lane; bare bansos ids unchanged; mismatched prefixes dropped (no misroute); direct prefixed model ids execute; nested combos flattened depth/cycle-guarded; identity keys canonical `opencode/<id>`/`kilocode/<id>` in queue dedupe/tried/cooling/breaker view+reset (same bare id both lanes no longer collapses); strategy honouring: fallback stored order, round-robin rotates start per request — sticky/fusion/smart/etc named gap (stored order, not claimed). rust-anything record 14 (real Go `resolveModelEntry`, nil Repo), diff 5 exact canonical + 9 documented divergences (bare-id support, catalog validation vs Go resolve-anything, zen/kilo spellings, in-lane suffix, empty/case). No provider wire change. |
 
+| C1 config importer | bansos file shape | **done** | Dual-read: canonical `<data_dir>/config.json` wins; absent canonical + `~/.bansos/config.json` present imports canonicalized (known/dashboard keys kept, unknown dropped+logged, security-controlling unknowns kept+flagged), legacy untouched, backup `config.json.bansos-backup` + marker `.bansos-imported`; write path canonical only. Jayden fixture test (combo/fast, port 17070, retry 2/15, body 10485760). Dual-read removal after Jayden device config confirmed migrated. |
+
 ## Bansos elimination plan (Jayden 2026-12-22, no deferral)
 
 Jayden verbatim: "No any bansos-router-go except providers logic

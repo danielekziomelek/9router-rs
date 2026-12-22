@@ -4,6 +4,10 @@
 
 ### Added
 
+- Legacy bansos config import: a `~/.bansos/config.json` is
+  imported into the data dir on first run (backup + marker
+  left behind, legacy file untouched).
+
 - Stub sweep: the remaining visible dashboard routes now answer
   Go-shaped instead of 404 — synthetic connection
   update/reorder/test, provider-node validate/availability

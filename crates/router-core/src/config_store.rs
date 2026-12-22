@@ -1293,6 +1293,94 @@ fn go_dir(path: &str) -> String {
     go_clean(&path[..split])
 }
 
+/// Canonical top-level keys written by the C1 importer.
+/// Bansos legacy keys map 1:1 (same spellings); dashboard raw
+/// keys ride along; anything else is dropped with a log line,
+/// except security-controlling unknowns which are kept and
+/// flagged (never silently dropped).
+const CANONICAL_KEYS: &[&str] = &[
+    "port",
+    "bind",
+    "refreshIntervalMs",
+    "security",
+    "maxBodyBytes",
+    "localUpstreams",
+    "kiloApiKey",
+    "kiloModels",
+    "retry",
+    "combos",
+    "plugins",
+    "comboStrategies",
+    "comboStrategy",
+    "comboMeta",
+    "settings",
+    "navVisibility",
+];
+
+/// C1 legacy import: when `<data_dir>/config.json` is absent
+/// and `~/.bansos/config.json` exists, import it canonicalized
+/// (dual-read), leaving the legacy file untouched, a backup
+/// copy `config.json.bansos-backup` and marker
+/// `.bansos-imported` in the data dir. Returns log lines.
+/// No-op when canonical exists or legacy is absent/invalid.
+pub fn import_legacy_bansos_config(data_dir: &Path, home: Option<&Path>) -> Vec<String> {
+    let canonical = config_file(data_dir);
+    if canonical.exists() {
+        return Vec::new();
+    }
+    let Some(home) = home else {
+        return Vec::new();
+    };
+    let legacy = home.join(".bansos").join("config.json");
+    let Ok(content) = std::fs::read(&legacy) else {
+        return Vec::new();
+    };
+    let Ok(members) = parse_object_raw(&content) else {
+        return vec![format!(
+            "legacy bansos config {} is invalid JSON; not imported",
+            legacy.display()
+        )];
+    };
+    let mut logs = Vec::new();
+    let mut kept: Vec<String> = Vec::new();
+    for (key, _, raw) in &members {
+        let securityish = key.to_lowercase().contains("security")
+            || key.to_lowercase().contains("auth")
+            || key.to_lowercase().contains("token")
+            || key.to_lowercase().contains("key");
+        if CANONICAL_KEYS.contains(&key.as_str()) || securityish {
+            if securityish && !CANONICAL_KEYS.contains(&key.as_str()) {
+                logs.push(format!(
+                    "legacy config key {key:?} kept (security-controlling unknown)"
+                ));
+            }
+            let mut quoted = String::new();
+            append_json_string(&mut quoted, key, false);
+            kept.push(format!("{quoted}:{}", String::from_utf8_lossy(raw)));
+        } else {
+            logs.push(format!("legacy config key {key:?} dropped on import"));
+        }
+    }
+    if std::fs::create_dir_all(data_dir).is_err() {
+        return logs;
+    }
+    let body = format!("{{{}}}\n", kept.join(","));
+    if std::fs::write(data_dir.join("config.json.bansos-backup"), &content).is_ok()
+        && std::fs::write(&canonical, body).is_ok()
+    {
+        let _ = std::fs::write(
+            data_dir.join(".bansos-imported"),
+            format!("imported from {}\n", legacy.display()),
+        );
+        logs.push(format!(
+            "imported legacy bansos config {} -> {} (backup config.json.bansos-backup)",
+            legacy.display(),
+            canonical.display()
+        ));
+    }
+    logs
+}
+
 /// Our config file location: `<data_dir>/config.json`.
 #[must_use]
 pub fn config_file(data_dir: &Path) -> std::path::PathBuf {
@@ -1716,6 +1804,37 @@ mod tests {
         assert!(invalid);
         assert!(config.raw.is_some());
         assert!(config.file_sets("PORT"));
+    }
+
+    #[test]
+    fn legacy_bansos_import_jayden_fixture() {
+        // Jayden stored shape (doctor 2026-12-22): combo/fast
+        // big-pickle + kilo-auto/free, port 17070, retry 2/15.
+        let base = std::env::temp_dir().join(format!("9router-c1-{}", std::process::id()));
+        let home = base.join("home");
+        let data = base.join("data");
+        std::fs::create_dir_all(home.join(".bansos")).expect("mkdir");
+        std::fs::write(
+            home.join(".bansos/config.json"),
+            br#"{"port":17070,"bind":"127.0.0.1","retry":{"maxRetries":2,"maxTimeoutSeconds":15},"maxBodyBytes":10485760,"security":{"mode":"normal","dlp":"redact"},"combos":[{"name":"fast","models":["big-pickle","kilo-auto/free"]}],"unknownJunk":1,"authToken":"x"}"#,
+        )
+        .expect("write legacy");
+        let logs = import_legacy_bansos_config(&data, Some(&home));
+        assert!(logs.iter().any(|l| l.contains("imported")), "{logs:?}");
+        assert!(logs.iter().any(|l| l.contains("unknownJunk")), "{logs:?}");
+        assert!(data.join(".bansos-imported").exists());
+        assert!(data.join("config.json.bansos-backup").exists());
+        let (stored, invalid) = load_file(&config_file(&data));
+        assert!(!invalid);
+        assert_eq!(stored.port, 17070);
+        assert_eq!(stored.retry.max_retries, 2);
+        assert_eq!(stored.combos[0].models, ["big-pickle", "kilo-auto/free"]);
+        // Second run: canonical exists, no-op.
+        assert_eq!(
+            import_legacy_bansos_config(&data, Some(&home)),
+            Vec::<String>::new()
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
