@@ -1,0 +1,214 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "/tmp/9router-dashboard-usage-models-src",
+  "unit": "internal/handlers/",
+  "language": "go",
+  "kind": "ffi",
+  "crate_name": "dashboard-usage-models",
+  "exports": [
+    {
+      "name": "ModelsReadsJSON",
+      "file": "internal/handlers/models_record_export.go",
+      "line": 136,
+      "params": [
+        {
+          "name": "state",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string)",
+      "prototype": "func ModelsReadsJSON(state string) string"
+    },
+    {
+      "name": "ModelsBreakersJSON",
+      "file": "internal/handlers/models_record_export.go",
+      "line": 324,
+      "params": [
+        {
+          "name": "state",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string)",
+      "prototype": "func ModelsBreakersJSON(state string) string"
+    },
+    {
+      "name": "ModelsConsoleJSON",
+      "file": "internal/handlers/models_record_export.go",
+      "line": 374,
+      "params": [
+        {
+          "name": "state",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string)",
+      "prototype": "func ModelsConsoleJSON(state string) string"
+    }
+  ],
+  "classes": [],
+  "js_only": [
+    {
+      "name": "NewChaosHandler",
+      "file": "internal/handlers/chaos.go",
+      "line": 170,
+      "reason": "takes or returns a pointer (`*db.Repo`)"
+    },
+    {
+      "name": "HandleConsoleLogsGet",
+      "file": "internal/handlers/consolelog.go",
+      "line": 28,
+      "reason": "uses `http.ResponseWriter` from another package"
+    },
+    {
+      "name": "HandleDebugTraces",
+      "file": "internal/handlers/consolelog.go",
+      "line": 37,
+      "reason": "uses `http.ResponseWriter` from another package"
+    },
+    {
+      "name": "HandleConsoleLogsExport",
+      "file": "internal/handlers/consolelog.go",
+      "line": 58,
+      "reason": "uses `http.ResponseWriter` from another package"
+    },
+    {
+      "name": "HandleConsoleLogsTail",
+      "file": "internal/handlers/consolelog.go",
+      "line": 75,
+      "reason": "uses `http.ResponseWriter` from another package"
+    },
+    {
+      "name": "HandleConsoleLogsDelete",
+      "file": "internal/handlers/consolelog.go",
+      "line": 103,
+      "reason": "uses `http.ResponseWriter` from another package"
+    },
+    {
+      "name": "HandleConsoleLogsLevelGet",
+      "file": "internal/handlers/consolelog.go",
+      "line": 110,
+      "reason": "uses `http.ResponseWriter` from another package"
+    },
+    {
+      "name": "HandleConsoleLogsLevelPut",
+      "file": "internal/handlers/consolelog.go",
+      "line": 119,
+      "reason": "uses `http.ResponseWriter` from another package"
+    },
+    {
+      "name": "HandleConsoleLogsStream",
+      "file": "internal/handlers/consolelog.go",
+      "line": 186,
+      "reason": "uses `http.ResponseWriter` from another package"
+    },
+    {
+      "name": "NewTokenSaverConfig",
+      "file": "internal/handlers/router.go",
+      "line": 34,
+      "reason": "type alias `TokenSaverConfig` resolves to `shared.TokenSaverConfig`: uses `shared.TokenSaverConfig` from another package"
+    },
+    {
+      "name": "SetupConsoleLogRoutes",
+      "file": "internal/handlers/router.go",
+      "line": 46,
+      "reason": "uses `chi.Router` from another package"
+    },
+    {
+      "name": "SetupServerRouter",
+      "file": "internal/handlers/router.go",
+      "line": 151,
+      "reason": "uses `chi.Router` from another package"
+    },
+    {
+      "name": "SetupDashboardRoutes",
+      "file": "internal/handlers/router_dashboard_routes.go",
+      "line": 21,
+      "reason": "uses `chi.Router` from another package"
+    },
+    {
+      "name": "SetupRoutes",
+      "file": "internal/handlers/router_routes.go",
+      "line": 22,
+      "reason": "`interface {\n\tGet(pattern string, handlerFn http.HandlerFunc)\n\tPost(pattern string, handlerFn http.HandlerFunc)\n\tPut(pattern string, handlerFn http.HandlerFunc)\n\tPatch(pattern string, handlerFn http.HandlerFunc)\n\tDelete(pattern string, handlerFn http.HandlerFunc)\n\tOptions(pattern string, handlerFn http.HandlerFunc)\n\tHandleFunc(pattern string, handlerFn http.HandlerFunc)\n}`: values of any type"
+    },
+    {
+      "name": "HandleShutdown",
+      "file": "internal/handlers/shutdown.go",
+      "line": 23,
+      "reason": "uses `http.ResponseWriter` from another package"
+    },
+    {
+      "name": "HandleSuggestedModels",
+      "file": "internal/handlers/suggestedmodels.go",
+      "line": 354,
+      "reason": "uses `http.ResponseWriter` from another package"
+    },
+    {
+      "name": "HandleUsageChart",
+      "file": "internal/handlers/usage_chart.go",
+      "line": 208,
+      "reason": "takes or returns a pointer (`*db.Repo`)"
+    },
+    {
+      "name": "HandleUsageDashboard",
+      "file": "internal/handlers/usage_dashboard.go",
+      "line": 416,
+      "reason": "takes or returns a pointer (`*db.Repo`)"
+    },
+    {
+      "name": "HandleUsageExport",
+      "file": "internal/handlers/usage_export.go",
+      "line": 51,
+      "reason": "takes or returns a pointer (`*db.Repo`)"
+    },
+    {
+      "name": "HandleUsageStats",
+      "file": "internal/handlers/usage_stats.go",
+      "line": 248,
+      "reason": "takes or returns a pointer (`*db.Repo`)"
+    },
+    {
+      "name": "HandleRequestDetails",
+      "file": "internal/handlers/usage_stats_details.go",
+      "line": 38,
+      "reason": "takes or returns a pointer (`*db.Repo`)"
+    },
+    {
+      "name": "HandleRequestDetail",
+      "file": "internal/handlers/usage_stats_details.go",
+      "line": 136,
+      "reason": "takes or returns a pointer (`*db.Repo`)"
+    },
+    {
+      "name": "HandleUsageStream",
+      "file": "internal/handlers/usage_stream.go",
+      "line": 17,
+      "reason": "takes or returns a pointer (`*db.Repo`)"
+    }
+  ]
+}
