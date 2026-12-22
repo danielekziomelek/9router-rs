@@ -1,0 +1,91 @@
+name: Android artifact
+
+# Manual dispatch only: builds the Termux/Android arm64 binary on a free
+# standard runner (public repo) so device probes don't compile on-device.
+# No per-commit runs, no cache storage. Artifact only — releases stay
+# tag-driven in release.yml.
+#
+# Provenance (Pax critique 2026-12-22): this binary holds provider
+# credentials, so the delivery path is a trust decision. Actions are
+# pinned by commit SHA (version in the trailing comment), toolchains are
+# exact, cargo builds --locked, the web install is --frozen-lockfile, and
+# the binary gets a GitHub build-provenance attestation (Sigstore) tying
+# it to this repo + commit + workflow, plus a .sha256 in the artifact.
+# Verify on device with sha256sum -c, and anywhere with:
+#   gh attestation verify 9router-rs -R jamesandrs/9router-rs
+# "Repeatable", not "reproducible", until two clean builds hash-identical.
+# Public repo: run logs and artifacts are publicly visible — never print
+# tokens or config in steps.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  android-arm64:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # OIDC token for the provenance attestation
+      attestations: write # store the attestation
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # rust-toolchain.toml tracks latest stable for development; this pin
+      # is the provenance snapshot for artifact builds — bump it when
+      # stable moves (checked 2026-12-22: stable = 1.100.1).
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: 1.100.1
+          targets: aarch64-linux-android
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+      - name: Build dashboard (Bun + vite-plus; dist is never committed)
+        working-directory: web
+        # web/bun.lock pins every dependency (vite-plus 1.11.1 today);
+        # --frozen-lockfile fails instead of re-resolving.
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+      - name: Install Android NDK
+        uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1.6.0
+        with:
+          ndk-version: r27c
+      - name: Cross-build aarch64-linux-android
+        run: |
+          TC="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64"
+          mkdir -p "$HOME/ndk-cxx" .cargo
+          # Isolated -L dir with ONLY the static libc++ archives: pointing
+          # -L at the sysroot lib dir makes -lc resolve to static libc.a
+          # and the link dies on undefined pthread_atfork.
+          cp "$TC/sysroot/usr/lib/aarch64-linux-android/libc++_static.a" \
+             "$TC/sysroot/usr/lib/aarch64-linux-android/libc++abi.a" "$HOME/ndk-cxx/"
+          cat > .cargo/config.toml <<EOF
+          [target.aarch64-linux-android]
+          linker = "$TC/bin/aarch64-linux-android21-clang"
+          rustflags = ["-L", "$HOME/ndk-cxx", "-l", "static=c++_static", "-l", "static=c++abi"]
+          EOF
+          export ANDROID_NDK_HOME="$ANDROID_NDK_ROOT"
+          export AR_aarch64_linux_android="$TC/bin/llvm-ar"
+          export RANLIB_aarch64_linux_android="$TC/bin/llvm-ranlib"
+          export BINDGEN_EXTRA_CLANG_ARGS="--sysroot=$TC/sysroot --target=aarch64-linux-android21"
+          # NOTE: do NOT set CC/CXX — btls-sys presets CMAKE_C_COMPILER from
+          # them and breaks its NDK toolchain-file configure (FindThreads).
+          # build.rs deps (btls-sys) run arbitrary build-time code; scrutinize
+          # their updates like any dependency bump.
+          cargo build --release --locked --target aarch64-linux-android -p router-cli
+          cp target/aarch64-linux-android/release/9router-rs .
+          sha256sum 9router-rs > 9router-rs.sha256
+          cat 9router-rs.sha256
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: 9router-rs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: 9router-rs-aarch64-linux-android
+          path: |
+            9router-rs
+            9router-rs.sha256
+          if-no-files-found: error
