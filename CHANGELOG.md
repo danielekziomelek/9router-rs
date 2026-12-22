@@ -40,6 +40,15 @@
   `/api/auth/status`). The `/api/*` surface behind the pages
   lands in following units.
 
+- Dashboard core `/api` reads from 9router-go handlers under
+  rust-anything (2912/2912 exact, gate passed): settings
+  (sanitized config passthrough, plugin toggles overlaid, no
+  key material), synthetic OpenCode Free + Kilo Code
+  connections, provider catalog, combos, empty
+  keys/nodes/notifications, version/health, suggested-models
+  behind an exact two-URL allowlist. Usage/models reads and
+  writes land in following units.
+
 - Dashboard READ APIs + activity recording, ported from
   bansos-router-go under rust-anything (3713/3713 exact, gate
   passed, fuzz 204/204 + 201/201 + 4054/4054 + 4057/4057),

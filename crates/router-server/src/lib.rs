@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub mod activity;
 pub mod dashboard;
+pub mod dashboard_api;
 pub mod failover;
 pub mod web_ui;
 use std::sync::Mutex;
@@ -29,7 +30,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use axum::body::Body;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::Response;
+use axum::response::{IntoResponse as _, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use router_core::Config;
@@ -128,10 +129,9 @@ pub fn app(config: &Config) -> Router {
         .route("/bansos-go/doctor", get(dashboard_doctor))
         .route("/bansos-go/doctor/", get(dashboard_doctor))
         .route("/bansos-go/relay", get(dashboard_relay))
-        .route("/bansos-go/relay/", get(dashboard_relay))
-        // Dashboard boot contract: auth is off (requireLogin
-        // false), so the SPA opens straight in. Full /api reads
-        // land in the next dashboard unit.
+        .route("/bansos-go/relay/", get(dashboard_relay));
+    router = dashboard_api_routes(router);
+    router = router
         .route("/api/settings/require-login", get(require_login))
         .route("/api/auth/status", get(auth_status))
         .route("/v1/models", get(models))
@@ -178,6 +178,41 @@ pub fn app(config: &Config) -> Router {
     router.layer(TraceLayer::new_for_http()).with_state(state)
 }
 
+/// Dashboard core `/api` read routes, trailing-slash
+/// variants included like the bansos reads.
+fn dashboard_api_routes(
+    router: Router<std::sync::Arc<AppState>>,
+) -> Router<std::sync::Arc<AppState>> {
+    router
+        .route("/api/settings", get(api_settings))
+        .route("/api/settings/", get(api_settings))
+        .route("/api/connections", get(api_connections))
+        .route("/api/connections/", get(api_connections))
+        .route("/api/providers/catalog", get(api_providers_catalog))
+        .route("/api/providers/catalog/", get(api_providers_catalog))
+        .route("/api/providers/client", get(api_providers_client))
+        .route("/api/providers/client/", get(api_providers_client))
+        .route("/api/providers/suggested-models", get(api_suggested_models))
+        .route(
+            "/api/providers/suggested-models/",
+            get(api_suggested_models),
+        )
+        .route("/api/combos", get(api_combos))
+        .route("/api/combos/", get(api_combos))
+        .route("/api/provider-nodes", get(api_provider_nodes))
+        .route("/api/provider-nodes/", get(api_provider_nodes))
+        .route("/api/keys", get(api_keys))
+        .route("/api/keys/", get(api_keys))
+        .route("/api/notifications", get(api_notifications))
+        .route("/api/notifications/", get(api_notifications))
+        .route("/api/version", get(api_version))
+        .route("/api/version/", get(api_version))
+        .route("/api/health", get(api_health))
+        .route("/api/health/", get(api_health))
+    // Dashboard boot contract: auth is off (requireLogin
+    // false), so the SPA opens straight in.
+}
+
 async fn healthz() -> Json<Value> {
     Json(json!({
         "status": "ok",
@@ -208,6 +243,16 @@ async fn providers(State(state): State<std::sync::Arc<AppState>>) -> Json<Value>
     let mut config = serde_json::to_value(&state.stored).unwrap_or_else(|_| json!({}));
     if let Some(object) = config.as_object_mut() {
         object.remove("kiloApiKey");
+        // Local upstream entries carry their own keys; strip
+        // them too, keeping the route/shape otherwise.
+        if let Some(upstreams) = object
+            .get_mut("localUpstreams")
+            .and_then(Value::as_array_mut)
+        {
+            for upstream in upstreams.iter_mut().filter_map(Value::as_object_mut) {
+                upstream.remove("apiKey");
+            }
+        }
         object.insert(
             "kiloApiKeySet".to_string(),
             json!(!state.stored.kilo_api_key.is_empty()),
@@ -422,6 +467,212 @@ async fn dashboard_relay(State(state): State<std::sync::Arc<AppState>>) -> Json<
         content.as_deref(),
         &state.stored.security,
     ))
+}
+
+// ---------- dashboard core /api reads (dashboard_api) ----------
+
+/// Stored config re-read from disk for freshness (like
+/// `dashboard_config`); the in-memory copy stands in when no
+/// file exists yet.
+fn fresh_stored(state: &AppState) -> router_core::config_store::StoredConfig {
+    match std::fs::read(&state.config_file) {
+        Ok(content) => router_core::config_store::load_from_bytes(Some(&content)).0,
+        Err(_) => state.stored.clone(),
+    }
+}
+
+/// The raw top-level config map (`StoredConfig.raw` bytes
+/// parsed back); unparseable members drop.
+fn raw_config_map(
+    stored: &router_core::config_store::StoredConfig,
+) -> serde_json::Map<String, Value> {
+    stored
+        .raw
+        .as_ref()
+        .map_or_else(serde_json::Map::new, |raw| {
+            raw.iter()
+                .filter_map(|(key, bytes)| {
+                    serde_json::from_slice::<Value>(bytes)
+                        .ok()
+                        .map(|value| (key.clone(), value))
+                })
+                .collect()
+        })
+}
+
+/// Catalog ids per lane for the synthetic connections: Zen
+/// from the snapshot (seed before first refresh), Kilo once
+/// its catalog has been fetched (empty until then).
+fn lane_model_ids(state: &AppState) -> (Vec<String>, Vec<String>) {
+    let catalog = catalog_snapshot(state);
+    let ids = |source: &str| {
+        catalog
+            .iter()
+            .filter(|model| model.source == source)
+            .map(|model| model.id.clone())
+            .collect()
+    };
+    (ids("zen"), ids("kilo"))
+}
+
+async fn api_settings(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
+    let stored = fresh_stored(&state);
+    Json(dashboard_api::settings_view(
+        &raw_config_map(&stored),
+        &stored.plugins,
+    ))
+}
+
+async fn api_connections(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
+    let (zen_ids, kilo_ids) = lane_model_ids(&state);
+    Json(dashboard_api::connections_view(
+        &zen_ids,
+        &kilo_ids,
+        now_ms(),
+    ))
+}
+
+async fn api_providers_catalog() -> Json<Value> {
+    Json(dashboard_api::catalog_view())
+}
+
+async fn api_providers_client(
+    State(state): State<std::sync::Arc<AppState>>,
+    uri: axum::http::Uri,
+) -> Json<Value> {
+    let query = uri.query();
+    let get = |key: &str| dashboard::query_get(query, key);
+    let (provider, account_status, sort, page, page_size) = (
+        get("provider"),
+        get("accountStatus"),
+        get("sort"),
+        get("page"),
+        get("pageSize"),
+    );
+    let (zen_ids, kilo_ids) = lane_model_ids(&state);
+    Json(dashboard_api::providers_client_view(
+        &zen_ids,
+        &kilo_ids,
+        &dashboard_api::ClientQuery {
+            provider: &provider,
+            account_status: &account_status,
+            sort: &sort,
+            page: &page,
+            page_size: &page_size,
+        },
+        now_ms(),
+    ))
+}
+
+/// Suggested free models for a catalog entry's fetcher. Only
+/// the two advertised URL+type pairs fetch (exact-match
+/// allowlist, see `dashboard_api::suggested_target`); any
+/// fetch/parse failure answers `200 {data: []}` like Go.
+async fn api_suggested_models(uri: axum::http::Uri) -> Response {
+    let url = dashboard::query_get(uri.query(), "url");
+    let filter_type = dashboard::query_get(uri.query(), "type");
+    if url.is_empty() || filter_type.is_empty() {
+        return reply_response(
+            400,
+            Some("application/json"),
+            dashboard_api::error_view("Missing url or type")
+                .to_string()
+                .into_bytes(),
+        );
+    }
+    let Some(filter) = dashboard_api::suggested_target(&url, &filter_type) else {
+        // A known type on a foreign URL is still never
+        // fetched; Go would fetch any public URL, this
+        // router only its own two catalogs.
+        let message = if matches!(filter_type.as_str(), "opencode-free" | "openrouter-free") {
+            None
+        } else {
+            Some("Unknown filter type")
+        };
+        return match message {
+            Some(message) => reply_response(
+                400,
+                Some("application/json"),
+                dashboard_api::error_view(message).to_string().into_bytes(),
+            ),
+            None => Json(json!({ "data": [] })).into_response(),
+        };
+    };
+    let models = fetch_suggested_models(&url).await;
+    let data = match filter {
+        dashboard_api::SuggestedFilter::OpencodeFree => {
+            dashboard_api::filter_opencode_free(&models)
+        }
+        dashboard_api::SuggestedFilter::OpenRouterFree => {
+            dashboard_api::filter_openrouter_free(&models)
+        }
+    };
+    Json(json!({ "data": data })).into_response()
+}
+
+async fn fetch_suggested_models(url: &str) -> Vec<Value> {
+    // Plain client, same pattern as the Kilo catalog fetch.
+    let Ok(client) = wreq::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .build()
+    else {
+        return Vec::new();
+    };
+    let Ok(response) = client
+        .get(url)
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    if response.status().as_u16() >= 400 {
+        return Vec::new();
+    }
+    let Ok(body) = response.bytes().await else {
+        return Vec::new();
+    };
+    if body.len() > 32 * 1024 * 1024 {
+        return Vec::new();
+    }
+    serde_json::from_slice::<Value>(&body).map_or_else(
+        |_| Vec::new(),
+        |payload| dashboard_api::suggested_models_from_payload(&payload),
+    )
+}
+
+async fn api_combos(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
+    let stored = fresh_stored(&state);
+    Json(dashboard_api::combos_view(
+        &stored.combos,
+        &raw_config_map(&stored),
+    ))
+}
+
+async fn api_provider_nodes() -> Json<Value> {
+    Json(json!({ "nodes": [] }))
+}
+
+async fn api_keys() -> Json<Value> {
+    Json(json!([]))
+}
+
+async fn api_notifications() -> Json<Value> {
+    // `?unread=1` answers the same empty shape.
+    Json(json!({ "events": [], "unread": 0 }))
+}
+
+async fn api_version() -> Json<Value> {
+    Json(dashboard_api::version_view(
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        now_ms(),
+    ))
+}
+
+async fn api_health() -> Json<Value> {
+    Json(dashboard_api::api_health_view())
 }
 
 async fn fetch_catalog(state: &AppState) -> Vec<ModelDef> {
@@ -2384,5 +2635,127 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("invalid_request_error"), "{text}");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one boot-contract pass over every read
+    async fn dashboard_api_reads() {
+        async fn get(config: &Config, uri: &str) -> (StatusCode, Value) {
+            let response = app(config)
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .body(Body::empty())
+                        .expect("request builds"),
+                )
+                .await
+                .expect("router responds");
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body reads");
+            (status, serde_json::from_slice(&body).expect("json body"))
+        }
+        let dir = std::env::temp_dir().join(format!("dashboard-api-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let config_text = br#"{"combos":[{"name":"fast","models":["big-pickle"]}],
+            "kiloApiKey":"secret-key","custom":1,
+            "localUpstreams":[{"name":"lab","baseUrl":"http://127.0.0.1:9","apiKey":"local-secret"}],
+            "plugins":{"rtk":{"enabled":true,"level":"ultra"}}}"#;
+        std::fs::write(dir.join("config.json"), config_text).expect("config writes");
+        let (stored, invalid) = router_core::config_store::load_from_bytes(Some(config_text));
+        assert!(!invalid);
+        let config = Config {
+            data_dir: dir.clone(),
+            stored,
+            ..Config::default()
+        };
+
+        let (status, view) = get(&config, "/api/settings").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(view["custom"], json!(1));
+        assert_eq!(view["rtkEnabled"], json!(true));
+        assert_eq!(view["rtkIntensity"], json!("aggressive"));
+        assert_eq!(view["hasPassword"], json!(false));
+        assert!(view.get("kiloApiKey").is_none());
+        assert!(view.get("localUpstreams").is_none());
+        assert!(!view.to_string().contains("secret"));
+
+        let (status, view) = get(&config, "/api/connections").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(view.as_array().map(Vec::len), Some(2));
+        assert_eq!(view[0]["provider"], json!("opencode"));
+        assert!(
+            view[0]["providerSpecificData"]["enabledModels"]
+                .as_array()
+                .is_some_and(|models| !models.is_empty())
+        );
+        assert!(!view.to_string().contains("secret"));
+
+        let (status, view) = get(&config, "/api/providers/catalog").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(view["sections"][0]["count"], json!(2));
+
+        let (status, view) = get(&config, "/api/providers/client?pageSize=1&page=5").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(view["pagination"]["page"], json!(2));
+        assert_eq!(view["totals"]["eligibleConnections"], json!(2));
+
+        let (status, view) = get(&config, "/api/combos").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(view[0]["id"], json!("fast"));
+        assert_eq!(view[0]["models"], json!(r#"["big-pickle"]"#));
+        assert_eq!(view[0]["strategy"], json!("fallback"));
+
+        for (uri, expected) in [
+            ("/api/provider-nodes", json!({ "nodes": [] })),
+            ("/api/keys", json!([])),
+            (
+                "/api/notifications?unread=1",
+                json!({ "events": [], "unread": 0 }),
+            ),
+            (
+                "/api/health",
+                json!({ "status": "ok", "stall": { "count": 0, "maxMs": 0 } }),
+            ),
+        ] {
+            let (status, view) = get(&config, uri).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert_eq!(view, expected, "{uri}");
+        }
+
+        let (status, view) = get(&config, "/api/version").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(view["currentVersion"], json!(env!("CARGO_PKG_VERSION")));
+        assert_eq!(view["hasUpdate"], json!(false));
+
+        // Suggested-models validation never touches the network.
+        let (status, view) = get(&config, "/api/providers/suggested-models").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(view["error"]["message"], json!("Missing url or type"));
+        assert_eq!(view["error"]["code"], json!("bad_request"));
+        let (status, view) = get(
+            &config,
+            "/api/providers/suggested-models?url=https%3A%2F%2Fexample.com%2Fmodels&type=bogus",
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(view["error"]["message"], json!("Unknown filter type"));
+        let (status, view) = get(
+            &config,
+            "/api/providers/suggested-models?url=https%3A%2F%2Fexample.com%2Fmodels&type=opencode-free",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(view, json!({ "data": [] }));
+
+        // /api/providers no longer leaks local upstream keys.
+        let (status, view) = get(&config, "/api/providers").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(view["config"]["localUpstreams"][0]["name"], json!("lab"));
+        assert!(view["config"]["localUpstreams"][0].get("apiKey").is_none());
+        assert!(!view.to_string().contains("local-secret"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
