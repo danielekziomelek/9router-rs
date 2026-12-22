@@ -13,5 +13,6 @@ pub mod caller_tools;
 pub mod json_string;
 pub mod ordered;
 pub mod responses;
+pub mod responses_endpoint;
 pub mod stream;
 pub mod value;

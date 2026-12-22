@@ -57,6 +57,8 @@ pub fn app(config: &Config) -> Router {
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(messages))
+        .route("/v1/responses", post(responses))
+        .route("/responses", post(responses))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -482,9 +484,14 @@ use router_translator::anthropic::{
     openai_completion_to_anthropic_message, parse_anthropic_request,
 };
 use router_translator::caller_tools::CallerTools;
+use router_translator::responses::render_response;
 use router_translator::responses::to_chat_response;
+use router_translator::responses_endpoint::{
+    err_body, responses_turn_to_chat_body, sse_error_message,
+};
 use router_translator::stream::{
-    AnthropicEncoder, ChatStreamDecoder, ChatToolCallFilter, SseFrameSplitter, frame_data,
+    AnthropicEncoder, ChatStreamDecoder, ChatToolCallFilter, ResponsesEncoder, SseFrameSplitter,
+    frame_data,
 };
 use router_translator::value::Value as TtValue;
 
@@ -985,6 +992,191 @@ async fn messages(
     }
 }
 
+/// Forward-error shape for `/v1/responses` (the original's
+/// `sendForwardError`): message/type/param/code/retryable.
+fn responses_forward_error(status: i64, message: &str) -> Response {
+    let error = client_error(status, "", message, 0);
+    let body = json!({
+        "error": {
+            "message": message,
+            "type": error.typ,
+            "param": null,
+            "code": error.code,
+            "retryable": error.retryable,
+        }
+    });
+    reply_response(
+        u16::try_from(error.status).unwrap_or(502),
+        Some("application/json"),
+        body.to_string().into_bytes(),
+    )
+}
+
+fn responses_err_body(status: u16, message: &str) -> Response {
+    reply_response(
+        status,
+        Some("application/json"),
+        err_body(message).to_json_string().into_bytes(),
+    )
+}
+
+/// Raise a buffered chat reply to Responses shape: `RenderResponse`
+/// JSON for non-streaming, Responses-encoder SSE for streaming. A
+/// responses-wire reply is decoded to chat first; a forced-stream
+/// SSE reply folds for a non-stream caller. `Err((status, message))`
+/// for an upstream error reply or an unparseable body.
+fn transform_responses_reply(
+    reply: &UpstreamReply,
+    chat_body: &TtValue,
+    stream: bool,
+) -> Result<(String, Vec<u8>), (u16, String)> {
+    if !(200..300).contains(&reply.status) {
+        let message = TtValue::parse_bytes(&reply.body)
+            .ok()
+            .and_then(|v| {
+                v.get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "upstream error".to_string());
+        return Err((reply.status, message));
+    }
+    let (content_type, body) = if reply.responses_wire {
+        match decode_responses_reply(reply, stream) {
+            Some(decoded) => decoded,
+            None => (
+                reply.content_type.clone().unwrap_or_default(),
+                reply.body.clone(),
+            ),
+        }
+    } else {
+        (
+            reply.content_type.clone().unwrap_or_default(),
+            reply.body.clone(),
+        )
+    };
+    if !stream {
+        let parsed = if looks_like_sse(&body, Some(&content_type)) {
+            let tools = CallerTools::from_body(chat_body);
+            fold_chat_sse(&body, &reply.model_id, tools.as_ref())
+                .map_err(|message| (502, message))?
+        } else {
+            TtValue::parse_bytes(&body)
+                .map_err(|_| (502, "invalid upstream response".to_string()))?
+        };
+        let rendered = render_response(&parsed, &reply.model_id);
+        return Ok((
+            "application/json".to_string(),
+            rendered.to_json_string().into_bytes(),
+        ));
+    }
+    let tools = CallerTools::from_body(chat_body);
+    let mut encoder = ResponsesEncoder::new(&reply.model_id, tools);
+    let mut out = String::new();
+    let mut started = false;
+    let mut failed: Option<String> = None;
+    for frame in split_frames(&body) {
+        let Some(data) = frame_data(&frame) else {
+            continue;
+        };
+        if data == "[DONE]" {
+            continue;
+        }
+        let Ok(chunk) = TtValue::parse(&data) else {
+            continue;
+        };
+        if !started {
+            started = true;
+            for frame in encoder.start() {
+                out.push_str(&frame);
+            }
+        }
+        let message = sse_error_message(&chunk);
+        if !message.is_empty() {
+            failed = Some(message);
+            break;
+        }
+        for frame in encoder.push(&chunk) {
+            out.push_str(&frame);
+        }
+    }
+    if !started {
+        for frame in encoder.start() {
+            out.push_str(&frame);
+        }
+    }
+    let tail = match failed {
+        Some(message) => encoder.fail(&message),
+        None => encoder.finish(),
+    };
+    for frame in tail {
+        out.push_str(&frame);
+    }
+    Ok(("text/event-stream".to_string(), out.into_bytes()))
+}
+
+/// `POST /v1/responses`: Responses turn -> chat forward -> Responses
+/// reply.
+async fn responses(
+    State(state): State<std::sync::Arc<AppState>>,
+    caller_headers: HeaderMap,
+    body: String,
+) -> Response {
+    let parsed = tokio::task::spawn_blocking(move || {
+        let value = TtValue::parse(&body).map_err(|_| "invalid JSON body".to_string())?;
+        let envelope = router_translator::responses::parse_responses_turn(&value);
+        if envelope.get("ok").and_then(TtValue::as_bool) != Some(true) {
+            let message = envelope
+                .get("error")
+                .and_then(|e| e.as_str())
+                .filter(|m| !m.is_empty())
+                .unwrap_or("invalid request")
+                .to_string();
+            return Err(message);
+        }
+        Ok(envelope.get("value").cloned().unwrap_or(TtValue::Null))
+    })
+    .await;
+    let turn = match parsed {
+        Ok(Ok(turn)) => turn,
+        Ok(Err(message)) => return responses_err_body(400, &message),
+        Err(_) => return responses_err_body(500, "translation failed"),
+    };
+    let model = turn
+        .get("model")
+        .and_then(|m| m.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let stream = turn
+        .get("stream")
+        .and_then(TtValue::as_bool)
+        .unwrap_or(false);
+    let catalog = fetch_catalog(&state).await;
+    let supports_dev = catalog
+        .iter()
+        .find(|m| m.id == model)
+        .is_some_and(|m| m.compat.supports_developer_role);
+    let chat_body =
+        tokio::task::spawn_blocking(move || responses_turn_to_chat_body(&turn, supports_dev)).await;
+    let Ok(chat_body) = chat_body else {
+        return responses_err_body(500, "translation failed");
+    };
+    let reply = match forward_chat(&state, &caller_headers, &chat_body).await {
+        Ok(reply) => reply,
+        Err(e) => return responses_forward_error(e.status, &e.message),
+    };
+    let status = reply.status;
+    let transformed =
+        tokio::task::spawn_blocking(move || transform_responses_reply(&reply, &chat_body, stream))
+            .await;
+    match transformed {
+        Ok(Ok((content_type, body))) => reply_response(status, Some(&content_type), body),
+        Ok(Err((status, message))) => responses_forward_error(i64::from(status), &message),
+        Err(_) => responses_err_body(500, "translation failed"),
+    }
+}
+
 /// Serve until the process is stopped.
 ///
 /// # Errors
@@ -1089,6 +1281,66 @@ mod tests {
         assert!(text.contains("event: message_start"), "{text}");
         assert!(text.contains("text_delta"), "{text}");
         assert!(text.contains("event: message_stop"), "{text}");
+    }
+
+    #[test]
+    fn responses_reply_shapes() {
+        let chat_body = TtValue::parse(r#"{"model":"big-pickle","messages":[]}"#).expect("parse");
+        let (content_type, body) = transform_responses_reply(
+            &reply(
+                200,
+                "application/json",
+                r#"{"id":"x","choices":[{"message":{"content":"yo"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1}}"#,
+                false,
+            ),
+            &chat_body,
+            false,
+        )
+        .expect("transform");
+        assert_eq!(content_type, "application/json");
+        let text = String::from_utf8(body).expect("utf8");
+        assert!(text.contains(r#""object":"response""#), "{text}");
+        assert!(text.contains(r#""text":"yo""#), "{text}");
+
+        let chunk = "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let (content_type, body) = transform_responses_reply(
+            &reply(200, "text/event-stream", chunk, false),
+            &chat_body,
+            true,
+        )
+        .expect("transform stream");
+        assert_eq!(content_type, "text/event-stream");
+        let text = String::from_utf8(body).expect("utf8");
+        assert!(text.contains("response.created"), "{text}");
+        assert!(text.contains("hi"), "{text}");
+        assert!(text.contains("response.completed"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn responses_rejects_bad_body() {
+        for (body, needle) in [
+            ("not json", "invalid JSON body"),
+            (r#"{"input":"hi"}"#, "missing required field: model"),
+            (r#"{"model":"m"}"#, "missing required field: input"),
+        ] {
+            let response = app(&Config::default())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/responses")
+                        .body(Body::from(body))
+                        .expect("request builds"),
+                )
+                .await
+                .expect("router responds");
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            let text = String::from_utf8(bytes.to_vec()).expect("utf8");
+            assert!(text.contains(needle), "{text}");
+            assert!(text.contains(r#"{"error":{"message":"#), "{text}");
+        }
     }
 
     #[tokio::test]

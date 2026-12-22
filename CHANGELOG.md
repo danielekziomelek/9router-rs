@@ -18,6 +18,11 @@
 
 ### Added
 
+- `POST /v1/responses` (plus `/responses` alias): Responses turn
+  lowered to chat (recorded 653/653 exact, gate passed), forwarded
+  over Zen/Kilo lanes, reply raised via `RenderResponse` or the
+  Responses stream encoder.
+
 - Translator sub-unit B: stream + Anthropic ported from
   bansos-router-go under rust-anything (3223/3223 exact, gate
   passed, fuzz 170/170 + 158/158 + 4685/4685), landed as

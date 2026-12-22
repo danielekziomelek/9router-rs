@@ -1,0 +1,391 @@
+//! `/v1/responses` endpoint cores: the parsed-turn lowering to a
+//! chat body, the upstream SSE error extractor, and the error
+//! body shape.
+//!
+//! Ported from [bansos-router-go](https://github.com/jamesandrs/bansos-router-go)
+//! `internal/server/chat.go` (`handleResponses` lowering,
+//! `sseErrorMessage`) and `internal/server/server.go` (`errBody`)
+//! under rust-anything (`porting/units/responses-endpoint`). The
+//! lowering was inline in the handler; recording extracted it
+//! mechanically into a function in a throwaway copy (identical
+//! code, handler calls it).
+//!
+//! The Go originals run on decoded-JSON maps (`map[string]any`):
+//! numbers are `float64`, duplicate keys are last-wins, and
+//! `undefined` members of the parsed turn arrive as `nil`. The
+//! functions here reproduce that conversion on the native
+//! [`Value`] first, so a `parse_responses_turn` value member can
+//! be passed straight in. The returned chat body is the
+//! sanitized body in `jsonv.FromAny` shape (object keys sorted
+//! recursively, `float64` number formatting) with
+//! `stream_options` appended when streaming, matching the
+//! handler's `sanitized` map plus its `jsonv` form.
+
+use crate::responses::sanitize_chat_body;
+use crate::value::{Value, format_float_g};
+
+/// `jsonv.Value.ToAny`: decoded-JSON form. Numbers become
+/// `float64` (an overflowing literal stays a literal here so its
+/// infinity survives to the `maxTokens` check and `fmt` output;
+/// [`from_any`] renders it as `0`, as `jsonv.FromAny` does),
+/// duplicate keys last-wins, `undefined` becomes `null`.
+fn go_any(value: &Value) -> Value {
+    match value {
+        Value::Undefined => Value::Null,
+        Value::Number(literal) => match value.as_f64() {
+            Some(f) if f.is_finite() => Value::float(f),
+            _ => Value::Number(literal.clone()),
+        },
+        Value::Array(items) => Value::Array(items.iter().map(go_any).collect()),
+        Value::Object(members) => {
+            let mut out: Vec<(String, Value)> = Vec::with_capacity(members.len());
+            for (key, member) in members {
+                let member = go_any(member);
+                if let Some(slot) = out.iter_mut().find(|(k, _)| k == key) {
+                    slot.1 = member;
+                } else {
+                    out.push((key.clone(), member));
+                }
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+/// `jsonv.FromAny` over a decoded-JSON value: object keys sorted
+/// recursively, numbers in `encoding/json` `float64` formatting
+/// (non-finite becomes `0`, as `jsonv`'s `jsonFloat` does).
+fn from_any(value: &Value) -> Value {
+    match value {
+        Value::Undefined => Value::Null,
+        Value::Number(_) => match value.as_f64() {
+            Some(f) if f.is_finite() => Value::float(f),
+            _ => Value::Number("0".to_string()),
+        },
+        Value::Array(items) => Value::Array(items.iter().map(from_any).collect()),
+        Value::Object(members) => {
+            let mut out: Vec<(String, Value)> = members
+                .iter()
+                .map(|(key, member)| (key.clone(), from_any(member)))
+                .collect();
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn member<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    value.get(key)
+}
+
+fn member_or_null(value: &Value, key: &str) -> Value {
+    member(value, key).cloned().unwrap_or(Value::Null)
+}
+
+fn str_field<'a>(value: &'a Value, key: &str) -> &'a str {
+    member(value, key).and_then(Value::as_str).unwrap_or("")
+}
+
+fn obj(members: Vec<(String, Value)>) -> Value {
+    Value::Object(members)
+}
+
+fn mem(key: &str, value: Value) -> (String, Value) {
+    (key.to_string(), value)
+}
+
+/// Lower a parsed responses turn (the `value` member of
+/// `parse_responses_turn`, in decoded-JSON map semantics) to the
+/// sanitized chat body the handler forwards: system message,
+/// message content parts (text passthrough, anything else
+/// `image_url`), `toolCallId` -> `tool_call_id`, assistant
+/// `thinking` -> `reasoning_content`, `toolCalls` ->
+/// `tool_calls`, tools, `maxTokens` -> `max_tokens` (nonzero
+/// `float64` only), `reasoningEffort` -> `reasoning_effort`,
+/// then [`sanitize_chat_body`] and `stream_options.include_usage`
+/// when streaming. A non-object `parsed` lowers as the empty
+/// turn, as a nil map does in the handler.
+#[must_use]
+#[allow(clippy::too_many_lines)] // one recorded lowering pass
+pub fn responses_turn_to_chat_body(parsed: &Value, supports_developer_role: bool) -> Value {
+    let parsed = go_any(parsed);
+    let model = str_field(&parsed, "model").to_string();
+    let stream = member(&parsed, "stream").and_then(Value::as_bool) == Some(true);
+
+    let mut messages: Vec<Value> = Vec::new();
+    let system = str_field(&parsed, "system");
+    if !system.is_empty() {
+        messages.push(obj(vec![
+            mem("role", Value::from("system")),
+            mem("content", Value::from(system)),
+        ]));
+    }
+    if let Some(Value::Array(msgs)) = member(&parsed, "messages") {
+        for m in msgs {
+            if !matches!(m, Value::Object(_)) {
+                continue;
+            }
+            let mut out = vec![mem("role", member_or_null(m, "role"))];
+            let content = match member(m, "content") {
+                Some(Value::String(s)) => Value::String(s.clone()),
+                Some(Value::Array(parts)) => {
+                    let mut lowered: Vec<Value> = Vec::new();
+                    for p in parts {
+                        if !matches!(p, Value::Object(_)) {
+                            continue;
+                        }
+                        if member(p, "type").and_then(Value::as_str) == Some("text") {
+                            lowered.push(p.clone());
+                        } else {
+                            lowered.push(obj(vec![
+                                mem("type", Value::from("image_url")),
+                                mem("image_url", obj(vec![mem("url", member_or_null(p, "url"))])),
+                            ]));
+                        }
+                    }
+                    Value::Array(lowered)
+                }
+                other => other.cloned().unwrap_or(Value::Null),
+            };
+            out.push(mem("content", content));
+            if let Some(id) = member(m, "toolCallId") {
+                out.push(mem("tool_call_id", id.clone()));
+            }
+            if member(m, "role").and_then(Value::as_str) == Some("assistant") {
+                out.push(mem(
+                    "reasoning_content",
+                    Value::from(str_field(m, "thinking")),
+                ));
+            }
+            if let Some(Value::Array(tool_calls)) = member(m, "toolCalls") {
+                let calls: Vec<Value> = tool_calls
+                    .iter()
+                    .map(|tc| {
+                        obj(vec![
+                            mem("id", member_or_null(tc, "id")),
+                            mem("type", Value::from("function")),
+                            mem(
+                                "function",
+                                obj(vec![
+                                    mem("name", member_or_null(tc, "name")),
+                                    mem("arguments", member_or_null(tc, "arguments")),
+                                ]),
+                            ),
+                        ])
+                    })
+                    .collect();
+                out.push(mem("tool_calls", Value::Array(calls)));
+            }
+            messages.push(obj(out));
+        }
+    }
+
+    let mut chat_body = vec![
+        mem("model", Value::from(model)),
+        mem("messages", Value::Array(messages)),
+        mem("stream", Value::Bool(stream)),
+    ];
+    if let Some(Value::Array(tools)) = member(&parsed, "tools")
+        && !tools.is_empty()
+    {
+        let lowered: Vec<Value> = tools
+            .iter()
+            .map(|t| {
+                obj(vec![
+                    mem("type", Value::from("function")),
+                    mem(
+                        "function",
+                        obj(vec![
+                            mem("name", member_or_null(t, "name")),
+                            mem("description", member_or_null(t, "description")),
+                            mem("parameters", member_or_null(t, "parameters")),
+                        ]),
+                    ),
+                ])
+            })
+            .collect();
+        chat_body.push(mem("tools", Value::Array(lowered)));
+    }
+    if let Some(max_tokens) = member(&parsed, "maxTokens")
+        && matches!(max_tokens, Value::Number(_))
+        && max_tokens.as_f64().is_some_and(|f| f != 0.0)
+    {
+        chat_body.push(mem("max_tokens", max_tokens.clone()));
+    }
+    let reasoning_effort = str_field(&parsed, "reasoningEffort");
+    if !reasoning_effort.is_empty() {
+        chat_body.push(mem("reasoning_effort", Value::from(reasoning_effort)));
+    }
+
+    let chat_body = from_any(&obj(chat_body));
+    // Sanitize only errors on a non-object/array body; the chat
+    // body is always an object, so the fallback is unreachable.
+    let sanitized = sanitize_chat_body(&chat_body, supports_developer_role).unwrap_or(chat_body);
+    if stream {
+        sanitized.with(
+            "stream_options",
+            obj(vec![mem("include_usage", Value::Bool(true))]),
+        )
+    } else {
+        sanitized
+    }
+}
+
+/// Go `fmt.Sprint` of a decoded-JSON value: strings raw, numbers
+/// `%g`, `nil` as `<nil>`, slices `[a b]`, maps `map[k:v]` with
+/// keys sorted.
+fn go_sprint(value: &Value) -> String {
+    match value {
+        Value::Null | Value::Undefined => "<nil>".to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::String(s) => s.clone(),
+        Value::Number(_) => {
+            let f = value.as_f64().unwrap_or(0.0);
+            if f == 0.0 && f.is_sign_negative() {
+                "-0".to_string()
+            } else {
+                format_float_g(f)
+            }
+        }
+        Value::Array(items) => {
+            let parts: Vec<String> = items.iter().map(go_sprint).collect();
+            format!("[{}]", parts.join(" "))
+        }
+        Value::Object(members) => {
+            let mut sorted: Vec<&(String, Value)> = members.iter().collect();
+            sorted.sort_by(|a, b| a.0.cmp(&b.0));
+            let parts: Vec<String> = sorted
+                .iter()
+                .map(|(key, member)| format!("{key}:{}", go_sprint(member)))
+                .collect();
+            format!("map[{}]", parts.join(" "))
+        }
+    }
+}
+
+/// Extract the error message from a decoded upstream SSE frame:
+/// `error.message`, else `fmt.Sprint(error)` for a non-nil
+/// `error` without a string message; frames with `choices` are
+/// content, not errors; `type: "error"` and
+/// `type: "response.failed"` fall back to fixed strings.
+#[must_use]
+pub fn sse_error_message(v: &Value) -> String {
+    let v = go_any(v);
+    if !matches!(v, Value::Object(_)) {
+        return String::new();
+    }
+    if let Some(error) = member(&v, "error")
+        && !matches!(error, Value::Null)
+    {
+        if matches!(error, Value::Object(_))
+            && let Some(message) = member(error, "message").and_then(Value::as_str)
+        {
+            return message.to_string();
+        }
+        return go_sprint(error);
+    }
+    if member(&v, "choices").is_some() {
+        return String::new();
+    }
+    match member(&v, "type").and_then(Value::as_str) {
+        Some("error") => member(&v, "message")
+            .and_then(Value::as_str)
+            .unwrap_or("upstream stream error")
+            .to_string(),
+        Some("response.failed") => member(&v, "response")
+            .filter(|response| matches!(response, Value::Object(_)))
+            .and_then(|response| member(response, "error"))
+            .filter(|error| matches!(error, Value::Object(_)))
+            .and_then(|error| member(error, "message"))
+            .and_then(Value::as_str)
+            .unwrap_or("upstream response failed")
+            .to_string(),
+        _ => String::new(),
+    }
+}
+
+/// The handler's error body: `{"error":{"message":msg}}`.
+#[must_use]
+pub fn err_body(msg: &str) -> Value {
+    obj(vec![mem(
+        "error",
+        obj(vec![mem("message", Value::from(msg))]),
+    )])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::responses::parse_responses_turn;
+
+    fn parse(s: &str) -> Value {
+        Value::parse(s).expect("parse")
+    }
+
+    #[test]
+    fn lowering_basic_and_stream_options() {
+        let parsed = parse(
+            r#"{"model":"m","system":"sys","messages":[{"role":"user","content":"hi"}],"stream":true}"#,
+        );
+        assert_eq!(
+            responses_turn_to_chat_body(&parsed, false).to_json_string(),
+            r#"{"messages":[{"content":"sys","role":"system"},{"content":"hi","role":"user"}],"model":"m","stream":true,"stream_options":{"include_usage":true}}"#
+        );
+    }
+
+    #[test]
+    fn lowering_developer_downgrade_and_parts() {
+        let parsed = parse(
+            r#"{"model":"m","messages":[{"role":"developer","content":"d"},{"role":"user","content":[{"type":"text","text":"a"},{"type":"image","url":"u"},5]}],"stream":false}"#,
+        );
+        assert_eq!(
+            responses_turn_to_chat_body(&parsed, false).to_json_string(),
+            r#"{"messages":[{"content":"d","role":"system"},{"content":[{"text":"a","type":"text"},{"image_url":{"url":"u"},"type":"image_url"}],"role":"user"}],"model":"m","stream":false}"#
+        );
+        assert!(
+            responses_turn_to_chat_body(&parsed, true)
+                .to_json_string()
+                .contains(r#""role":"developer""#)
+        );
+    }
+
+    #[test]
+    fn lowering_from_parse_responses_turn_value() {
+        let turn = parse_responses_turn(&parse(
+            r#"{"model":"m","input":"hello","instructions":"sys","max_output_tokens":0}"#,
+        ));
+        let value = turn.get("value").expect("value").clone();
+        assert_eq!(
+            responses_turn_to_chat_body(&value, false).to_json_string(),
+            r#"{"messages":[{"content":"sys","role":"system"},{"content":"hello","role":"user"}],"model":"m","stream":false}"#
+        );
+    }
+
+    #[test]
+    fn sse_error_shapes() {
+        assert_eq!(
+            sse_error_message(&parse(r#"{"error":{"message":"boom"}}"#)),
+            "boom"
+        );
+        assert_eq!(
+            sse_error_message(&parse(r#"{"error":{"z":1,"a":[1,2.5,true,null,"x y"]}}"#)),
+            "map[a:[1 2.5 true <nil> x y] z:1]"
+        );
+        assert_eq!(sse_error_message(&parse(r#"{"choices":[]}"#)), "");
+        assert_eq!(
+            sse_error_message(&parse(r#"{"type":"response.failed"}"#)),
+            "upstream response failed"
+        );
+        assert_eq!(sse_error_message(&Value::Null), "");
+    }
+
+    #[test]
+    fn err_body_shape() {
+        assert_eq!(
+            err_body("boom").to_json_string(),
+            r#"{"error":{"message":"boom"}}"#
+        );
+    }
+}

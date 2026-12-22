@@ -1,0 +1,95 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "/tmp/bansos-responses-endpoint-src",
+  "unit": "internal/server/",
+  "language": "go",
+  "kind": "ffi",
+  "crate_name": "responses-endpoint",
+  "exports": [
+    {
+      "name": "EndpointTurnToChatJSON",
+      "file": "internal/server/responses_endpoint_record_export.go",
+      "line": 40,
+      "params": [
+        {
+          "name": "parsedJSON",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        },
+        {
+          "name": "supportsDev",
+          "ts_type": "boolean",
+          "optional": false,
+          "rest": false,
+          "native_type": "bool"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string, error)",
+      "prototype": "func EndpointTurnToChatJSON(parsedJSON string, supportsDev bool) (string, error)"
+    },
+    {
+      "name": "EndpointSSEErrorJSON",
+      "file": "internal/server/responses_endpoint_record_export.go",
+      "line": 51,
+      "params": [
+        {
+          "name": "vJSON",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string, error)",
+      "prototype": "func EndpointSSEErrorJSON(vJSON string) (string, error)"
+    },
+    {
+      "name": "EndpointErrBodyJSON",
+      "file": "internal/server/responses_endpoint_record_export.go",
+      "line": 60,
+      "params": [
+        {
+          "name": "msg",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string)",
+      "prototype": "func EndpointErrBodyJSON(msg string) string"
+    }
+  ],
+  "classes": [],
+  "js_only": [
+    {
+      "name": "New",
+      "file": "internal/server/server.go",
+      "line": 118,
+      "reason": "server unit"
+    },
+    {
+      "name": "DetectHarness",
+      "file": "internal/server/server.go",
+      "line": 358,
+      "reason": "server unit"
+    }
+  ]
+}
