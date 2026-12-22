@@ -23,6 +23,10 @@
 
 ### Fixed
 
+- Kilo non-stream SSE fold keeps tool calls verbatim;
+  sticky combo strategy honoured; plugin toggles migrate
+  to flat canonical keys on save.
+
 - Combos whose members use dashboard lane prefixes
   (`oc/big-pickle`, `kc/kilo-auto/free`) now execute instead
   of returning "no available models"; mismatched prefixes are

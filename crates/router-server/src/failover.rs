@@ -161,11 +161,26 @@ pub fn combo_queue(
 /// (sticky/fusion/smart/…) are named gaps — stored order,
 /// never silently claimed honoured.
 #[must_use]
-pub fn order_queue(queue: Vec<ModelDef>, strategy: &str, rotation: usize) -> Vec<ModelDef> {
-    if queue.len() < 2 || !matches!(strategy, "round-robin" | "roundrobin" | "round_robin") {
+pub fn order_queue(
+    queue: Vec<ModelDef>,
+    strategy: &str,
+    rotation: usize,
+    sticky_limit: usize,
+) -> Vec<ModelDef> {
+    if queue.len() < 2
+        || !matches!(
+            strategy,
+            "round-robin" | "roundrobin" | "round_robin" | "sticky"
+        )
+    {
         return queue;
     }
-    let start = rotation % queue.len();
+    let limit = if strategy == "sticky" {
+        sticky_limit.max(1)
+    } else {
+        1
+    };
+    let start = (rotation / limit) % queue.len();
     let mut ordered = queue[start..].to_vec();
     ordered.extend_from_slice(&queue[..start]);
     ordered
@@ -805,17 +820,28 @@ mod tests {
         let queue = combo_queue(&combo, &catalog, &[]).expect("queue");
         let ids = |q: &[ModelDef]| q.iter().map(model_key).collect::<Vec<_>>();
         assert_eq!(
-            ids(&order_queue(queue.clone(), "fallback", 1)),
+            ids(&order_queue(queue.clone(), "fallback", 1, 1)),
             ["opencode/big-pickle", "kilocode/kilo-auto/free"]
         );
         assert_eq!(
-            ids(&order_queue(queue.clone(), "round-robin", 1)),
+            ids(&order_queue(queue.clone(), "round-robin", 1, 1)),
             ["kilocode/kilo-auto/free", "opencode/big-pickle"]
         );
         assert_eq!(
-            ids(&order_queue(queue, "round-robin", 2)),
+            ids(&order_queue(queue.clone(), "round-robin", 2, 1)),
             ["opencode/big-pickle", "kilocode/kilo-auto/free"]
         );
+        // Sticky limit 3: heads a,a,a,b.
+        for (rotation, head) in [
+            (0, "opencode/big-pickle"),
+            (2, "opencode/big-pickle"),
+            (3, "kilocode/kilo-auto/free"),
+        ] {
+            assert_eq!(
+                ids(&order_queue(queue.clone(), "sticky", rotation, 3))[0],
+                head
+            );
+        }
     }
 
     #[test]

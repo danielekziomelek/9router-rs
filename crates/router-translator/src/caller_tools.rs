@@ -184,12 +184,6 @@ impl CallerTools {
         !self.specs.is_empty()
     }
 
-    /// Declared tool names in declaration order.
-    #[must_use]
-    pub fn names(&self) -> Vec<String> {
-        self.specs.iter().map(|s| s.name.clone()).collect()
-    }
-
     fn find_spec(&self, name: &str) -> Option<&Spec> {
         self.specs.iter().find(|s| s.name == name)
     }
@@ -442,176 +436,7 @@ fn align_own_read_args(target: &Spec, args: &Value) -> Option<Value> {
     Some(obj(kept))
 }
 
-fn shell_args_from_caller(target: &Spec, args: &Value) -> Option<Value> {
-    let cmd_key = pick(&target.parameters, &COMMAND_KEYS)?;
-    let raw = get(args, &cmd_key);
-    let command = if is_arr(&raw) {
-        items(&raw).last().cloned().unwrap_or(Value::Undefined)
-    } else {
-        raw
-    };
-    let cmd_str = as_str(&command)?;
-    if cmd_str.is_empty() {
-        return None;
-    }
-    let mut out = obj(vec![mem("command", str_val(cmd_str))]);
-    if let Some(wd) = pick(&target.parameters, &WORKDIR_KEYS)
-        && let Some(s) = as_str(&get(args, &wd))
-    {
-        out = with(&out, "workdir", str_val(s));
-    }
-    if let Some(tk) = pick(&target.parameters, &TIMEOUT_KEYS)
-        && is_num(&get(args, &tk))
-    {
-        out = with(&out, "timeout", get(args, &tk));
-    }
-    if let Some(bg) = pick(&target.parameters, &BACKGROUND_KEYS)
-        && get(args, &bg).as_bool() == Some(true)
-    {
-        out = with(&out, "background", Value::Bool(true));
-    }
-    Some(out)
-}
-
-fn read_args_from_caller(target: &Spec, args: &Value) -> Option<Value> {
-    let path_key = pick(&target.parameters, &PATH_KEYS)?;
-    let p = as_str(&get(args, &path_key))?.to_string();
-    let mut out = obj(vec![mem("path", str_val(&p))]);
-    if let Some(ok) = pick(&target.parameters, &OFFSET_KEYS)
-        && is_num(&get(args, &ok))
-    {
-        out = with(&out, "offset", get(args, &ok));
-    }
-    if let Some(lk) = pick(&target.parameters, &LIMIT_KEYS)
-        && is_num(&get(args, &lk))
-    {
-        out = with(&out, "limit", get(args, &lk));
-    }
-    Some(out)
-}
-
-/// Rewrite history tool calls made under the caller's own
-/// shell/read/edit names back to the injected names
-/// (`shell`/`read`/`apply_edit`) the gate expects, when the caller
-/// did not declare those names itself.
-#[must_use]
-pub fn restore_bridged_calls(messages: &Value, body: &Value) -> Value {
-    if !is_arr(messages) || items(messages).is_empty() {
-        return messages.clone();
-    }
-    let specs = tool_specs(body);
-    if specs.is_empty() {
-        return messages.clone();
-    }
-    let declared: HashSet<String> = specs
-        .iter()
-        .map(|s| js_trim(&s.name).to_lowercase())
-        .collect();
-    let shell_target = if declared.contains("shell") {
-        None
-    } else {
-        find_tool(&specs, &SHELL_TOOL_NAMES, &COMMAND_KEYS)
-    };
-    let read_target = if declared.contains("read") {
-        None
-    } else {
-        find_tool(&specs, &READ_TOOL_NAMES, &PATH_KEYS)
-    };
-    let mut edit_target: Option<Spec> = None;
-    if !declared.contains("apply_edit") {
-        for s in &specs {
-            if js_trim(&s.name).to_lowercase() == "edit"
-                && pick(&s.parameters, &["filePath"]).is_none()
-            {
-                edit_target = Some(s.clone());
-                break;
-            }
-        }
-    }
-    if shell_target.is_none() && read_target.is_none() && edit_target.is_none() {
-        return messages.clone();
-    }
-    let rewrite = |tc: &Value| -> Value {
-        let name = str_or(&get(&get(tc, "function"), "name"), "").to_string();
-        let raw = str_or(&get(&get(tc, "function"), "arguments"), "").to_string();
-        if name.is_empty() {
-            return tc.clone();
-        }
-        // Lazy: only shell/read targets need parsed args.
-        let mut parsed: Option<Option<Value>> = None;
-        let parse = |parsed: &mut Option<Option<Value>>| -> Option<Value> {
-            if parsed.is_none() {
-                *parsed = Some(parse_args(&raw));
-            }
-            parsed.clone().flatten()
-        };
-        let replace = |new_name: &str, new_args: Option<&str>| -> Value {
-            let mut function = with(&get(tc, "function"), "name", str_val(new_name));
-            if let Some(new_args) = new_args {
-                function = with(&function, "arguments", str_val(new_args));
-            }
-            with(tc, "function", function)
-        };
-        if let Some(target) = &shell_target
-            && name == target.name
-            && let Some(args) = parse(&mut parsed)
-            && let Some(translated) = shell_args_from_caller(target, &args)
-        {
-            return replace("shell", Some(&js_stringify(&translated)));
-        }
-        if let Some(target) = &read_target
-            && name == target.name
-            && let Some(args) = parse(&mut parsed)
-            && let Some(translated) = read_args_from_caller(target, &args)
-        {
-            return replace("read", Some(&js_stringify(&translated)));
-        }
-        if let Some(target) = &edit_target
-            && name == target.name
-        {
-            return replace("apply_edit", None);
-        }
-        tc.clone()
-    };
-    let mut changed = false;
-    let mut out: Vec<Value> = Vec::new();
-    for m in items(messages) {
-        if str_or(&get(&m, "role"), "") != "assistant" || !is_arr(&get(&m, "tool_calls")) {
-            out.push(m);
-            continue;
-        }
-        let orig = items(&get(&m, "tool_calls"));
-        let tool_calls: Vec<Value> = orig.iter().map(&rewrite).collect();
-        if tool_calls == orig {
-            out.push(m);
-            continue;
-        }
-        changed = true;
-        out.push(with(&m, "tool_calls", Value::Array(tool_calls)));
-    }
-    if !changed {
-        return messages.clone();
-    }
-    Value::Array(out)
-}
-
 const MCP_ALIAS_PREFIX: &str = "mcp__bansos__";
-
-/// Gate-safe alias for a caller tool name: `mcp__bansos__` plus the
-/// name with every non-`[A-Za-z0-9-]` character escaped `_x<hex>_`.
-#[must_use]
-pub fn mcp_alias(name: &str) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::from(MCP_ALIAS_PREFIX);
-    for ch in name.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '-' {
-            out.push(ch);
-        } else {
-            let _ = write!(out, "_x{:x}_", ch as u32);
-        }
-    }
-    out
-}
 
 /// Inverse of [`mcp_alias`]; `None` when `alias` carries no prefix.
 /// A `_x<hex>_` escape whose code point is out of range (or a
@@ -696,11 +521,9 @@ mod tests {
             .expect("bridge");
         assert_eq!(call.name, "bash");
         assert_eq!(call.arguments, r#"{"command":"ls"}"#);
-        assert_eq!(mcp_alias("a.b"), "mcp__bansos__a_x2e_b");
         assert_eq!(
             mcp_alias_origin("mcp__bansos__a_x2e_b").as_deref(),
             Some("a.b")
         );
-        assert_eq!(mcp_alias_origin("bash"), None);
     }
 }

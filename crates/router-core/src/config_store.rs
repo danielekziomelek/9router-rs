@@ -906,6 +906,47 @@ fn typed_string(value: Option<&Json>, invalid: &mut bool) -> Option<String> {
     }
 }
 
+/// C1 dual-read: flat canonical plugin keys win per-plugin
+/// over nested bansos `plugins`; absent flat = nested/off
+/// (never Go's RTK-on default).
+fn apply_flat_plugins(object: &Json, plugins: &mut PluginsConfig) {
+    let field = |name: &str| object.get_field_folded(name);
+    let flat = |enabled_key: &str, level_key: &str, plugin: &mut Plugin, rtk: bool| {
+        if let Some(Json::Bool(enabled)) = field(enabled_key) {
+            plugin.enabled = *enabled;
+        }
+        if let Some(Json::String(level)) = field(level_key) {
+            plugin.level = match (rtk, level.as_str()) {
+                (true, "minimal") => "lite".to_string(),
+                (true, "standard") => "full".to_string(),
+                (true, "aggressive") => "ultra".to_string(),
+                (_, "lite" | "full" | "ultra") => level.clone(),
+                _ => plugin.level.clone(),
+            };
+        }
+    };
+    flat("rtkEnabled", "rtkIntensity", &mut plugins.rtk, true);
+    flat(
+        "cavemanEnabled",
+        "cavemanLevel",
+        &mut plugins.caveman,
+        false,
+    );
+    flat(
+        "ponytailEnabled",
+        "ponytailLevel",
+        &mut plugins.ponytail,
+        false,
+    );
+    flat("adhdEnabled", "adhdLevel", &mut plugins.adhd, false);
+    flat(
+        "antislopEnabled",
+        "antislopLevel",
+        &mut plugins.antislop,
+        false,
+    );
+}
+
 /// Load and normalize config file content (`config.Load` with the
 /// file content injected). `None` is a missing/unreadable file:
 #[must_use]
@@ -1008,6 +1049,7 @@ pub fn load_from_bytes(content: Option<&[u8]>) -> (StoredConfig, bool) {
     config.retry = normalize_retry(field("retry"));
     config.combos = normalize_combos(field("combos"));
     config.plugins = normalize_plugins(field("plugins"));
+    apply_flat_plugins(&object, &mut config.plugins);
     (config, false)
 }
 

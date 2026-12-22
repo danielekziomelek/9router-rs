@@ -84,6 +84,8 @@ and rejected. Lanes land one at a time, each gated, each usable.
 
 | C1 config importer | bansos file shape | **done** | Dual-read: canonical `<data_dir>/config.json` wins; absent canonical + `~/.bansos/config.json` present imports canonicalized (known/dashboard keys kept, unknown dropped+logged, security-controlling unknowns kept+flagged), legacy untouched, backup `config.json.bansos-backup` + marker `.bansos-imported`; write path canonical only. Jayden fixture test (combo/fast, port 17070, retry 2/15, body 10485760). Dual-read removal after Jayden device config confirmed migrated. |
 
+| TR0.1/C1.1/F1.1 research follow-ups | — | **done** | Kilo fold passthrough (`FoldTools::Passthrough`; Zen `None` still drops injected), remaining dead surface deleted (translator `restore_bridged_calls`/`mcp_alias` duplicates, utf16 helpers, `body_key_order`, `names`, encoder `usage`/`finish_reason`), plugins dual-read flat canonical + migrate-on-save flatten, sticky strategy honoured (limit from comboStrategies/global). |
+
 ## Bansos elimination plan (Jayden 2026-12-22, no deferral)
 
 Jayden verbatim: "No any bansos-router-go except providers logic

@@ -660,24 +660,6 @@ impl AnthropicEncoder {
         out
     }
 
-    /// Last usage counts seen; `ok` is false until a chunk carried
-    /// numeric usage.
-    #[must_use]
-    pub fn usage(&self) -> (i64, i64, bool) {
-        (self.input_tokens, self.output_tokens, self.saw_usage)
-    }
-
-    /// The Anthropic `stop_reason`: final after `finish`, mapped
-    /// value seen so far before it, or `""` if none arrived.
-    #[must_use]
-    pub fn finish_reason(&self) -> &str {
-        if self.final_stop.is_empty() {
-            &self.stop_reason
-        } else {
-            &self.final_stop
-        }
-    }
-
     fn ensure_open(&mut self, kind: &'static str, block: Value) -> Vec<String> {
         if self.open.as_ref().is_some_and(|b| b.kind == kind) {
             return Vec::new();
@@ -1232,30 +1214,6 @@ impl ResponsesEncoder {
             )]),
         ));
         out
-    }
-
-    /// Last usage counts seen; `ok` is false until numeric usage.
-    #[must_use]
-    pub fn usage(&self) -> (i64, i64, bool) {
-        (self.input_tokens, self.output_tokens, self.saw_usage)
-    }
-
-    /// The raw chat `finish_reason` seen; after `finish`, when none
-    /// arrived, `"tool_calls"` if a visible call was emitted and
-    /// `"stop"` otherwise. Before `finish` with none seen, `""`.
-    #[must_use]
-    pub fn finish_reason(&self) -> String {
-        if !self.raw_finish.is_empty() {
-            return self.raw_finish.clone();
-        }
-        if !self.finished {
-            return String::new();
-        }
-        if self.calls.values().any(|c| !c.dropped) {
-            "tool_calls".to_string()
-        } else {
-            "stop".to_string()
-        }
     }
 
     fn model_or_unknown(&self) -> &str {
@@ -2169,7 +2127,6 @@ mod tests {
         let joined = frames.concat();
         assert!(joined.contains("message_start"), "{joined}");
         assert!(joined.contains("text_delta"), "{joined}");
-        assert_eq!(enc.finish_reason(), "end_turn");
 
         let mut enc = ResponsesEncoder::new("m", None);
         let mut frames = enc.push(&chunk(r#"{"content":"hi"}"#, "null"));
@@ -2177,7 +2134,6 @@ mod tests {
         let joined = frames.concat();
         assert!(joined.contains("response.created"), "{joined}");
         assert!(joined.contains("response.completed"), "{joined}");
-        assert_eq!(enc.finish_reason(), "stop");
     }
 
     #[test]

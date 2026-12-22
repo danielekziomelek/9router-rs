@@ -48,39 +48,6 @@ pub fn append_json_string(dst: &mut Vec<u8>, s: &str) {
     dst.push(b'"');
 }
 
-/// UTF-16 code units of `s`, matching JS string indexing.
-#[must_use]
-pub fn utf16_units(s: &str) -> Vec<u16> {
-    s.encode_utf16().collect()
-}
-
-/// Slice UTF-16 units like JS `String.prototype.slice` indices as the
-/// Go original clamps them: negative `start` clamps to 0, `end` clamps
-/// to the length, `start > end` collapses to empty. A negative `end`
-/// is an error, matching the original's panic.
-pub fn slice_utf16(units: &[u16], start: i64, end: i64) -> Result<String, String> {
-    let len = i64::try_from(units.len()).unwrap_or(i64::MAX);
-    let mut start = start;
-    let mut end = end;
-    if start < 0 {
-        start = 0;
-    }
-    if end > len {
-        end = len;
-    }
-    if start > end {
-        start = end;
-    }
-    if end < 0 {
-        // recorded-literal: Go runtime panic message, reproduced exactly
-        return Err(format!("runtime error: slice bounds out of range [:{end}]"));
-    }
-    // start/end are clamped into 0..=len above, so both fit usize.
-    let start = usize::try_from(start).unwrap_or(0);
-    let end = usize::try_from(end).unwrap_or(0);
-    Ok(String::from_utf16_lossy(&units[start..end]))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,15 +71,5 @@ mod tests {
             "\"q\\\"\\\\\\b\\f\\u0001\""
         );
         assert_eq!(encoded("\u{2028}\u{2029}"), "\"\\u2028\\u2029\"");
-    }
-
-    #[test]
-    fn utf16_round_trip_and_clamps() {
-        let units = utf16_units("a😀b");
-        assert_eq!(units.len(), 4);
-        assert_eq!(slice_utf16(&units, 1, 3).expect("slice"), "😀");
-        assert_eq!(slice_utf16(&units, -5, 99).expect("clamp"), "a😀b");
-        assert_eq!(slice_utf16(&units, 3, 1).expect("collapse"), "");
-        assert!(slice_utf16(&units, 0, -1).is_err());
     }
 }

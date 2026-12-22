@@ -755,10 +755,44 @@ fn persist_raw(
     state: &AppState,
     raw: &serde_json::Map<String, Value>,
 ) -> Result<(), Box<Response>> {
+    // C1 migrate-on-save: nested bansos `plugins` expands to
+    // flat canonical keys (canonical wins), nested removed.
+    let mut raw = raw.clone();
+    if let Some(plugins) = raw.get("plugins").and_then(Value::as_object).cloned() {
+        for (name, enabled_key, level_key) in [
+            ("rtk", "rtkEnabled", "rtkIntensity"),
+            ("caveman", "cavemanEnabled", "cavemanLevel"),
+            ("ponytail", "ponytailEnabled", "ponytailLevel"),
+            ("adhd", "adhdEnabled", "adhdLevel"),
+            ("antislop", "antislopEnabled", "antislopLevel"),
+        ] {
+            if let Some(entry) = plugins.get(name).and_then(Value::as_object) {
+                if !raw.contains_key(enabled_key)
+                    && let Some(enabled) = entry.get("enabled")
+                {
+                    raw.insert(enabled_key.to_string(), enabled.clone());
+                }
+                if !raw.contains_key(level_key)
+                    && let Some(level) = entry.get("level").and_then(Value::as_str)
+                {
+                    let level = if name == "rtk" {
+                        match level {
+                            "lite" => "minimal",
+                            "ultra" => "aggressive",
+                            _ => "standard",
+                        }
+                    } else {
+                        level
+                    };
+                    raw.insert(level_key.to_string(), json!(level));
+                }
+            }
+        }
+        raw.remove("plugins");
+    }
     let body = format!(
         "{}\n",
-        serde_json::to_string_pretty(&Value::Object(raw.clone()))
-            .unwrap_or_else(|_| "{}".to_string())
+        serde_json::to_string_pretty(&Value::Object(raw)).unwrap_or_else(|_| "{}".to_string())
     );
     let tmp = state.config_file.with_extension("json.tmp");
     let write = (|| -> std::io::Result<()> {
@@ -3133,7 +3167,28 @@ async fn forward_chat_inner(
             *counter = counter.wrapping_add(1);
             current
         });
-        queue = failover::order_queue(queue, &strategy, rotation);
+        let sticky_limit = raw
+            .get("comboStrategies")
+            .and_then(Value::as_object)
+            .and_then(|all| all.get(&combo.name))
+            .and_then(Value::as_object)
+            .and_then(|entry| {
+                entry
+                    .get("stickyLimit")
+                    .or_else(|| entry.get("stickyRoundRobinLimit"))
+            })
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                raw.get("comboStickyRoundRobinLimit")
+                    .and_then(Value::as_u64)
+            })
+            .unwrap_or(1);
+        queue = failover::order_queue(
+            queue,
+            &strategy,
+            rotation,
+            usize::try_from(sticky_limit).unwrap_or(1),
+        );
     }
     let model = if let Some(first) = queue.first() {
         first.clone()
@@ -3775,6 +3830,23 @@ fn zen_caller_tools(reply: &UpstreamReply, request: &TtValue) -> Option<CallerTo
     }
 }
 
+/// Fold tool handling: Zen bridges/filters onto caller tools;
+/// Kilo (non-Zen) passes calls through verbatim. Distinct from
+/// `None` caller tools, which on Zen drops injected calls.
+#[derive(Clone, Copy)]
+enum FoldTools<'a> {
+    Zen(Option<&'a CallerTools>),
+    Passthrough,
+}
+
+fn fold_tools<'a>(reply: &UpstreamReply, tools: Option<&'a CallerTools>) -> FoldTools<'a> {
+    if reply.source == "zen" {
+        FoldTools::Zen(tools)
+    } else {
+        FoldTools::Passthrough
+    }
+}
+
 /// Fold a forced-stream chat SSE body into one chat completion
 /// (the original's `streamToChatResponse`): content/reasoning
 /// concatenated, tool calls accumulated by index and bridged onto
@@ -3788,11 +3860,7 @@ struct FoldCall {
 }
 
 #[allow(clippy::too_many_lines)] // one fold pass, mirroring streamToChatResponse
-fn fold_chat_sse(
-    body: &[u8],
-    model_id: &str,
-    tools: Option<&CallerTools>,
-) -> Result<TtValue, String> {
+fn fold_chat_sse(body: &[u8], model_id: &str, tools: FoldTools<'_>) -> Result<TtValue, String> {
     let mut content = String::new();
     let mut reasoning = String::new();
     let mut finish = "stop".to_string();
@@ -3885,7 +3953,11 @@ fn fold_chat_sse(
             call.args.clone()
         };
         let translated = match tools {
-            Some(tools) if tools.has(&call.name) => {
+            FoldTools::Passthrough => Some(router_translator::caller_tools::TranslatedCall {
+                name: call.name.clone(),
+                arguments: args,
+            }),
+            FoldTools::Zen(Some(tools)) if tools.has(&call.name) => {
                 Some(tools.own_args(&call.name, &args).unwrap_or(
                     router_translator::caller_tools::TranslatedCall {
                         name: call.name.clone(),
@@ -3893,8 +3965,8 @@ fn fold_chat_sse(
                     },
                 ))
             }
-            Some(tools) => tools.bridge(&call.name, &args, &id),
-            None => None,
+            FoldTools::Zen(Some(tools)) => tools.bridge(&call.name, &args, &id),
+            FoldTools::Zen(None) => None,
         };
         let Some(translated) = translated else {
             continue;
@@ -3996,7 +4068,7 @@ fn transform_chat_reply(reply: UpstreamReply, request: &TtValue) -> (u16, Option
         // The Zen transform forces upstream streaming; fold the
         // chunks back into one completion for a non-stream caller.
         let tools = zen_caller_tools(&reply, request);
-        return match fold_chat_sse(&body, &reply.model_id, tools.as_ref()) {
+        return match fold_chat_sse(&body, &reply.model_id, fold_tools(&reply, tools.as_ref())) {
             Ok(completion) => (
                 reply.status,
                 Some("application/json".to_string()),
@@ -4078,7 +4150,7 @@ fn transform_anthropic_reply(
     if !stream {
         let parsed = if looks_like_sse(&body, Some(&content_type)) {
             let tools = zen_caller_tools(reply, chat_body);
-            fold_chat_sse(&body, &reply.model_id, tools.as_ref())
+            fold_chat_sse(&body, &reply.model_id, fold_tools(reply, tools.as_ref()))
                 .map_err(|message| (502, message))?
         } else {
             TtValue::parse_bytes(&body)
@@ -4261,7 +4333,7 @@ fn transform_responses_reply(
     if !stream {
         let parsed = if looks_like_sse(&body, Some(&content_type)) {
             let tools = zen_caller_tools(reply, chat_body);
-            fold_chat_sse(&body, &reply.model_id, tools.as_ref())
+            fold_chat_sse(&body, &reply.model_id, fold_tools(reply, tools.as_ref()))
                 .map_err(|message| (502, message))?
         } else {
             TtValue::parse_bytes(&body)
@@ -4601,6 +4673,20 @@ mod tests {
         let (_, _, body) = transform_chat_reply(kilo, &request);
         let text = String::from_utf8(body).expect("utf8");
         assert!(text.contains("shell"), "{text}");
+    }
+
+    #[test]
+    fn folded_kilo_reply_keeps_tool_calls() {
+        // TR0 fold regression guard: Kilo non-stream SSE fold
+        // passes calls verbatim (None caller-tools on Zen drops).
+        let request = TtValue::parse(r#"{"model":"kilo-auto/free"}"#).expect("parse");
+        let body = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"shell\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n";
+        let mut kilo = reply(200, "text/event-stream", body, false);
+        kilo.source = "kilo".to_string();
+        let (_, _, body) = transform_chat_reply(kilo, &request);
+        let text = String::from_utf8(body).expect("utf8");
+        assert!(text.contains("shell"), "{text}");
+        assert!(text.contains("tool_calls"), "{text}");
     }
 
     #[test]

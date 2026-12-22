@@ -180,24 +180,6 @@ pub fn ordered_marshal_with_order(body: &[(String, Value)], order: &[String]) ->
     dst
 }
 
-/// The caller top-level key order for a sanitized body: first-seen
-/// dedupe of its members, with `stream_options` appended last when
-/// streaming and absent (handlers append it after sanitize, as the TS
-/// original does).
-#[must_use]
-pub fn body_key_order(members: &[(String, Value)], stream: bool) -> Vec<String> {
-    let mut order: Vec<String> = Vec::new();
-    for (key, _) in members {
-        if !order.contains(key) {
-            order.push(key.clone());
-        }
-    }
-    if stream && !order.iter().any(|k| k == "stream_options") {
-        order.push("stream_options".to_string());
-    }
-    order
-}
-
 /// Go `encoding/json` float64 formatting: shortest digits, decimal form
 /// for `1e-6 <= |x| < 1e21`, exponent form outside it (`1e+21`, `1e-7`).
 /// `NaN` and infinities format as `null`, matching the original's
@@ -419,22 +401,6 @@ mod tests {
             text(ordered_marshal(&value)),
             "{\"a\":1e2,\"b\":1E+2,\"c\":0.10,\"d\":-0,\"e\":123456789012345678901234567890,\"f\":1e999}"
         );
-    }
-
-    #[test]
-    fn body_key_order_dedupes_and_appends_stream_options() {
-        let members = vec![
-            ("model".to_string(), Value::Null),
-            ("messages".to_string(), Value::Null),
-            ("model".to_string(), Value::Null),
-        ];
-        assert_eq!(
-            body_key_order(&members, true),
-            vec!["model", "messages", "stream_options"]
-        );
-        assert_eq!(body_key_order(&members, false), vec!["model", "messages"]);
-        let with_options = vec![("stream_options".to_string(), Value::Null)];
-        assert_eq!(body_key_order(&with_options, true), vec!["stream_options"]);
     }
 
     #[test]
