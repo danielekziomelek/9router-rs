@@ -78,6 +78,8 @@ and rejected. Lanes land one at a time, each gated, each usable.
 | Cross-compile delivery (Android arm64) | — (build/delivery, no ported behavior) | **done — device PASS 2026-12-22 ~20:50 WIB** | Entry-level device compile replaced by cross-compile: sandbox (x86_64) builds `aarch64-linux-android` with NDK r27c API 21, web dist rebuilt with plain Bun + vite-plus (20s warm), `cargo build --release --target aarch64-linux-android -p router-cli` cold 7m20s, one-crate-change incremental 2m01s, no-op 5s. Binary 10,313,360 bytes stripped, ELF64 AArch64 PIE, interpreter `/system/bin/linker64`, NEEDED only `libdl.so`/`libm.so`/`libc.so` (no `libc++_shared`, no Termux libs). SHA256 `34be0075efb182da474f6c54bbc7137fae60b1cf7681a9e25600daeb76876d6f` at head `25adf47`, published via chat (separate channel from the download link). Device PASS: sha256 verified on device, `doctor` clean (fingerprint ok, JA4 `t13d1713h1`, config loaded, combo `fast`), env-free `stop`/`start --bg` (only `ROUTER_PORT=20129`), `/healthz` ok, dashboard 200, model test `oc/big-pickle` `ok:true`. Gotchas (bite CI too): do NOT set `CC`/`CXX` — `btls-sys` presets `CMAKE_C_COMPILER` from them and breaks its NDK toolchain-file configure (`FindThreads`); `-L` must point at an isolated dir containing only `libc++_static.a`/`libc++abi.a` — sysroot lib dir makes `-lc` resolve to static `libc.a` (undefined `pthread_atfork`). Provenance rules (Pax critique 2026-12-22): sandbox binary is weakest provenance for a credential-holding binary — minimum SHA-256 via a separate channel (done), ideally CI artifact attestation (Sigstore) tying binary to repo+commit+workflow; actions pinned by SHA, NDK exact, `cargo build --locked`, pinned toolchains, no cache; "repeatable", not "reproducible", until two clean builds hash-identical; stripped binary, symbols separate artifact if ever needed; keep known-good binary for rollback. CI path prepared as manual-dispatch `android-artifact.yml` (Jayden commits workflows); sandbox cross-compile stays the per-unit fast path. |
 | Bansos-leftover audit + `/health` alignment | 9router-go `internal/handlers/router.go` healthH + `internal/healthz/stall.go` @ `82f140b`; decolua/9router @ `44e0aa4` (no `/health` route — Go/UI contract wins) | **done** | Jayden rule restated 2026-12-22: bansos improved logic is used for Zen/Kilo only, everything else from 9router-go/9router. Audit of 72 crate + 41 docs bansos lines. (a) Zen/Kilo intended, kept: zen catalog/identity/transform/executor, kilo lane, `mcp__bansos__` Zen gate-safe alias, Kilo UA. (b) Violations fixed: `/health` bansos `handleHealth` payload (`catalogReady/modelCount/relay/security/uptimeSeconds`) replaced by 9router-go `HealthBody` `{"status":"ok","stall":{"count":N,"maxMs":M}}` + CORS headers + OPTIONS 204, POST/PUT now 405; `/api/health` same handler; stall recorder ported (1s ticker drift, threshold env `9ROUTER_HEALTHZ_STALL_THRESHOLD_MS` default 5000, 0 disables) so counters are measured, not fake zeros; user error pointed at `~/.bansos/config.json` -> `~/.9router-rs/config.json`; dead recorded `$BANSOS_DIR`/`~/.bansos`/`bansosd.log` helpers removed; `x-bansos-retryable` -> `x-9router-retryable` outbound, inbound `x-9router-client`/`x-9router-no-failover` primary with bansos spellings kept as compat aliases. `/healthz` kept as own liveness (neither source; Go 404s it) for device probes, documented as own code. Named gap: draining 503 (no drain mark; stop is SIGTERM/2s). rust-anything: recorded 9 cases from real `SetupServerRouter` health routes in a throwaway 9router-go copy (temp-DB repo), diff 9/9 exact, gate passed; fuzz mismatches are wrapper `httptest.NewRequest` panics on invalid method/path inputs, not health behavior. Evidence local only. (c) Docs/ledger/changelog bansos mentions are accurate unit history, kept; README credits already scope bansos to Zen/Kilo. (d) Pre-correction inherited, deferred as own units with Pax critique: translator (responses/anthropic/stream/caller-tools/jsonv/ordered), config shape/normalize, combo failover/retry, activity store format — device-verified and config-compat-bound (Jayden's existing `config.json`/activity files); re-sourcing each from 9router-go is a recorded unit, not a rename. |
 
+| TR0 translator dead-surface + Zen scope | drop/scope (no ported behavior) | **done** | Caller-tools bridging + injected-tool filter scoped to Zen attempts only (`zen_caller_tools`, reply source gate in chat/messages/responses transforms); **Kilo behavior change**: Kilo streamed/folded replies keep tool calls untouched (before: filter could drop/bridge them) — before/after fixtures `streamed_chat_reply_filters_injected_tools` (Zen drops) + `streamed_kilo_reply_keeps_tool_calls` (Kilo keeps). Dead surface deleted: `parse_chat_turn`, `read_sse_frames`, `create_sse_frame_splitter_value`, `sse_data`, `sse_done` (+their test asserts). `value`/`json_string`/`ordered` re-scoped as Zen/Kilo infra. No provider wire change: Zen request/fingerprint/429 rotation untouched. Tests 136, fmt/clippy clean. |
+
 ## Bansos elimination plan (Jayden 2026-12-22, no deferral)
 
 Jayden verbatim: "No any bansos-router-go except providers logic
@@ -93,21 +95,58 @@ Zen/Kilo bansos improved logic stays, reachability-scoped only.
 | # | Item | Category / reachability | Absorbing unit |
 | --- | --- | --- | --- |
 | 1 | `/healthz` own route (neither source), `x-bansos-client`/`x-bansos-no-failover` inbound aliases, `pi-bansos` UA harness match | drop; shared routes/headers | **this unit** — `/health`+`/api/health` both kept (Go `router.go` registers both, vendored UI probes both) |
-| 2 | Translator dead surface: jsonv helpers, `parse_chat_turn`, dead SSE/recording helpers, translator `mcp_alias`/`restore_bridged_calls` duplicates; caller-tools/filter leak to Kilo | drop/scope; shared chat/messages/responses | T0: scope filter+caller-tools to Zen attempts (Kilo behavior change, called out), delete dead |
-| 3 | `value`/`json_string`/`ordered` (jsonv/ordered marshal) | keep, re-scope Zen/Kilo infra (gate fingerprint, Kilo payload, catalog) — not translator | T0 docs/scope; dead exports dropped |
-| 4 | Responses endpoint lowering (`parse_responses_turn`, `responses_endpoint`) | shared `POST /v1/responses` | T2: Go `ResponsesToChatRequest` group + handler error mapping (allowed-tools/missing-role 400s) |
-| 5 | Anthropic request/response (`anthropic.rs`) | shared `POST /v1/messages` | T4/T5: Go `TranslateClaudeToOpenAI` (pruned) / `TranslateOpenAIToClaude`; pricing-cost fields named gap unless ported |
-| 6 | Stream encoders (Anthropic/Responses) | shared streams | T3/T6: Go responses/claude stream groups, instance state, buffered wiring kept |
-| 7 | Zen responses-wire encode/decode (`chat_to_responses_body`, `to_chat_response`, `ChatStreamDecoder`) | Zen-only wire | T7: Go executor `buildResponsesBody`+codex stream decode, or keep bansos scoped — decision in unit |
+| 2 | Translator dead surface (**TR0 done**): jsonv helpers, `parse_chat_turn`, dead SSE/recording helpers, translator `mcp_alias`/`restore_bridged_calls` duplicates; caller-tools/filter leak to Kilo | drop/scope; shared chat/messages/responses | TR0: scope filter+caller-tools to Zen attempts (Kilo behavior change, called out), delete dead |
+| 3 | `value`/`json_string`/`ordered` (jsonv/ordered marshal) | keep, re-scope Zen/Kilo infra (gate fingerprint, Kilo payload, catalog) — not translator | TR0 docs/scope; dead exports dropped |
+| 4 | Responses endpoint lowering (`parse_responses_turn`, `responses_endpoint`) | shared `POST /v1/responses` | TR2: Go `ResponsesToChatRequest` group + handler error mapping (allowed-tools/missing-role 400s) |
+| 5 | Anthropic request/response (`anthropic.rs`) | shared `POST /v1/messages` | TR4/TR5: Go `TranslateClaudeToOpenAI` (pruned) / `TranslateOpenAIToClaude`; pricing-cost fields named gap unless ported |
+| 6 | Stream encoders (Anthropic/Responses) | shared streams | TR3/TR6: Go responses/claude stream groups, instance state, buffered wiring kept |
+| 7 | Zen responses-wire encode/decode (`chat_to_responses_body`, `to_chat_response`, `ChatStreamDecoder`) | Zen-only wire | TR7: Go executor `buildResponsesBody`+codex stream decode, or keep bansos scoped — decision in unit |
 | 8 | Config shape/normalize (`config_store`, bansos file fields: retry/combos/plugins/security/local-upstream/kilo key) | stored state, dashboard raw map already Go-shaped | C1: dual-read bansos fields, canonical Go/settings write, migrate-on-save, upgrade fixture from Jayden stored shape (combo/fast, port 17070, bind, retry 2/15s, body, security normal/redact); no silent breakage |
 | 9 | Combo failover/retry (`failover.rs` + forward driver) | shared forward path | F1: Go combos/resilience/modelbreaker decision cores recorded; error messages Go-shaped |
 | 10 | Activity store (`activity.rs` month JSONL + rollups) | stored state, usage reads Go-shaped | A1: Go usagetracker/db usage shape; dual-read/migrate existing activity files, no silent data loss |
 | 11 | Dashboard helpers (`dashboard.rs` relay/harness/usage extraction) | shared | absorbed by F1/A1; relay state dropped if no Go counterpart in scope |
 | 12 | Non-loopback bind gate (`unsafeAllowNonLoopbackBind` unenforced, auth off) | security | **decision pending Jayden**: refuse non-loopback (Pax lean) vs escape hatch; flagged, does not block units 1–11 |
 
+Ordering (Pax critique accepted 2026-12-22): combo execution
+fix jumps the queue — F1 acceptance is outcome-based: a combo
+whose members are `oc/…`/`kc/…` executes, and combo strategy
+(fallback/round-robin/etc. as stored) is honoured, pinned by
+fixtures. Translator series is TR0–TR7 (bind gate carries no
+T-name and must not drift to the end). TR0 Kilo behavior change
+(caller-tools/filter Zen-only) ships with before/after fixtures
+and an explicit callout. Translator dependency order: TR0 dead
+surface first (shrinks recording surface), then endpoint
+lowering (TR2) before stream encoders (TR3/TR6) because encoders
+consume lowered turns; Anthropic request (TR4) before response
+(TR5) mirrors handler flow; Zen wire (TR7) last, reachability
+already Zen-only. Exact-diff pass bar per TR unit: recorded
+cases diff exact (documented remainder only for minted
+ids/timestamps normalized), gate pass, fuzz remainder explained,
+no provider wire regression. C1/A1 dual-read/write naming:
+read bansos + canonical 9router names, write canonical only,
+migrate-on-save with backup+marker; activity dual-write cutover
+exit condition: one full device-verified release on Go-shaped
+usage reads, then JSONL writer removed in named follow-up.
+rusqlite bionic spike runs early/parallel, before C2 (SQLite
+config/activity), so bionic link risk is known before design
+commits. Pin decolua/9router commit per unit (full clone;
+44e0aa4 was health unit). Provider regression bar (Jayden
+2026-12-22): Zen/Kilo request shapes/headers/fingerprint
+JA4 `t13d1713h1`, 429 rotation, retry and failover semantics
+unchanged; wire-byte fixtures before/after each unit, no
+provider regression accepted. Bansos scope boundary (Jayden
+2026-12-22): bansos logic is taken ONLY for Zen/Kilo provider
+request construction, fingerprint, identity rotation on
+failure/429 (identity generation, rotation triggers, fresh
+identity per attempt exactly as bansos, fixtures pinning the
+rotation sequence), and 429/error failover+retry within the
+provider lanes. Everything else is 9router-go/JS. Where
+failover crosses combo level, combo semantics are 9router;
+provider-lane retry/rotation stays bansos.
+
 Translator sizing (2026-12-22): Go `internal/translator` is
 20,999 prod lines across all providers — do not port wholesale;
 relevant pruned surface ~5.5–6.5k Go lines, ~6,000–9,500 recorded
-cases over T1–T7. Unknown-field loss under Go typed structs and
+cases over TR1–TR7. Unknown-field loss under Go typed structs and
 Zen gate byte-exactness (`value`/`ordered` stays final encoder)
 are named risks per unit.

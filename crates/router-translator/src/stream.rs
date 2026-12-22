@@ -73,33 +73,10 @@ fn responses_event_frame(type_: &str, data: &Value) -> String {
 
 // ---------- SSE framing helpers ----------
 
-/// `data: <json>\n\n` (`JSON.stringify` shaping).
-#[must_use]
-pub fn sse_data(data: &Value) -> String {
-    format!("data: {}\n\n", js_stringify(data))
-}
-
 /// `event: <event>\ndata: <json>\n\n`.
 #[must_use]
 pub fn sse_event(event: &str, data: &Value) -> String {
     format!("event: {event}\ndata: {}\n\n", js_stringify(data))
-}
-
-/// The terminal `[DONE]` frame.
-#[must_use]
-pub fn sse_done() -> &'static str {
-    "data: [DONE]\n\n"
-}
-
-/// The original's `CreateSseFrameSplitter` value shape
-/// (`{push: {$function: "push"}, rest: {$function: "rest"}}`); the
-/// working splitter is [`SseFrameSplitter`].
-#[must_use]
-pub fn create_sse_frame_splitter_value() -> Value {
-    obj(vec![
-        mem("push", obj(vec![mem("$function", str_val("push"))])),
-        mem("rest", obj(vec![mem("$function", str_val("rest"))])),
-    ])
 }
 
 /// Render a Responses SSE event: payload `{type, ...data}` with JS
@@ -211,21 +188,6 @@ impl SseFrameSplitter {
         self.buf.clear();
         Some(rest)
     }
-}
-
-/// Split a whole SSE byte stream fed in `chunks` into frames,
-/// including a final partial frame at end of stream.
-#[must_use]
-pub fn read_sse_frames(chunks: &[&str]) -> Vec<String> {
-    let mut splitter = SseFrameSplitter::new();
-    let mut frames = Vec::new();
-    for chunk in chunks {
-        frames.extend(splitter.push(chunk));
-    }
-    if let Some(rest) = splitter.finish() {
-        frames.push(rest);
-    }
-    frames
 }
 
 /// Extract the joined `data:` payload of one SSE frame (comment
@@ -2227,10 +2189,6 @@ mod tests {
         assert_eq!(chunks.len(), 1);
         assert_eq!(dec.finish().len(), 1);
         assert_eq!(frame_data("data: x\n\n").as_deref(), Some("x"));
-        assert_eq!(
-            read_sse_frames(&["data: a\r\n\r", "\ndata: b\n\npartial"]),
-            vec!["data: a\n\n", "data: b\n\n", "partial"]
-        );
         let mut filter = ChatToolCallFilter::new(None);
         let frame = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"shell\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n";
         let out = filter.rewrite_frame(frame);

@@ -19,6 +19,11 @@
 
 ### Fixed
 
+- Kilo replies no longer pass through the Zen injected-tool
+  filter/caller-tools bridging (bansos Zen-gate logic, now
+  Zen-scoped): Kilo tool calls are preserved untouched.
+  Dead translator helpers removed.
+
 - `/health` now answers the 9router-go shape
   (`{"status":"ok","stall":{"count":N,"maxMs":M}}` with CORS
   headers and an OPTIONS preflight) instead of the leftover

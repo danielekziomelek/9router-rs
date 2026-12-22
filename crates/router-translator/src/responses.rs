@@ -403,40 +403,6 @@ pub fn sanitize_chat_body(body: &Value, supports_developer_role: bool) -> Result
     Ok(if modified { out } else { body.clone() })
 }
 
-/// Validate a chat request turn: `{ok, value:{model, stream,
-/// maxTokens, messages:[]}}` or `{ok:false, error}`.
-#[must_use]
-pub fn parse_chat_turn(body: &Value) -> Value {
-    if !is_obj(body) && !is_arr(body) {
-        return err_result("request body must be a JSON object");
-    }
-    let model = str_or(&get(body, "model"), "").to_string();
-    if model.is_empty() {
-        return err_result("missing required field: model");
-    }
-    if !is_arr(&get(body, "messages")) {
-        return err_result("missing required field: messages");
-    }
-    let stream = get(body, "stream").as_bool().unwrap_or(false);
-    let max_tokens = if is_num(&get(body, "max_tokens")) {
-        get(body, "max_tokens")
-    } else {
-        Value::Undefined
-    };
-    obj(vec![
-        mem("ok", Value::Bool(true)),
-        mem(
-            "value",
-            obj(vec![
-                mem("model", str_val(&model)),
-                mem("stream", Value::Bool(stream)),
-                mem("maxTokens", max_tokens),
-                mem("messages", Value::Array(Vec::new())),
-            ]),
-        ),
-    ])
-}
-
 // ---------- responses-upstream ----------
 
 fn text_of(content: &Value) -> String {
@@ -1329,10 +1295,6 @@ mod tests {
 
     #[test]
     fn parse_turns_and_sanitize() {
-        assert_eq!(
-            parse_chat_turn(&parse(r#"{"model":"m","messages":[]}"#)).to_json_string(),
-            r#"{"ok":true,"value":{"model":"m","stream":false,"maxTokens":{"$undefined":true},"messages":[]}}"#
-        );
         let turn = parse_responses_turn(&parse(
             r#"{"model":"m","input":"hello","instructions":"sys"}"#,
         ));

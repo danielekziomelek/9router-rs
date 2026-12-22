@@ -3732,6 +3732,17 @@ fn filter_chat_sse(body: &[u8], request: &TtValue) -> Vec<u8> {
     out.into_bytes()
 }
 
+/// Caller-tools bridging/filtering is bansos Zen-gate logic:
+/// scoped to Zen attempts only (T0). Kilo replies keep their
+/// tool calls untouched.
+fn zen_caller_tools(reply: &UpstreamReply, request: &TtValue) -> Option<CallerTools> {
+    if reply.source == "zen" {
+        CallerTools::from_body(request)
+    } else {
+        None
+    }
+}
+
 /// Fold a forced-stream chat SSE body into one chat completion
 /// (the original's `streamToChatResponse`): content/reasoning
 /// concatenated, tool calls accumulated by index and bridged onto
@@ -3945,14 +3956,14 @@ fn transform_chat_reply(reply: UpstreamReply, request: &TtValue) -> (u16, Option
     } else {
         (reply.content_type.clone(), reply.body.clone())
     };
-    if stream_requested && is_event_stream(content_type.as_deref()) {
+    if stream_requested && is_event_stream(content_type.as_deref()) && reply.source == "zen" {
         let filtered = filter_chat_sse(&body, request);
         return (reply.status, content_type, filtered);
     }
     if !stream_requested && looks_like_sse(&body, content_type.as_deref()) {
         // The Zen transform forces upstream streaming; fold the
         // chunks back into one completion for a non-stream caller.
-        let tools = CallerTools::from_body(request);
+        let tools = zen_caller_tools(&reply, request);
         return match fold_chat_sse(&body, &reply.model_id, tools.as_ref()) {
             Ok(completion) => (
                 reply.status,
@@ -4034,7 +4045,7 @@ fn transform_anthropic_reply(
     };
     if !stream {
         let parsed = if looks_like_sse(&body, Some(&content_type)) {
-            let tools = CallerTools::from_body(chat_body);
+            let tools = zen_caller_tools(reply, chat_body);
             fold_chat_sse(&body, &reply.model_id, tools.as_ref())
                 .map_err(|message| (502, message))?
         } else {
@@ -4047,7 +4058,7 @@ fn transform_anthropic_reply(
             message.to_json_string().into_bytes(),
         ));
     }
-    let tools = CallerTools::from_body(chat_body);
+    let tools = zen_caller_tools(reply, chat_body);
     let mut encoder = AnthropicEncoder::new(&reply.model_id, tools);
     let mut out = String::new();
     let mut started = false;
@@ -4217,7 +4228,7 @@ fn transform_responses_reply(
     };
     if !stream {
         let parsed = if looks_like_sse(&body, Some(&content_type)) {
-            let tools = CallerTools::from_body(chat_body);
+            let tools = zen_caller_tools(reply, chat_body);
             fold_chat_sse(&body, &reply.model_id, tools.as_ref())
                 .map_err(|message| (502, message))?
         } else {
@@ -4230,7 +4241,7 @@ fn transform_responses_reply(
             rendered.to_json_string().into_bytes(),
         ));
     }
-    let tools = CallerTools::from_body(chat_body);
+    let tools = zen_caller_tools(reply, chat_body);
     let mut encoder = ResponsesEncoder::new(&reply.model_id, tools);
     let mut out = String::new();
     let mut started = false;
@@ -4546,6 +4557,18 @@ mod tests {
         assert!(!text.contains("shell"), "{text}");
         assert!(text.contains(r#""finish_reason":"stop""#), "{text}");
         assert!(text.contains("[DONE]"), "{text}");
+    }
+
+    #[test]
+    fn streamed_kilo_reply_keeps_tool_calls() {
+        // T0: caller-tools filter is Zen-gate logic only.
+        let request = TtValue::parse(r#"{"model":"kilo-auto/free","stream":true}"#).expect("parse");
+        let body = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"shell\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n";
+        let mut kilo = reply(200, "text/event-stream", body, false);
+        kilo.source = "kilo".to_string();
+        let (_, _, body) = transform_chat_reply(kilo, &request);
+        let text = String::from_utf8(body).expect("utf8");
+        assert!(text.contains("shell"), "{text}");
     }
 
     #[test]
