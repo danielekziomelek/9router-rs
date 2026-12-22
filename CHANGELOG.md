@@ -13,7 +13,8 @@
 ### Added
 
 - `9router-rs start --bg` / `stop` / `status`: background daemon
-  with pid + log files in the data dir.
+  with pid + log files in the data dir; `start --bg` verifies the
+  child stayed up and the port answers before claiming success.
 
 - Zen lane wired into the server: `GET /v1/models` (live catalog
   fetch, seed fallback) and `POST /v1/chat/completions` (attempt

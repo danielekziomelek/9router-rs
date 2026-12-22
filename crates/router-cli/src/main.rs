@@ -45,12 +45,13 @@ fn log_file(config: &Config) -> PathBuf {
     config.data_dir.join("9router-rs.log")
 }
 
-fn read_pid(config: &Config) -> Option<u32> {
-    std::fs::read_to_string(pid_file(config))
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
+/// Pid file holds `pid port` (older files: bare pid).
+fn read_pid(config: &Config) -> Option<(u32, Option<u16>)> {
+    let raw = std::fs::read_to_string(pid_file(config)).ok()?;
+    let mut parts = raw.split_whitespace();
+    let pid = parts.next()?.parse().ok()?;
+    let port = parts.next().and_then(|p| p.parse().ok());
+    Some((pid, port))
 }
 
 fn pid_alive(pid: u32) -> bool {
@@ -63,7 +64,7 @@ fn pid_alive(pid: u32) -> bool {
 }
 
 fn start_bg(config: &Config) -> anyhow::Result<()> {
-    if let Some(pid) = read_pid(config)
+    if let Some((pid, _)) = read_pid(config)
         && pid_alive(pid)
     {
         println!("9router-rs already running (pid {pid})");
@@ -98,11 +99,40 @@ fn start_bg(config: &Config) -> anyhow::Result<()> {
         .stdin(std::process::Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
-    let child = cmd.spawn()?;
-    std::fs::write(pid_file(config), child.id().to_string())?;
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+    std::fs::write(pid_file(config), format!("{pid} {}", config.bind.port()))?;
+    // Verify the child actually came up: a stale server still holding
+    // the port makes it die on bind instantly, and reporting success
+    // then sends every probe to the old process.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let _ = std::fs::remove_file(pid_file(config));
+            anyhow::bail!(
+                "9router-rs exited immediately ({status}); is {} already in use? log: {}",
+                config.bind,
+                log_file(config).display()
+            );
+        }
+        if std::net::TcpStream::connect_timeout(&config.bind, std::time::Duration::from_millis(200))
+            .is_ok()
+        {
+            // Port answers; make sure it is our child answering, not
+            // an older server it is about to lose the bind race to.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            if child.try_wait()?.is_none() {
+                break;
+            }
+            continue;
+        }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     println!(
-        "9router-rs started in background (pid {}, http://{}, log {})",
-        child.id(),
+        "9router-rs started in background (pid {pid}, http://{}, log {})",
         config.bind,
         log_file(config).display()
     );
@@ -110,7 +140,7 @@ fn start_bg(config: &Config) -> anyhow::Result<()> {
 }
 
 fn stop(config: &Config) -> anyhow::Result<()> {
-    let Some(pid) = read_pid(config) else {
+    let Some((pid, _)) = read_pid(config) else {
         println!("9router-rs is not running (no pid file)");
         return Ok(());
     };
@@ -119,6 +149,16 @@ fn stop(config: &Config) -> anyhow::Result<()> {
             .args(["-TERM", &pid.to_string()])
             .status()?;
         anyhow::ensure!(status.success(), "failed to signal pid {pid}");
+        // Report stopped only once it is actually gone; a wedged
+        // process keeping the port is the failure this must surface.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while pid_alive(pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        anyhow::ensure!(
+            !pid_alive(pid),
+            "pid {pid} still running after SIGTERM; kill it manually"
+        );
         println!("9router-rs stopped (pid {pid})");
     } else {
         println!("9router-rs is not running (stale pid {pid})");
@@ -158,8 +198,12 @@ async fn main() -> anyhow::Result<()> {
         Command::Status => {
             let config = Config::from_env()?;
             match read_pid(&config) {
-                Some(pid) if pid_alive(pid) => {
-                    println!("9router-rs running (pid {pid}, http://{})", config.bind);
+                Some((pid, port)) if pid_alive(pid) => {
+                    let mut bind = config.bind;
+                    if let Some(port) = port {
+                        bind.set_port(port);
+                    }
+                    println!("9router-rs running (pid {pid}, http://{bind})");
                 }
                 _ => println!("9router-rs not running"),
             }
