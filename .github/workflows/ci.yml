@@ -24,6 +24,12 @@ jobs:
         run: |
           bun install --frozen-lockfile
           bun run build
+      - name: Dashboard check (vp fmt/lint/typecheck, warnings denied)
+        working-directory: web
+        run: bun run check
+      - name: Dashboard tests (vp test)
+        working-directory: web
+        run: bun run test
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy (pedantic, warnings are errors)
