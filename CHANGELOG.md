@@ -18,6 +18,20 @@
 
 ### Added
 
+- Storage/config foundation: `<data_dir>/config.json` load and
+  normalization ported from bansos-router-go under rust-anything
+  (2441/2441 exact, gate passed, fuzz 172/172 + 177/177 +
+  3630/3630), landed as `router-core::config_store` (retry,
+  combos, plugins config, security config, body-size cap,
+  atomic JSON write, effective port/bind, start args, config
+  warnings). Env/`--port` still win; the file's bind/port apply
+  only when explicitly set, so zero-config defaults are
+  unchanged. `doctor` prints the stored config and warnings,
+  `/api/providers` carries a config summary (Kilo key never
+  exposed), combos list as `combo/<name>` in `/v1/models`
+  (failover execution is a later unit), and Kilo key/models
+  fall back to the file when env is unset.
+
 - `POST /v1/responses` (plus `/responses` alias): Responses turn
   lowered to chat (recorded 653/653 exact, gate passed), forwarded
   over Zen/Kilo lanes, reply raised via `RenderResponse` or the

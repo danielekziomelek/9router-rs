@@ -40,16 +40,37 @@ struct AppState {
     catalog: Mutex<Option<Vec<ModelDef>>>,
     kilo_config: KiloConfig,
     kilo_pacer: tokio::sync::Mutex<KiloPacer>,
+    stored: router_core::config_store::StoredConfig,
+    config_invalid: bool,
+    config_file: std::path::PathBuf,
 }
 
 /// Build the application router.
 pub fn app(config: &Config) -> Router {
-    let kilo_config = KiloConfig::from_env();
+    // Kilo key/models: env wins, stored config file is the
+    // fallback (same precedence as bind/port).
+    let env = |key: &str| std::env::var(key).ok();
+    let kilo_key = env("ROUTER_KILO_API_KEY").or_else(|| {
+        (!config.stored.kilo_api_key.is_empty()).then(|| config.stored.kilo_api_key.clone())
+    });
+    let kilo_models = env("ROUTER_KILO_MODELS").or_else(|| {
+        (!config.stored.kilo_models.is_empty()).then(|| config.stored.kilo_models.join(","))
+    });
+    let kilo_config = KiloConfig::resolve(
+        "",
+        &[],
+        kilo_key.as_deref(),
+        kilo_models.as_deref(),
+        env("ROUTER_KILO_FREE_PACE_MS").as_deref(),
+    );
     let state = std::sync::Arc::new(AppState {
         store: tokio::sync::Mutex::new(ZenIdentityStore::new(config.data_dir.clone())),
         catalog: Mutex::new(None),
         kilo_pacer: tokio::sync::Mutex::new(KiloPacer::new(kilo_config.pace_ms)),
         kilo_config,
+        stored: config.stored.clone(),
+        config_invalid: config.config_invalid,
+        config_file: router_core::config_store::config_file(&config.data_dir),
     });
     Router::new()
         .route("/healthz", get(healthz))
@@ -71,8 +92,26 @@ async fn healthz() -> Json<Value> {
     }))
 }
 
-async fn providers() -> Json<Value> {
-    Json(json!({ "providers": router_providers::descriptors() }))
+async fn providers(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
+    // Stored config summary; the Kilo API key itself never leaves
+    // the process, only whether one is set.
+    let mut config = serde_json::to_value(&state.stored).unwrap_or_else(|_| json!({}));
+    if let Some(object) = config.as_object_mut() {
+        object.remove("kiloApiKey");
+        object.insert(
+            "kiloApiKeySet".to_string(),
+            json!(!state.stored.kilo_api_key.is_empty()),
+        );
+        object.insert("invalid".to_string(), json!(state.config_invalid));
+        object.insert(
+            "file".to_string(),
+            json!(state.config_file.display().to_string()),
+        );
+    }
+    Json(json!({
+        "providers": router_providers::descriptors(),
+        "config": config,
+    }))
 }
 
 async fn fetch_catalog(state: &AppState) -> Vec<ModelDef> {
@@ -189,10 +228,20 @@ fn to_header_map(headers: &BTreeMap<String, String>) -> wreq::header::HeaderMap 
 
 async fn models(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
     let models = fetch_catalog(&state).await;
-    let data: Vec<Value> = models
+    let mut data: Vec<Value> = models
         .iter()
         .map(|m| json!({ "id": m.id, "object": "model", "owned_by": m.source }))
         .collect();
+    // Stored combos are listed as combo/<name>; failover
+    // execution is a later unit, so requesting one still errors
+    // as an unknown model today.
+    for combo in &state.stored.combos {
+        data.push(json!({
+            "id": router_core::config_store::combo_id(&combo.name),
+            "object": "model",
+            "owned_by": "combo",
+        }));
+    }
     Json(json!({ "object": "list", "data": data }))
 }
 
@@ -1207,6 +1256,35 @@ mod tests {
             .await
             .expect("router responds");
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn providers_expose_stored_config_without_key() {
+        let mut config = Config::default();
+        let (stored, invalid) = router_core::config_store::load_from_bytes(Some(
+            br#"{"combos":[{"name":"fast","models":["big-pickle"]}],
+                 "retry":{"maxRetries":5},"kiloApiKey":"secret-key"}"#,
+        ));
+        assert!(!invalid);
+        config.stored = stored;
+        let response = app(&config)
+            .oneshot(
+                Request::builder()
+                    .uri("/api/providers")
+                    .body(Body::empty())
+                    .expect("request builds"),
+            )
+            .await
+            .expect("router responds");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body reads");
+        let text = String::from_utf8(body.to_vec()).expect("utf8 body");
+        assert!(text.contains(r#""name":"fast""#), "{text}");
+        assert!(text.contains(r#""maxRetries":5"#), "{text}");
+        assert!(text.contains(r#""kiloApiKeySet":true"#), "{text}");
+        assert!(!text.contains("secret-key"), "{text}");
     }
 
     fn reply(status: u16, content_type: &str, body: &str, responses_wire: bool) -> UpstreamReply {

@@ -1,22 +1,42 @@
 //! Core types shared by every 9router-rs crate: configuration and errors.
 //!
-//! Provider, translation and storage behavior lives in its own crate and
-//! is ported unit by unit under rust-anything (see `docs/PORTING.md`).
+//! Provider and translation behavior lives in its own crate and is
+//! ported unit by unit under rust-anything (see `docs/PORTING.md`).
+//! Stored configuration (`<data_dir>/config.json`) is
+//! [`config_store`], ported from bansos-router-go.
+
+pub mod config_store;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
-/// Runtime configuration, resolved from the environment with defaults
-/// that need no setup: `9router-rs serve` works with zero configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+use config_store::StoredConfig;
+
+/// Runtime configuration, resolved from the environment and the
+/// stored config file with defaults that need no setup:
+/// `9router-rs serve` works with zero configuration.
+///
+/// Precedence for the bind address: `ROUTER_HOST`/`ROUTER_PORT`
+/// env (and the CLI `--port`, applied by the caller) win over the
+/// config file; the file's `bind`/`port` apply only when the file
+/// explicitly sets them, so a config file that only carries
+/// combos/retry never moves the default `127.0.0.1:20128` bind,
+/// and no config file changes nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Config {
     /// Address the HTTP server binds. Env: `ROUTER_HOST`, `ROUTER_PORT`.
     pub bind: SocketAddr,
-    /// Directory for the SQLite database and runtime state.
+    /// Directory for runtime state and `config.json`.
     /// Env: `ROUTER_DATA_DIR`.
     pub data_dir: PathBuf,
+    /// Normalized stored config (`<data_dir>/config.json`, or
+    /// defaults when absent/invalid).
+    pub stored: StoredConfig,
+    /// The config file existed but was not a valid config object;
+    /// defaults are in effect.
+    pub config_invalid: bool,
 }
 
 impl Default for Config {
@@ -24,17 +44,40 @@ impl Default for Config {
         Self {
             bind: SocketAddr::from(([127, 0, 0, 1], 20128)),
             data_dir: PathBuf::from("data"),
+            stored: config_store::default_config(),
+            config_invalid: false,
         }
     }
 }
 
 impl Config {
-    /// Read configuration from the environment, falling back to defaults.
+    /// Read configuration from the environment and the stored
+    /// config file, falling back to defaults.
     ///
     /// # Errors
     /// Returns [`Error::Config`] when an env value is present but invalid.
     pub fn from_env() -> Result<Self, Error> {
         let mut config = Self::default();
+        if let Ok(dir) = std::env::var("ROUTER_DATA_DIR") {
+            config.data_dir = PathBuf::from(dir);
+        }
+        let (stored, invalid) =
+            config_store::load_file(&config_store::config_file(&config.data_dir));
+        config.config_invalid = invalid;
+        // File bind/port only when explicitly set and usable; an
+        // unusable stored value keeps the default (doctor shows
+        // the stored value next to the effective bind).
+        if stored.file_sets("bind")
+            && let Ok(ip) = stored.bind.parse()
+        {
+            config.bind.set_ip(ip);
+        }
+        if stored.file_sets("port")
+            && let Ok(port) = u16::try_from(stored.port)
+        {
+            config.bind.set_port(port);
+        }
+        config.stored = stored;
         if let Ok(host) = std::env::var("ROUTER_HOST") {
             let ip = host
                 .parse()
@@ -46,9 +89,6 @@ impl Config {
                 .parse()
                 .map_err(|_| Error::Config(format!("ROUTER_PORT is not a port: {port}")))?;
             config.bind.set_port(port);
-        }
-        if let Ok(dir) = std::env::var("ROUTER_DATA_DIR") {
-            config.data_dir = PathBuf::from(dir);
         }
         Ok(config)
     }
@@ -73,5 +113,7 @@ mod tests {
         let config = Config::default();
         assert_eq!(config.bind.port(), 20128);
         assert!(config.bind.ip().is_loopback());
+        assert_eq!(config.stored.combos.len(), 0);
+        assert!(!config.config_invalid);
     }
 }

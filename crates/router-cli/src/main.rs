@@ -167,6 +167,82 @@ fn stop(config: &Config) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Stored config summary for `doctor`: file state, warnings and
+/// the normalized fields that take effect (never the Kilo key).
+fn print_stored_config(config: &Config) {
+    use router_core::config_store;
+    let file = config_store::config_file(&config.data_dir);
+    let present = file.exists();
+    println!(
+        "config:   {} ({})",
+        file.display(),
+        if config.config_invalid {
+            "invalid, defaults in effect"
+        } else if present {
+            "loaded"
+        } else {
+            "absent, defaults"
+        }
+    );
+    let content = std::fs::read(&file).ok();
+    for warning in
+        config_store::load_config_warnings(&file.display().to_string(), content.as_deref())
+    {
+        println!("warning:  {warning}");
+    }
+    let stored = &config.stored;
+    println!(
+        "stored:   port {} bind {} retry {}/{}s body {} security {}/{}",
+        stored.port,
+        stored.bind,
+        stored.retry.max_retries,
+        stored.retry.max_timeout_seconds,
+        stored.max_body_bytes,
+        stored.security.mode,
+        stored.security.dlp
+    );
+    for combo in &stored.combos {
+        println!(
+            "combo:    {} -> {}",
+            config_store::combo_id(&combo.name),
+            combo.models.join(", ")
+        );
+    }
+    let plugins = [
+        ("rtk", &stored.plugins.rtk),
+        ("caveman", &stored.plugins.caveman),
+        ("ponytail", &stored.plugins.ponytail),
+        ("adhd", &stored.plugins.adhd),
+        ("antislop", &stored.plugins.antislop),
+    ];
+    let enabled: Vec<String> = plugins
+        .iter()
+        .filter(|(_, plugin)| plugin.enabled)
+        .map(|(name, plugin)| format!("{name}/{}", plugin.level))
+        .collect();
+    println!(
+        "plugins:  {}",
+        if enabled.is_empty() {
+            "all off".to_string()
+        } else {
+            enabled.join(", ")
+        }
+    );
+    println!(
+        "kilo:     key {} models {}",
+        if stored.kilo_api_key.is_empty() {
+            "unset"
+        } else {
+            "set"
+        },
+        if stored.kilo_models.is_empty() {
+            "-".to_string()
+        } else {
+            stored.kilo_models.join(", ")
+        }
+    );
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -213,6 +289,7 @@ async fn main() -> anyhow::Result<()> {
             println!("9router-rs {}", env!("CARGO_PKG_VERSION"));
             println!("bind:     {}", config.bind);
             println!("data dir: {}", config.data_dir.display());
+            print_stored_config(&config);
             for provider in router_providers::descriptors() {
                 println!(
                     "provider: {} ({}) -> {}",

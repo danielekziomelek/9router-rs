@@ -1,0 +1,65 @@
+{
+  "unit": "internal/state/",
+  "files": 12,
+  "fingerprint": "0c0c5d4172252052",
+  "file_sha256": {
+    "go.mod": "b9ff523c1f50e308c5649e9621cbdb86152e853bab5cff99e23758933b7dc5dd",
+    "go.sum": "3867cf35f90a7c50c71a8481a381de98059a6c1eb8bf6ad448a3ddc82a477314",
+    "internal/config/config.go": "59d4eaabe326ee01975948ca0300fb07443d5ed92d68a11d48b150740222330d",
+    "internal/jsonv/convert.go": "d9815c04ba93f9eaf8784713936100f779cb8d335ecdfcaa722f559789fe437d",
+    "internal/jsonv/jsonv.go": "e1d673199ac4251f4f702be7051168c83e61f01681738a565cc01df2aeb885ff",
+    "internal/jsonv/parse.go": "9df151b65519f235f8b482531a8ff947bdc7c2c43cb865e3306e4fa31bd1b5f4",
+    "internal/plugins/plugins.go": "edbe38f3db414a51a1e64cafcaff3d49666c120cad9e53a772676694f3039145",
+    "internal/plugins/rtk_category.go": "dc1c2df5182200ab93d1a610d307f961ac660886ba25ca240b0cd79ada7c6f5d",
+    "internal/routing/routing.go": "664795575b7695a2170220cf8d1091fa6b96ec2f1f13566220069ea3663167fc",
+    "internal/security/security.go": "eece91b9b0f6ab277f55f00058659f44661bc327a689f092fbb3f5157ba105da",
+    "internal/state/config_store_record_export.go": "a5afe5adeb93ff74849da082d4c964d5dcab9c9ed73cc43d0896c33dcae8ab3f",
+    "internal/state/state.go": "7a856df41d9afdec0b7d89c80b75f61e0715e290da4a71e3dcc68f63b434762f"
+  },
+  "closure": 2,
+  "loosened": {
+    "float_tolerance": null,
+    "ignore_key_order": false,
+    "messages": false,
+    "no_messages": false
+  },
+  "time_zone": {
+    "TZ": null,
+    "localtime": "Etc/UTC"
+  },
+  "locale": {
+    "LC_ALL": null,
+    "LC_CTYPE": null,
+    "LC_MESSAGES": null,
+    "LANG": null
+  },
+  "cases": 2441,
+  "cases_hash": "a71d5fe9a8f59213",
+  "generated": 2441,
+  "dropped": 0,
+  "inapplicable": 0,
+  "explored": [],
+  "sources": true,
+  "runtime": {
+    "program": "go",
+    "version": "go version go1.27.5 linux/amd64"
+  },
+  "invocation": {
+    "args": [
+      "record",
+      ".",
+      "--count",
+      "100",
+      "--inputs",
+      "inputs.jsonl",
+      "--from-tests",
+      "--",
+      "go",
+      "test",
+      "./internal/state/",
+      "./internal/config/",
+      "-count=1"
+    ],
+    "cwd": "."
+  }
+}
