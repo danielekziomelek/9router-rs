@@ -53,7 +53,15 @@ jobs:
         with:
           ndk-version: r27c
       - name: Cross-build aarch64-linux-android
+        env:
+          # rust-toolchain.toml (channel=stable, minimal, no targets)
+          # otherwise overrides the pinned toolchain above and cargo
+          # resolves a toolchain without aarch64-linux-android std:
+          # E0463 can't find crate for `core` (run failure 2026-12-22).
+          RUSTUP_TOOLCHAIN: 1.100.1
         run: |
+          rustc -vV
+          rustup target list --installed
           TC="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64"
           mkdir -p "$HOME/ndk-cxx" .cargo
           # Isolated -L dir with ONLY the static libc++ archives: pointing
