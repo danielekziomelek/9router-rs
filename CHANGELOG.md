@@ -18,6 +18,9 @@
 
 ### Added
 
+- Zen live gate device-verified on Termux 2026-12-22: catalog live,
+  chat 200 streaming with zero rotations.
+
 - `9router-rs start --bg` / `stop` / `status`: background daemon
   with pid + log files in the data dir; `start --bg` verifies the
   child stayed up and the port answers before claiming success.
