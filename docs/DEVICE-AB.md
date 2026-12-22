@@ -60,3 +60,45 @@ file with no env setup; `ROUTER_DATA_DIR` overrides when set, and then
 every lifecycle command needs the same value or the pid file is missed,
 the old binary keeps running, and copying a rebuilt binary over it
 fails with `Text file busy` — stop first, then `cp`, then start.
+
+## Cross-compile delivery (preferred — no device compile)
+
+Entry-level device compile is slow; the binary is cross-compiled on
+x86_64 instead and downloaded. Device-verified 2026-12-22 ~20:50 WIB
+at `25adf47`: sandbox build with NDK r27c (API 21), web dist 20s,
+cold cargo build 7m20s, one-crate incremental 2m01s; binary
+10,313,360 bytes stripped, ELF64 AArch64 PIE, interpreter
+`/system/bin/linker64`, NEEDED only `libdl.so`/`libm.so`/`libc.so`.
+On device: SHA256 verified (`34be0075…6d6f`, published via chat,
+separate from the download link), `doctor` clean (fingerprint ok,
+JA4 `t13d1713h1`), env-free stop/start, `/healthz` ok, dashboard
+200, model test `ok:true`.
+
+Install a downloaded binary (fish; note `~/9router-rs` is the repo
+directory — download under a different name):
+
+```fish
+cd $TMPDIR; and curl -L -o 9router-rs-bin <download-url>
+echo '<sha256>  9router-rs-bin' | sha256sum -c -
+chmod +x 9router-rs-bin; and ./9router-rs-bin doctor
+9router-rs stop
+cp 9router-rs-bin $PREFIX/bin/9router-rs
+env ROUTER_PORT=20129 9router-rs start --bg
+curl -s localhost:20129/healthz; echo
+```
+
+Keep the previous known-good binary for rollback. Provenance:
+checksum via a separate channel is the minimum; the CI artifact
+path adds GitHub attestation (Sigstore) tying the binary to
+repo+commit+workflow. "Repeatable", not "reproducible", until two
+clean builds hash-identical.
+
+Cross-build gotchas (sandbox and CI alike):
+
+- Do NOT set `CC`/`CXX`: `btls-sys` presets `CMAKE_C_COMPILER`
+  from them and breaks its NDK toolchain-file configure
+  (`FindThreads` failure). Unset, the toolchain picks its clang.
+- `-L` must point at an isolated dir containing only
+  `libc++_static.a`/`libc++abi.a`; pointing at the sysroot lib dir
+  makes `-lc` resolve to static `libc.a` (undefined
+  `pthread_atfork` at link). Same trick as `~/ndk-cxx` above.
