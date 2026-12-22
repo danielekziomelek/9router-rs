@@ -116,3 +116,8 @@ TZ=UTC rust-anything fuzz . --seed 7 --cases 60
   or compression store exists in 9router-rs.
 - Stream transport (SSE framing, ping, headers) is the
   parent's wiring; only the payload is ported here.
+
+Note: `cases.jsonl` (4.6MB) exceeds the snapshot-push request
+limit, so it is committed as `cases.jsonl.part1..3`; reassemble
+with `cat cases.jsonl.part1 cases.jsonl.part2 cases.jsonl.part3 > cases.jsonl`
+before re-running diff/gate.
