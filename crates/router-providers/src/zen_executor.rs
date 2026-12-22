@@ -219,13 +219,13 @@ pub fn client_error(status: i64, typ: &str, message: &str, retry_after: i64) -> 
 pub fn retry_headers(error: &ClientError) -> BTreeMap<String, String> {
     let mut headers = BTreeMap::from([
         ("Retry-After".to_string(), String::new()),
-        ("x-bansos-retryable".to_string(), "false".to_string()),
+        ("x-9router-retryable".to_string(), "false".to_string()),
         ("x-should-retry".to_string(), "false".to_string()),
     ]);
     headers.remove("Retry-After");
     if error.retryable {
         headers.insert("x-should-retry".to_string(), "true".to_string());
-        headers.insert("x-bansos-retryable".to_string(), "true".to_string());
+        headers.insert("x-9router-retryable".to_string(), "true".to_string());
         if error.retry_after_sec > 0 {
             headers.insert("Retry-After".to_string(), error.retry_after_sec.to_string());
         }

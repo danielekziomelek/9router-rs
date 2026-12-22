@@ -1287,58 +1287,10 @@ fn go_clean(path: &str) -> String {
     }
 }
 
-/// Go `filepath.Join` for slash-separated paths.
-fn go_join(parts: &[&str]) -> String {
-    let mut joined = String::new();
-    for part in parts {
-        if part.is_empty() {
-            continue;
-        }
-        if !joined.is_empty() {
-            joined.push('/');
-        }
-        joined.push_str(part);
-    }
-    if joined.is_empty() {
-        String::new()
-    } else {
-        go_clean(&joined)
-    }
-}
-
 /// Go `filepath.Dir`.
 fn go_dir(path: &str) -> String {
     let split = path.rfind('/').map_or(0, |i| i + 1);
     go_clean(&path[..split])
-}
-
-/// The recorded state directory (`config.Dir` with env injected):
-/// `$BANSOS_DIR` when set non-empty, else `~/.bansos`, else
-#[must_use]
-pub fn store_dir(env_dir: Option<&str>, home: Option<&str>) -> String {
-    if let Some(dir) = env_dir
-        && !dir.is_empty()
-    {
-        return dir.to_string();
-    }
-    match home {
-        Some(home) if !home.is_empty() => go_join(&[home, ".bansos"]),
-        _ => ".bansos".to_string(),
-    }
-}
-
-/// Recorded paths under a state directory: `[dir, config, state,
-/// relay-state, logs, log file]` (`config.ConfigFile` and kin).
-#[must_use]
-pub fn dir_paths(dir: &str) -> [String; 6] {
-    [
-        dir.to_string(),
-        go_join(&[dir, "config.json"]),
-        go_join(&[dir, "state.json"]),
-        go_join(&[dir, "relay-state.json"]),
-        go_join(&[dir, "logs"]),
-        go_join(&[dir, "logs", "bansosd.log"]),
-    ]
 }
 
 /// Our config file location: `<data_dir>/config.json`.
@@ -1803,11 +1755,7 @@ mod tests {
     }
 
     #[test]
-    fn dir_paths_and_atomic_write() {
-        assert_eq!(store_dir(Some("/tmp/x"), None), "/tmp/x");
-        assert_eq!(store_dir(None, Some("/home/u")), "/home/u/.bansos");
-        assert_eq!(store_dir(None, None), ".bansos");
-        assert_eq!(dir_paths("/tmp/x")[1], "/tmp/x/config.json");
+    fn atomic_write_round_trip() {
         let dir = std::env::temp_dir().join(format!("config-store-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let file = dir.join("sub/config.json");

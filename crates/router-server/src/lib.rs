@@ -29,6 +29,7 @@ pub mod dashboard_stub;
 pub mod dashboard_usage;
 pub mod dashboard_writes;
 pub mod failover;
+pub mod health;
 pub mod web_ui;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -156,7 +157,6 @@ struct AppState {
     config_invalid: bool,
     config_file: std::path::PathBuf,
     data_dir: std::path::PathBuf,
-    started_at: std::time::Instant,
     activity: Mutex<activity::ActivityStore>,
 }
 
@@ -203,7 +203,6 @@ fn build_state(config: &Config) -> std::sync::Arc<AppState> {
         config_invalid: config.config_invalid,
         config_file: router_core::config_store::config_file(&config.data_dir),
         data_dir: config.data_dir.clone(),
-        started_at: std::time::Instant::now(),
         catalog_ready: AtomicBool::new(false),
         catalog_refreshing: AtomicBool::new(false),
         activity: Mutex::new(activity::ActivityStore::open(&config.data_dir)),
@@ -241,8 +240,18 @@ fn routes(cfg: &mut web::ServiceConfig) {
     cfg.app_data(web::PayloadConfig::new(2 * 1024 * 1024 + 256 * 1024));
     route!(cfg, "/healthz", get healthz);
     route!(cfg, "/api/providers", get providers);
-    for path in ["/health", "/health/"] {
-        route!(cfg, path, get health, post health, put health);
+    // 9router-go healthH: GET + OPTIONS preflight only.
+    for path in ["/health", "/health/", "/api/health", "/api/health/"] {
+        cfg.service(
+            web::resource(path)
+                .route(web::get().to(health))
+                .route(web::head().to(health))
+                .route(
+                    web::route()
+                        .method(actix_web::http::Method::OPTIONS)
+                        .to(health_preflight),
+                ),
+        );
     }
     route!(cfg, "/api/settings", get api_settings, put api_settings_write, patch api_settings_write);
     route!(cfg, "/api/settings/", get api_settings, put api_settings_write, patch api_settings_write);
@@ -270,8 +279,6 @@ fn routes(cfg: &mut web::ServiceConfig) {
     route!(cfg, "/api/notifications/", get api_notifications);
     route!(cfg, "/api/version", get api_version);
     route!(cfg, "/api/version/", get api_version);
-    route!(cfg, "/api/health", get api_health);
-    route!(cfg, "/api/health/", get api_health);
     route!(cfg, "/api/usage/stats", get api_usage_stats);
     route!(cfg, "/api/usage/stats/", get api_usage_stats);
     route!(cfg, "/api/usage/chart", get api_usage_chart);
@@ -445,6 +452,9 @@ async fn trace(
     Ok(response)
 }
 
+/// Own liveness route (neither 9router-go nor bansos): name +
+/// version for device probes and lifecycle checks. The public
+/// contract route is `/health` (9router-go shape, below).
 async fn healthz() -> Json<Value> {
     Json(json!({
         "status": "ok",
@@ -503,10 +513,6 @@ async fn providers(State(state): State) -> Json<Value> {
 
 // ---------- dashboard reads (dashboard module) ----------
 
-fn uptime_seconds(state: &AppState) -> i64 {
-    i64::try_from(state.started_at.elapsed().as_secs()).unwrap_or(i64::MAX)
-}
-
 /// Catalog snapshot for dashboard reads: the cached live
 /// catalog, else the Zen seed (the original serves its seeded
 /// catalog before the first refresh; health never fetches).
@@ -519,23 +525,25 @@ fn catalog_snapshot(state: &AppState) -> Vec<ModelDef> {
         .unwrap_or_else(zen_seed_models)
 }
 
-fn relay_visible(state: &AppState) -> dashboard::RelayState {
-    let content = std::fs::read(state.data_dir.join("relay-state.json")).ok();
-    dashboard::visible_relay(
-        dashboard::parse_relay_state(content.as_deref()),
-        &stored_snapshot(state).security,
-    )
+/// 9router-go `healthH`: `HealthBody` + CORS headers (the
+/// dashboard tunnel/Tailscale cards probe cross-origin).
+/// Draining 503 is a named gap: stop is SIGTERM with a 2s
+/// shutdown timeout, there is no drain mark to read yet.
+async fn health() -> Response {
+    let mut response = HttpResponse::Ok();
+    for (name, value) in health::CORS_HEADERS {
+        response.insert_header((name, value));
+    }
+    response.json(health::health_body())
 }
 
-async fn health(State(state): State) -> Json<Value> {
-    Json(dashboard::health_view(
-        uptime_seconds(&state),
-        &catalog_snapshot(&state),
-        state.catalog_ready.load(Ordering::Relaxed),
-        state.catalog_refreshing.load(Ordering::Relaxed),
-        &relay_visible(&state),
-        &stored_snapshot(&state).security,
-    ))
+/// 9router-go `WriteCORSPreflight`: 204 + CORS headers.
+async fn health_preflight() -> Response {
+    let mut response = HttpResponse::NoContent();
+    for (name, value) in health::CORS_HEADERS {
+        response.insert_header((name, value));
+    }
+    response.finish()
 }
 
 // ---------- dashboard core /api reads (dashboard_api) ----------
@@ -743,9 +751,8 @@ async fn api_version() -> Json<Value> {
     ))
 }
 
-async fn api_health() -> Json<Value> {
-    Json(dashboard_api::api_health_view())
-}
+// `/api/health` is the same 9router-go healthH as `/health`
+// (registered above); no separate handler.
 
 // ---------- dashboard writes (dashboard_writes) ----------
 
@@ -2955,7 +2962,8 @@ async fn forward_chat(
         .to_string();
     let client = dashboard::detect_harness(
         caller_headers
-            .get("x-bansos-client")
+            .get("x-9router-client")
+            .or_else(|| caller_headers.get("x-bansos-client"))
             .and_then(|v| v.to_str().ok()),
         caller_headers
             .get(header::USER_AGENT)
@@ -3120,7 +3128,8 @@ async fn forward_chat_inner(
     let security = &security_owned;
     let allowed = failover::failover_allowed(
         caller_headers
-            .get("x-bansos-no-failover")
+            .get("x-9router-no-failover")
+            .or_else(|| caller_headers.get("x-bansos-no-failover"))
             .and_then(|v| v.to_str().ok()),
         security,
     );
@@ -3299,7 +3308,7 @@ async fn forward_chat_inner(
                     &current,
                     401,
                     format!(
-                        "{} is a paid {} model and needs a signed-in account with credits or a BYOK route (set KILO_API_KEY, or kiloApiKey + kiloModels in ~/.bansos/config.json, then restart). Anonymous access only covers free models, rate-limited per IP.",
+                        "{} is a paid {} model and needs a signed-in account with credits or a BYOK route (set KILO_API_KEY, or kiloApiKey + kiloModels in ~/.9router-rs/config.json, then restart). Anonymous access only covers free models, rate-limited per IP.",
                         current.id, current.source
                     ),
                 );
@@ -4351,6 +4360,7 @@ async fn responses(State(state): State, caller_headers: CallerHeaders, body: Str
 /// # Errors
 /// Returns the bind/serve IO error.
 pub fn serve(config: &Config) -> Result<(), router_core::Error> {
+    health::start_stall_recorder();
     let state = build_state(config);
     let bind = config.bind;
     actix_web::rt::System::new().block_on(async move {
@@ -4435,10 +4445,20 @@ mod tests {
             data_dir: dir.clone(),
             ..Config::default()
         };
+        // 9router-go HealthBody shape (bansos handleHealth
+        // payload removed 2026-12-22, Jayden source rule).
         let (status, text) = call(&config, "GET", "/health", None).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(text.contains(r#""catalogReady":false"#), "{text}");
-        assert!(text.contains(r#""modelCount":10"#), "{text}");
+        assert!(text.contains(r#""status":"ok""#), "{text}");
+        assert!(text.contains(r#""stall""#), "{text}");
+        assert!(!text.contains("catalogReady"), "{text}");
+        let (status, text) = call(&config, "GET", "/api/health", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(text.contains(r#""stall""#), "{text}");
+        let (status, _) = call(&config, "OPTIONS", "/health", None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = call(&config, "POST", "/health", None).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
         // Removed with the actix migration (dashboard uses
         // /api/* only): every /bansos-go/* read now 404s.
         for uri in [

@@ -19,6 +19,15 @@
 
 ### Fixed
 
+- `/health` now answers the 9router-go shape
+  (`{"status":"ok","stall":{"count":N,"maxMs":M}}` with CORS
+  headers and an OPTIONS preflight) instead of the leftover
+  bansos-router-go payload; `/api/health` is the same handler
+  and stall counters are measured by a drift recorder.
+  Bansos audit: a Kilo error no longer points at
+  `~/.bansos/config.json`, dead bansos state-dir helpers are
+  gone, and retry/client/failover headers use `x-9router-*`
+  names (legacy `x-bansos-*` inbound spellings still accepted).
 - State now defaults to `~/.9router-rs` instead of a relative
   `./data`, so `start --bg` / `stop` / `status` agree on the pid
   file with no env setup. Before, `stop` without the

@@ -1404,12 +1404,6 @@ pub fn version_view(current: &str, os: &str, arch: &str, now_ms: i64) -> Value {
     })
 }
 
-/// `GET /api/health`: liveness plus the stall counters
-/// (nothing stalls this router's event loop measurably).
-pub fn api_health_view() -> Value {
-    json!({ "status": "ok", "stall": { "count": 0, "maxMs": 0 } })
-}
-
 // ---------- time ----------
 
 /// Days since 1970-01-01 for a civil date (Howard Hinnant's
@@ -2198,10 +2192,6 @@ mod tests {
         assert_eq!(view["os"], json!("linux"));
         assert_eq!(view["arch"], json!("amd64"));
         assert_eq!(view["checkedAt"], json!("1970-01-01T00:00:00Z"));
-        assert_eq!(
-            api_health_view(),
-            json!({ "status": "ok", "stall": { "count": 0, "maxMs": 0 } })
-        );
     }
 
     #[test]

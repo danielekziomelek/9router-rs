@@ -1,10 +1,6 @@
-//! Dashboard health view + shared helpers, ported from
-//! bansos-router-go `internal/server`.
-//!
-//! The `/bansos-go/*` read routes were removed 2026-12-22
-//! (dashboard uses `/api/*` only; parity + writes device PASS
-//! met the removal condition). What remains serves `/health`
-//! and the forward path: relay state visibility, query
+//! Shared forward-path helpers inherited from the pre-correction
+//! bansos-router-go dashboard unit (see audit in
+//! `docs/PORTING.md`): relay state visibility, query
 //! parsing, harness detection and usage extraction for the
 //! activity store (which `/api` usage reads depend on).
 //!
@@ -14,7 +10,9 @@
 
 use router_core::config_store::SecurityConfig;
 use router_providers::zen_catalog::ModelDef;
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 
 use crate::failover::upstream_allowed;
 
@@ -105,35 +103,6 @@ pub fn visible_relay(mut state: RelayState, security: &SecurityConfig) -> RelayS
     state
 }
 
-fn relay_summary(state: &RelayState) -> Value {
-    json!({ "enabled": state.enabled, "url": state.url })
-}
-
-/// `handleHealth` payload: `GET /health`.
-#[must_use]
-pub fn health_view(
-    uptime_seconds: i64,
-    models: &[ModelDef],
-    catalog_ready: bool,
-    catalog_refreshing: bool,
-    relay: &RelayState,
-    security: &SecurityConfig,
-) -> Value {
-    json!({
-        "catalogReady": catalog_ready,
-        "catalogRefreshing": catalog_refreshing,
-        "modelCount": servable_ids(models, security).len(),
-        "relay": relay_summary(relay),
-        "security": {
-            "allowCrossProviderFailover": security.allow_cross_provider_failover,
-            "allowedUpstreams": security.allowed_upstreams,
-            "mode": security.mode,
-        },
-        "status": "ok",
-        "uptimeSeconds": uptime_seconds,
-    })
-}
-
 /// First value of `key` in a raw query string, URL-decoded
 /// (`url.Values.Get`): `+` is a space, `%XX` a byte; a pair
 /// that fails to decode is skipped, as Go `ParseQuery` does.
@@ -200,7 +169,8 @@ fn go_lower(text: &str) -> String {
 }
 
 /// `DetectHarness`: names the calling client for activity from
-/// the `x-bansos-client` claim, else the user agent.
+/// the `x-9router-client` claim (legacy `x-bansos-client`
+/// accepted), else the user agent.
 #[must_use]
 pub fn detect_harness(claimed: Option<&str>, user_agent: Option<&str>) -> String {
     let claimed = go_lower(claimed.unwrap_or_default().trim());
