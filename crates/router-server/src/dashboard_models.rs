@@ -7,7 +7,7 @@
 //! `model_health.go`, `model_breaker.go`, console-log
 //! handlers, chat `models_list*.go`) onto this router's two
 //! keyless lanes, recorded in
-//! `porting/units/dashboard-usage-models/models/` (813/813
+//! `porting/README.md` (813/813
 //! exact, gate passed). Mapping decisions where this router
 //! differs from the Go original:
 //!

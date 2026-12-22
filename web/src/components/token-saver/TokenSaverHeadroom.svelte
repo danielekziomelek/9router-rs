@@ -441,7 +441,7 @@
         <div class="flex items-center justify-between gap-4 py-2 border-b border-border/50 mb-3 max-w-lg">
           <div>
             <p class="text-xs font-medium text-text-main">Autostart with 9router</p>
-            <p class="text-[11px] text-text-muted">Automatically launch local Headroom proxy when 9router-go boots</p>
+            <p class="text-[11px] text-text-muted">Automatically launch local Headroom proxy when 9router-rs boots</p>
           </div>
           <Toggle
             size="sm"
@@ -620,7 +620,7 @@
         <p class="text-xs text-text-muted">
           {!headroomStatus?.installed
             ? 'Requires Headroom to be installed first'
-            : 'Launch local Headroom proxy on 9router-go startup'}
+            : 'Launch local Headroom proxy on 9router-rs startup'}
         </p>
       </div>
       <Toggle

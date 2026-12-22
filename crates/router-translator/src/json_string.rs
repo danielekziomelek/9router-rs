@@ -3,7 +3,7 @@
 //! Ported from bansos-router-go `internal/jsonv` (`AppendString`,
 //! `Units`, `SliceText`) under rust-anything: 208/208 recorded cases
 //! exact, gate passed, 316/316 fuzz cases match
-//! (`porting/units/jsonv`).
+//! (`porting/README.md`).
 
 fn hex_digit(n: u8) -> u8 {
     if n < 10 { b'0' + n } else { b'a' + n - 10 }

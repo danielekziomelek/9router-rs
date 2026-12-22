@@ -5,7 +5,7 @@
 //! `internal/protocols` (`ChatToResponsesBody`, `ResponsesToChatJson`,
 //! `RenderResponse`, `ExtractReasoningText`, `SanitizeChatBody`,
 //! `ParseChatTurn`, `ParseResponsesTurn`, `ToChatResponse`) under
-//! rust-anything (`porting/units/translator-responses`). Stream
+//! rust-anything (`porting/README.md`). Stream
 //! encoders/decoders and the Anthropic translators are sub-unit B
 //! ([`crate::stream`], [`crate::anthropic`]).
 //!

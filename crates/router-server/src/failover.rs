@@ -3,7 +3,7 @@
 //! pickFailover, selectFailover, capability sniffing, the inline
 //! same-model retry decision, transient classification, 200-error
 //! envelope + stream-error peek) and `internal/catalog` cooldowns.
-//! Recorded/diffed/gated in `porting/units/combo-failover`; the
+//! Recorded/diffed/gated in `porting/README.md`; the
 //! async attempt driver lives in the server forward path.
 
 use std::collections::{BTreeMap, BTreeSet};

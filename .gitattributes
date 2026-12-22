@@ -3,4 +3,3 @@
 *.svg text
 *.lock text
 web/** linguist-vendored=true
-porting/** linguist-generated=true

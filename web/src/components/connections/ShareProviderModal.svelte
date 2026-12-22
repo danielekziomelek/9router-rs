@@ -316,7 +316,7 @@
   {#snippet children()}
     <div class="flex flex-col gap-4">
       <p class="text-sm text-text-muted">
-        Build a link that adds {providerName || providerId} on another 9router-go instance.
+        Build a link that adds {providerName || providerId} on another 9router-rs instance.
       </p>
 
       <!-- Scope -->

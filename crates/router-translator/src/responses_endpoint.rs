@@ -5,7 +5,7 @@
 //! Ported from [bansos-router-go](https://github.com/jamesandrs/bansos-router-go)
 //! `internal/server/chat.go` (`handleResponses` lowering,
 //! `sseErrorMessage`) and `internal/server/server.go` (`errBody`)
-//! under rust-anything (`porting/units/responses-endpoint`). The
+//! under rust-anything (`porting/README.md`). The
 //! lowering was inline in the handler; recording extracted it
 //! mechanically into a function in a throwaway copy (identical
 //! code, handler calls it).

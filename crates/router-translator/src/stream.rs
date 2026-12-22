@@ -8,7 +8,7 @@
 //! `ChatStreamDecoder`, `ChatToolCallFilter`, `SseData`/`SseEvent`/
 //! `SseDone`, `RenderResponsesEvent`, `FrameData`, and the
 //! `ReadSSE` frame splitter) under rust-anything
-//! (`porting/units/translator-stream`). Contract adaptations match
+//! (`porting/README.md`). Contract adaptations match
 //! the Go original: the model is fixed at construction, `start`
 //! emits the opening frames explicitly (`push`/`finish` auto-start),
 //! and `finish` is idempotent and terminal. Tool calls to tools the

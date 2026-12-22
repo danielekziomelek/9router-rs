@@ -4,7 +4,7 @@
 //! `IsChatKiloModel`, `KiloModel`, `kiloUpstream.FetchCatalog` /
 //! `headers` / `Pace`, `newKiloUpstream`) under rust-anything:
 //! recorded through exported wrappers in a throwaway bansos copy
-//! (`porting/units/kilo`). Transform is identity and there is no retry
+//! (`porting/README.md`). Transform is identity and there is no retry
 //! shape, as recorded. Env names here are our own
 //! (`ROUTER_KILO_API_KEY` / `ROUTER_KILO_MODELS` /
 //! `ROUTER_KILO_FREE_PACE_MS`); the recorded resolution semantics take

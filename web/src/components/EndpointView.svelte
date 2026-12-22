@@ -39,7 +39,7 @@
   // that could not be masked at all, which made the other two look optional.
   let showLocalUrl = $state(true)
 
-  // Origin resolution (SSR fallback uses the Go default port 20130)
+  // Origin resolution (SSR fallback uses the Go default port 20128)
   let localOrigin = $state('http://localhost:20130')
   let localEndpoint = $derived(`${localOrigin}/v1`)
   onMount(() => {

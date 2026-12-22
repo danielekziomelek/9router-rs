@@ -5,7 +5,7 @@
 //! `internal/protocols` (`ParseAnthropicRequest`,
 //! `OpenAiCompletionToAnthropicMessage`, `ImageToOpenAi`, and the
 //! `convertMessage`/`convertTools`/`convertToolChoice`/`mapStop`
-//! helpers) under rust-anything (`porting/units/translator-stream`).
+//! helpers) under rust-anything (`porting/README.md`).
 //! The `{ok, value|error}` envelope shape is the original's.
 
 use crate::responses::{

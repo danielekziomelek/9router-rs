@@ -18,6 +18,14 @@
 
 ### Changed
 
+- Dashboard branding is 9router-rs throughout: crab-9 logo
+  (`assets/logo.svg`) replaces the vendored 9router-go
+  favicon/icons/logo, brand name/support/update text rebranded,
+  service-worker cache renamed. Upstream MIT attribution stays.
+- `porting/units/` rust-anything evidence removed after the
+  migration passed (2026-12-22); counts and commits stay in
+  `docs/PORTING.md`, see `porting/README.md`.
+
 - Build warnings eliminated and optimization maximized: all 285
   Svelte compiler warnings, the >500kB chunk warning and lint
   warnings fixed at root; dashboard tab views are lazy-loaded
@@ -34,8 +42,8 @@
   console logs (+stream), model breakers, cache/compression
   empty states. Recorded 2498 cases exact under rust-anything;
   cost stays 0 on the free lanes.
-- `.gitattributes`: vendored `web/` and generated `porting/`
-  evidence no longer skew GitHub language stats.
+- `.gitattributes`: vendored `web/` no longer skews GitHub
+  language stats.
 
 - Dashboard UI vendored from 9router-go `web/` (Svelte 5, MIT,
   attribution in `web/README.md`), pruned to Zen/Kilo scope

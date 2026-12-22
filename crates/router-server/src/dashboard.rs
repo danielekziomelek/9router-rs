@@ -21,7 +21,7 @@
 //! the Kilo key and local-upstream keys are not fields of the
 //! view at all, exactly as in the original.
 //!
-//! Recorded/diffed/gated in `porting/units/dashboard-read`.
+//! Recorded/diffed/gated in `porting/README.md`.
 //! Payload objects are built in the original's Go map-marshal
 //! (sorted-key) order; nested structs keep their Go field order.
 

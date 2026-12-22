@@ -7,9 +7,6 @@ members = [
     "crates/router-server",
     "crates/router-cli",
 ]
-# rust-anything unit crates under porting/ are evidence, not product;
-# each carries its own [workspace] and builds standalone.
-exclude = ["porting/units/*"]
 
 [workspace.package]
 version = "0.1.0"

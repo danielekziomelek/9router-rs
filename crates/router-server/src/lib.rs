@@ -161,6 +161,7 @@ pub fn app(config: &Config) -> Router {
         "/quota",
         "/favicon.ico",
         "/favicon.svg",
+        "/logo.svg",
         "/icons.svg",
         "/sw.js",
         "/manifest.webmanifest",
@@ -1384,7 +1385,7 @@ fn reply_response(status: u16, content_type: Option<&str>, body: Vec<u8>) -> Res
 /// same-model retry (429/5xx, Retry-After/backoff within the
 /// stored retry budget) and failover (combo order, else
 /// closest-shape pick), per bansos `forward`. Decision cores are
-/// recorded in `porting/units/combo-failover`.
+/// recorded in `porting/README.md`.
 /// Forward + activity recording: in-flight registration while
 /// the attempt driver runs, then one completed/error event
 /// (`recordCompletion`/`recordError` in the original).

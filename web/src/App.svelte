@@ -391,7 +391,7 @@
     }
   })
   const pageMeta: Record<ActiveTab, { title: string; description: string }> = {
-    login: { title: 'Login', description: 'Authenticate to access 9router-go' },
+    login: { title: 'Login', description: 'Authenticate to access 9router-rs' },
     endpoint: { title: 'Endpoint & Key', description: 'API endpoint and key configuration' },
     playground: { title: 'Playground', description: 'One chat turn through the gateway, no key needed' },
     chaos: { title: 'Chaos Mode', description: 'Send one task to many providers and compare the answers' },
@@ -415,7 +415,7 @@
     'media-web': { title: 'Web Fetch & Search', description: 'Configure web search and scrape tools' },
     'proxy-pools': { title: 'Proxy Pools', description: 'Manage your proxy pool configurations' },
     'model-breakers': { title: 'Model Breakers', description: 'Per-model circuit breakers — see which model is being held back and lift it' },
-    skills: { title: 'Agent Skills', description: 'Copy a link and paste to your AI to use 9router-go — no install needed' },
+    skills: { title: 'Agent Skills', description: 'Copy a link and paste to your AI to use 9router-rs — no install needed' },
     'console-log': { title: 'Console Log', description: 'Live server console output' },
     terminal: { title: 'Console Log', description: 'Live server console output' },
     settings: { title: 'Settings', description: 'Manage your preferences and configuration' },
@@ -645,7 +645,7 @@
           {#if isLoading}
             <div class="flex flex-col items-center justify-center h-[70vh] gap-3 text-text-muted">
               <Loader2 class="w-7 h-7 animate-spin text-brand-500" />
-              <span class="font-code text-xs">Connecting to 9router-go Localhost Gateway (:20130)...</span>
+              <span class="font-code text-xs">Connecting to 9router-rs Localhost Gateway (:20128)...</span>
             </div>
           {:else}
             {#if activeTab === 'endpoint'}

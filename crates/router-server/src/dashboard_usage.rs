@@ -6,7 +6,7 @@
 //! `usage_by_api_key.go` / `cache.go` /
 //! `compression_analytics.go`, `internal/analyticsrange`).
 //! Recorded/diffed/gated in
-//! `porting/units/dashboard-usage-models/usage`.
+//! `porting/README.md`.
 //!
 //! Mapping (this router has no `usageHistory` / `usageDaily` /
 //! `requestDetails` tables; activity events are the ledger). The
@@ -1881,7 +1881,7 @@ pub fn compression_analytics_view(
 
 /// The period resolvers' combined answer, exposed for the
 /// recording evidence in
-/// `porting/units/dashboard-usage-models/usage` (the views
+/// `porting/README.md` (the views
 /// above are the public surface).
 #[doc(hidden)]
 pub fn period_resolution(period: &str, views: Option<&str>, now_ms: i64, tz: &Tz) -> Value {

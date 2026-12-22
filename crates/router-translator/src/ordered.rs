@@ -3,7 +3,7 @@
 //! Ported from bansos-router-go `internal/server/ordered.go` under
 //! rust-anything: 851/851 recorded cases exact, gate passed, fuzz
 //! 820/820 + 815/815 (valid-body generator) and 1256/1256 (built-in)
-//! (`porting/units/ordered`). The originals are unexported and take
+//! (`porting/README.md`). The originals are unexported and take
 //! `any`/`map[string]any`, so recording went through exported wrappers
 //! in a throwaway copy of bansos-router-go; the real repo was not
 //! modified.

@@ -6,7 +6,7 @@
 //! `internal/protocols` (`CallerTools`/`CallerToolsFromBody`,
 //! `RestoreBridgedCalls`, `McpAlias`/`McpAliasOrigin`, and the
 //! shell/read call translation) under rust-anything
-//! (`porting/units/translator-stream`).
+//! (`porting/README.md`).
 //!
 //! The Go original's `Bridge` returns a translator closure (or nil);
 //! here [`CallerTools::has_bridge`] reports whether one exists and

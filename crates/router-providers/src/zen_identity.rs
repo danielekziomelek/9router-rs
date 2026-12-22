@@ -5,7 +5,7 @@
 //! wrappers that inject the full state (identity file, local OpenCode
 //! DB fixture, cache, burned session, rotation count, env) and
 //! normalize freshly minted values to placeholders
-//! (`porting/units/zen-identity`).
+//! (`porting/README.md`).
 //!
 //! The gate keys free quota to IP plus session identity: a burned
 //! (rate-limited) session is discarded, a fresh rotated identity is

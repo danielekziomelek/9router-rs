@@ -4,7 +4,7 @@
 //! (config normalization only), `internal/security`
 //! (`NormalizeConfig`) and `internal/state` (effective port/bind,
 //! start args, config warnings) cores under rust-anything; see
-//! `porting/units/config-store` for the recording.
+//! `porting/README.md` for the recording.
 //!
 //! The file shape is the bansos one (same field names, defaults and
 //! normalization), so a config written for either binary loads in

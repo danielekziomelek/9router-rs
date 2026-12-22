@@ -11,7 +11,7 @@
 //! the original; the local zone is read from `TZ`/`/etc/localtime`
 //! (`TZif`) since the standard library has no timezone database.
 //!
-//! Recorded/diffed/gated in `porting/units/dashboard-read`
+//! Recorded/diffed/gated in `porting/README.md`
 //! (`Stats`/`GetEvents`/`GetInFlight` window logic over imported
 //! events at an injected fixed offset). Deliberate divergences:
 //! rollups save synchronously on record instead of the original's

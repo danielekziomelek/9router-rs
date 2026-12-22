@@ -3,7 +3,7 @@
 //!
 //! Ported from bansos-router-go `internal/server/chat.go` (forward
 //! pipeline Zen parts) and `internal/upstreams/clients.go` (catalog
-//! fetch) under rust-anything (`porting/units/zen-executor`).
+//! fetch) under rust-anything (`porting/README.md`).
 //!
 //! The gate contract: a free-tier 429 resends the same turn under a
 //! fresh fingerprint, up to 3 rotations, reshaping to fingerprint
