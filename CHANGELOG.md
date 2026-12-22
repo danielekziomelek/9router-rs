@@ -5,13 +5,15 @@
 ### Fixed
 
 - Catalog fetch can no longer wedge `/v1/models`: hard 25s outer
-  timeout (seed fallback), step logging, fingerprint client is
-  direct (`no_proxy`) with a 10s connect timeout, chat send bounded
-  at 120s. Device build recipe (NDK + libclang + NDK static libc++)
-  documented in `docs/DEVICE-AB.md`; build + serve verified on
-  Termux.
+  timeout (seed fallback), step logging, 10s connect timeout,
+  chat send bounded at 120s. Device build recipe (NDK + libclang +
+  NDK static libc++) documented in `docs/DEVICE-AB.md`; build +
+  serve verified on Termux.
 
 ### Added
+
+- `9router-rs start --bg` / `stop` / `status`: background daemon
+  with pid + log files in the data dir.
 
 - Zen lane wired into the server: `GET /v1/models` (live catalog
   fetch, seed fallback) and `POST /v1/chat/completions` (attempt

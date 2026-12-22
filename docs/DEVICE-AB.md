@@ -33,7 +33,7 @@ Termux 2026-12-22.
 ## Probe (fish)
 
 ```fish
-env ROUTER_PORT=20129 ROUTER_DATA_DIR=$HOME/.9router-rs ./target/release/9router-rs serve &
+env ROUTER_PORT=20129 ROUTER_DATA_DIR=$HOME/.9router-rs ./target/release/9router-rs start --bg
 sleep 2
 curl -s http://127.0.0.1:20129/v1/models | head -c 300; echo
 curl -s -w '\nHTTP:%{http_code}\n' http://127.0.0.1:20129/v1/chat/completions -H 'content-type: application/json' -d '{"model":"big-pickle","messages":[{"role":"user","content":"Reply with exactly: pong"}]}'
@@ -52,3 +52,6 @@ and whether content streamed back.
 - 429 on 9router-rs only, 200 on bansos-go: a shaping divergence —
   diff the outbound body/headers against bansos for the same prompt.
 - Build failure: bionic/BoringSSL linkage — capture and report.
+
+Stop it with `env ROUTER_DATA_DIR=$HOME/.9router-rs ./target/release/9router-rs stop`
+(log: `$HOME/.9router-rs/9router-rs.log`).

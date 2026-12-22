@@ -62,9 +62,6 @@ pub fn bun_client() -> Result<wreq::Client, wreq::Error> {
     wreq::Client::builder()
         .tls_options(bun_tls_options())
         .http1_only()
-        // Direct connection like the original lane: never inherit a
-        // system/env proxy (also a hang risk on Android).
-        .no_proxy()
         .connect_timeout(std::time::Duration::from_secs(10))
         .build()
 }
