@@ -585,9 +585,26 @@ impl Parser<'_> {
                     }
                 }
                 0x00..=0x1f => return None,
+                _ if byte.is_ascii() => {
+                    out.push(byte as char);
+                    self.pos += 1;
+                }
                 _ => {
-                    let rest = std::str::from_utf8(&self.bytes[self.pos..]).ok()?;
-                    let ch = rest.chars().next()?;
+                    // Decode one char from at most 4 bytes; validating
+                    // the whole remaining input per char is O(n^2) and
+                    // wedged catalog parsing on device.
+                    let end = (self.pos + 4).min(self.bytes.len());
+                    let mut ch = None;
+                    for cut in self.pos + 1..=end {
+                        if let Ok(s) = std::str::from_utf8(&self.bytes[self.pos..cut])
+                            && let Some(c) = s.chars().next()
+                            && c.len_utf8() == cut - self.pos
+                        {
+                            ch = Some(c);
+                            break;
+                        }
+                    }
+                    let ch = ch?;
                     out.push(ch);
                     self.pos += ch.len_utf8();
                 }

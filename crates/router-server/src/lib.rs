@@ -113,7 +113,14 @@ async fn fetch_catalog_live_inner(state: &AppState) -> Option<Vec<ModelDef>> {
     let index_status = i64::from(index.status().as_u16());
     let index_body = index.text().await.ok()?;
     tracing::info!(status = index_status, "catalog fetch: classify");
-    classify_catalog_fetch(listing_status, &listing_body, index_status, &index_body)
+    // CPU-bound parse of a multi-MB index: keep it off the async
+    // workers so the outer timeout can actually fire.
+    tokio::task::spawn_blocking(move || {
+        classify_catalog_fetch(listing_status, &listing_body, index_status, &index_body)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 fn to_header_map(headers: &BTreeMap<String, String>) -> wreq::header::HeaderMap {

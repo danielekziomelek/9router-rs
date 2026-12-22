@@ -4,6 +4,12 @@
 
 ### Fixed
 
+- JSON string parser was O(n^2): it revalidated UTF-8 of the whole
+  remaining input per character, wedging `/v1/models` for minutes
+  on device while classifying the multi-MB models.dev index.
+  ASCII fast path + bounded char decode; classify also moved to
+  `spawn_blocking` so the catalog timeout can fire.
+
 - Catalog fetch can no longer wedge `/v1/models`: hard 25s outer
   timeout (seed fallback), step logging, 10s connect timeout,
   chat send bounded at 120s. Device build recipe (NDK + libclang +
