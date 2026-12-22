@@ -4,7 +4,7 @@ One-time GitHub settings that cannot live in the repo tree:
 
 - [ ] Description: `9Router rewritten in Rust — Zen free + Kilo free first, ported under rust-anything parity gates`
 - [ ] Topics: `rust`, `llm-gateway`, `ai-gateway`, `openai-proxy`,
-      `anthropic`, `9router`, `opencode`, `kilo-code`, `axum`, `tokio`
+      `anthropic`, `9router`, `opencode`, `kilo-code`, `actix-web`, `tokio`
 - [ ] Social preview image: `assets/logo.png`
 - [ ] Private vulnerability reporting: on (SECURITY.md depends on it)
 - [ ] Dependabot alerts + security updates: on

@@ -50,7 +50,7 @@ against crates.io at scaffold time, kept current by Dependabot, and
 | --- | --- |
 | Language | Rust, edition 2024, latest stable toolchain |
 | Async runtime | [tokio](https://crates.io/crates/tokio) |
-| HTTP server | [axum](https://crates.io/crates/axum) + [tower-http](https://crates.io/crates/tower-http) |
+| HTTP server | [actix-web](https://crates.io/crates/actix-web) |
 | Upstream client | [wreq](https://crates.io/crates/wreq) (BoringSSL) — Bun-exact TLS fingerprint |
 | CLI | [clap](https://crates.io/crates/clap) (derive) |
 | Serialization | [serde](https://crates.io/crates/serde) + [serde_json](https://crates.io/crates/serde_json) (`preserve_order`) |

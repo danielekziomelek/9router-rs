@@ -14,9 +14,9 @@
 //! vite-plus), so a plain `cargo build` embeds nothing and SPA
 //! routes serve a placeholder explaining how to build the bundle.
 
-use axum::body::Body;
-use axum::http::{HeaderMap, StatusCode, Uri, header};
-use axum::response::Response;
+use actix_web::http::StatusCode;
+use actix_web::http::header::{self, HeaderMap};
+use actix_web::{HttpRequest, HttpResponse, web};
 
 include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
 
@@ -203,7 +203,7 @@ fn parse_range(value: &str, len: usize) -> Option<(usize, usize)> {
     (end >= start).then_some((start, end))
 }
 
-fn serve_file(name: &str, headers: &HeaderMap) -> Response {
+fn serve_file(name: &str, headers: &HeaderMap) -> HttpResponse {
     let Some(bytes) = lookup(name) else {
         return not_found();
     };
@@ -226,56 +226,49 @@ fn serve_file(name: &str, headers: &HeaderMap) -> Response {
         .and_then(|value| value.to_str().ok())
         .and_then(|value| parse_range(value, body_bytes.len()));
 
-    let mut builder = Response::builder()
-        .header(header::CONTENT_TYPE, content_type(name))
-        .header(header::VARY, "Accept-Encoding")
-        .header(header::ACCEPT_RANGES, "bytes");
-    if let Some(cache) = cache_control(name) {
-        builder = builder.header(header::CACHE_CONTROL, cache);
-    }
-    if name == "sw.js" {
-        builder = builder.header("Service-Worker-Allowed", "/");
-    }
-    if let Some(encoding) = encoding {
-        builder = builder.header(header::CONTENT_ENCODING, encoding);
-    }
     let (status, slice) = match range {
-        Some((start, end)) => {
-            builder = builder.header(
-                header::CONTENT_RANGE,
-                format!("bytes {start}-{end}/{}", body_bytes.len()),
-            );
-            (StatusCode::PARTIAL_CONTENT, &body_bytes[start..=end])
-        }
+        Some((start, end)) => (StatusCode::PARTIAL_CONTENT, &body_bytes[start..=end]),
         None => (StatusCode::OK, body_bytes),
     };
+    let mut builder = HttpResponse::build(status);
     builder
-        .status(status)
-        .header(header::CONTENT_LENGTH, slice.len())
-        .body(Body::from(slice))
-        .unwrap_or_else(|_| not_found())
+        .insert_header((header::CONTENT_TYPE, content_type(name)))
+        .insert_header((header::VARY, "Accept-Encoding"))
+        .insert_header((header::ACCEPT_RANGES, "bytes"));
+    if let Some(cache) = cache_control(name) {
+        builder.insert_header((header::CACHE_CONTROL, cache));
+    }
+    if name == "sw.js" {
+        builder.insert_header(("Service-Worker-Allowed", "/"));
+    }
+    if let Some(encoding) = encoding {
+        builder.insert_header((header::CONTENT_ENCODING, encoding));
+    }
+    if let Some((start, end)) = range {
+        builder.insert_header((
+            header::CONTENT_RANGE,
+            format!("bytes {start}-{end}/{}", body_bytes.len()),
+        ));
+    }
+    builder.body(web::Bytes::from_static(slice))
 }
 
-fn not_found() -> Response {
-    Response::builder()
-        .status(StatusCode::NOT_FOUND)
-        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .body(Body::from("404 page not found\n"))
-        .unwrap_or_else(|_| Response::new(Body::empty()))
+fn not_found() -> HttpResponse {
+    HttpResponse::NotFound()
+        .content_type("text/plain; charset=utf-8")
+        .body("404 page not found\n")
 }
 
 /// Handler for every dashboard page/asset route.
-pub async fn serve(uri: Uri, headers: HeaderMap) -> Response {
-    match resolve(uri.path()) {
-        Resolution::File(name) => serve_file(&name, &headers),
-        Resolution::Spa => serve_file("index.html", &headers),
+pub async fn serve(req: HttpRequest) -> HttpResponse {
+    match resolve(req.path()) {
+        Resolution::File(name) => serve_file(&name, req.headers()),
+        Resolution::Spa => serve_file("index.html", req.headers()),
         Resolution::NotFound => not_found(),
-        Resolution::Placeholder => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-            .header(header::CACHE_CONTROL, "no-cache")
-            .body(Body::from(PLACEHOLDER))
-            .unwrap_or_else(|_| not_found()),
+        Resolution::Placeholder => HttpResponse::Ok()
+            .content_type("text/html; charset=utf-8")
+            .insert_header((header::CACHE_CONTROL, "no-cache"))
+            .body(PLACEHOLDER),
     }
 }
 

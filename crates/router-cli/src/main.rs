@@ -247,8 +247,7 @@ fn print_stored_config(config: &Config) {
     );
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -262,7 +261,7 @@ async fn main() -> anyhow::Result<()> {
                 config.bind.set_port(port);
                 config.port_flag = true;
             }
-            router_server::serve(config).await?;
+            router_server::serve(&config)?;
         }
         Command::Start { port, bg } => {
             let mut config = Config::from_env()?;
@@ -273,7 +272,7 @@ async fn main() -> anyhow::Result<()> {
             if bg {
                 start_bg(&config)?;
             } else {
-                router_server::serve(config).await?;
+                router_server::serve(&config)?;
             }
         }
         Command::Stop => stop(&Config::from_env()?)?,

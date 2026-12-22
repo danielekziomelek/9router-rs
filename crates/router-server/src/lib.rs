@@ -10,12 +10,14 @@
 //! whole, then translated on a blocking thread; the translation
 //! itself is the recorded translator sub-unit B behavior.
 //!
-//! Dashboard reads (`/health`, `/bansos-go/status|usage|events|
-//! config|logs|doctor|relay`) are [`dashboard`] over the
-//! [`activity`] store; completed forwards record activity there.
-//! The dashboard SPA itself is the vendored 9router-go `web/`
-//! bundle served by [`web_ui`] (embedded when `web/dist` exists
-//! at compile time, placeholder otherwise).
+//! Dashboard `/api/*` reads/writes are the framework-thin cores
+//! in [`dashboard_api`], [`dashboard_usage`], [`dashboard_models`]
+//! and [`dashboard_writes`] over the [`activity`] store; completed
+//! forwards record activity there. The dashboard SPA itself is
+//! the vendored 9router-go `web/` bundle served by [`web_ui`]
+//! (embedded when `web/dist` exists at compile time, placeholder
+//! otherwise). Serving is actix-web (all routes; migrated from
+//! axum 2026-12-22 for its release cadence).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -30,13 +32,9 @@ pub mod web_ui;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use axum::body::Body;
-use axum::extract::Path;
-use axum::extract::{ConnectInfo, State};
-use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{IntoResponse as _, Response};
-use axum::routing::{delete, get, post, put};
-use axum::{Json, Router};
+use actix_web::http::StatusCode;
+use actix_web::http::header::{self, HeaderMap};
+use actix_web::{App, HttpRequest, HttpResponse, HttpServer, Responder, web};
 use router_core::Config;
 use router_providers::kilo::{
     KILO_CATALOG_URL, KILO_CHAT_URL, KiloConfig, KiloPacer, kilo_classify_catalog,
@@ -51,7 +49,86 @@ use router_providers::zen_executor::{
 };
 use router_providers::zen_identity::{ZenIdentityStore, now_ms, zen_rotation_disabled};
 use serde_json::{Value, json};
-use tower_http::trace::TraceLayer;
+
+/// Every handler answers this; alias keeps signatures terse.
+type Response = HttpResponse;
+
+/// JSON response body (200, `application/json`), the shape the
+/// dashboard cores produce.
+struct Json<T>(T);
+
+impl Json<Value> {
+    fn into_response(self) -> Response {
+        HttpResponse::Ok()
+            .content_type("application/json")
+            .body(self.0.to_string())
+    }
+}
+
+impl Responder for Json<Value> {
+    type Body = actix_web::body::BoxBody;
+
+    fn respond_to(self, _req: &HttpRequest) -> Response {
+        self.into_response()
+    }
+}
+
+/// Shared application state extractor: the one `Arc<AppState>`
+/// created at startup, cloned into every worker (actix app data
+/// is shared, never per-worker state).
+struct State(std::sync::Arc<AppState>);
+
+impl actix_web::FromRequest for State {
+    type Error = actix_web::Error;
+    type Future = std::future::Ready<Result<Self, Self::Error>>;
+
+    fn from_request(req: &HttpRequest, _payload: &mut actix_web::dev::Payload) -> Self::Future {
+        let state = req
+            .app_data::<web::Data<std::sync::Arc<AppState>>>()
+            .expect("app state registered")
+            .get_ref()
+            .clone();
+        std::future::ready(Ok(Self(state)))
+    }
+}
+
+/// Request URI extractor (query string access for the cores).
+struct Uri(actix_web::http::Uri);
+
+impl Uri {
+    fn query(&self) -> Option<&str> {
+        self.0.query()
+    }
+}
+
+impl actix_web::FromRequest for Uri {
+    type Error = actix_web::Error;
+    type Future = std::future::Ready<Result<Self, Self::Error>>;
+
+    fn from_request(req: &HttpRequest, _payload: &mut actix_web::dev::Payload) -> Self::Future {
+        std::future::ready(Ok(Self(req.uri().clone())))
+    }
+}
+
+/// Caller request headers, cloned out of the request.
+struct CallerHeaders(HeaderMap);
+
+impl std::ops::Deref for CallerHeaders {
+    type Target = HeaderMap;
+
+    fn deref(&self) -> &HeaderMap {
+        &self.0
+    }
+}
+
+impl actix_web::FromRequest for CallerHeaders {
+    type Error = actix_web::Error;
+    type Future = std::future::Ready<Result<Self, Self::Error>>;
+
+    fn from_request(req: &HttpRequest, _payload: &mut actix_web::dev::Payload) -> Self::Future {
+        std::future::ready(Ok(Self(req.headers().clone())))
+    }
+}
 
 struct AppState {
     store: tokio::sync::Mutex<ZenIdentityStore>,
@@ -74,9 +151,6 @@ struct AppState {
     config_invalid: bool,
     config_file: std::path::PathBuf,
     data_dir: std::path::PathBuf,
-    bind: std::net::SocketAddr,
-    port_flag: bool,
-    bind_flag: bool,
     started_at: std::time::Instant,
     activity: Mutex<activity::ActivityStore>,
 }
@@ -90,9 +164,10 @@ fn stored_snapshot(state: &AppState) -> router_core::config_store::StoredConfig 
     )
 }
 
-/// Build the application router.
-#[allow(clippy::too_many_lines)] // route table
-pub fn app(config: &Config) -> Router {
+/// Build the shared state (once; every actix worker clones the
+/// same `Arc`, so catalog/cooldowns/activity/config swaps are
+/// process-wide exactly as before the migration).
+fn build_state(config: &Config) -> std::sync::Arc<AppState> {
     // Kilo key/models: env wins, stored config file is the
     // fallback (same precedence as bind/port).
     let env = |key: &str| std::env::var(key).ok();
@@ -109,7 +184,7 @@ pub fn app(config: &Config) -> Router {
         kilo_models.as_deref(),
         env("ROUTER_KILO_FREE_PACE_MS").as_deref(),
     );
-    let state = std::sync::Arc::new(AppState {
+    std::sync::Arc::new(AppState {
         store: tokio::sync::Mutex::new(ZenIdentityStore::new(config.data_dir.clone())),
         catalog: Mutex::new(None),
         kilo_pacer: tokio::sync::Mutex::new(KiloPacer::new(kilo_config.pace_ms)),
@@ -121,49 +196,134 @@ pub fn app(config: &Config) -> Router {
         config_invalid: config.config_invalid,
         config_file: router_core::config_store::config_file(&config.data_dir),
         data_dir: config.data_dir.clone(),
-        bind: config.bind,
-        port_flag: config.port_flag,
-        bind_flag: config.bind_flag,
         started_at: std::time::Instant::now(),
         catalog_ready: AtomicBool::new(false),
         catalog_refreshing: AtomicBool::new(false),
         activity: Mutex::new(activity::ActivityStore::open(&config.data_dir)),
-    });
-    // Dashboard reads keep the bansos `/bansos-go/*` prefix for
-    // parity; trailing-slash variants match the original's
-    // trim-trailing-slash routing. Health/status accept
-    // GET/POST/PUT there, the rest are GET-only reads.
-    let mut router = Router::new()
-        .route("/healthz", get(healthz))
-        .route("/api/providers", get(providers));
+    })
+}
+
+/// One resource with its method routes.
+macro_rules! route {
+    // GET routes also answer HEAD (axum parity; actix strips
+    // the body at the HTTP layer).
+    ($cfg:expr, $path:expr, get $handler:expr $(, $method:ident $rest:expr)* $(,)?) => {
+        $cfg.service(
+            web::resource($path)
+                .route(web::get().to($handler))
+                .route(web::head().to($handler))
+                $(.route(web::$method().to($rest)))*,
+        );
+    };
+    ($cfg:expr, $path:expr, $($method:ident $handler:expr),+ $(,)?) => {
+        $cfg.service(
+            web::resource($path)
+                $(.route(web::$method().to($handler)))+,
+        );
+    };
+}
+
+/// The whole route table (actix). Trailing-slash variants are
+/// registered explicitly, matching the original's
+/// trim-trailing-slash routing.
+#[allow(clippy::too_many_lines)] // route table
+fn routes(cfg: &mut web::ServiceConfig) {
+    // Body cap parity with the axum `String` extractor default
+    // (2MiB); actix's own default is 256KiB.
+    cfg.app_data(web::PayloadConfig::new(2 * 1024 * 1024));
+    route!(cfg, "/healthz", get healthz);
+    route!(cfg, "/api/providers", get providers);
     for path in ["/health", "/health/"] {
-        router = router.route(path, get(health).post(health).put(health));
+        route!(cfg, path, get health, post health, put health);
     }
-    for path in ["/bansos-go/status", "/bansos-go/status/"] {
-        router = router.route(path, get(status).post(status).put(status));
-    }
-    router = router
-        .route("/bansos-go/usage", get(usage))
-        .route("/bansos-go/usage/", get(usage))
-        .route("/bansos-go/events", get(events))
-        .route("/bansos-go/events/", get(events))
-        .route("/bansos-go/config", get(dashboard_config))
-        .route("/bansos-go/config/", get(dashboard_config))
-        .route("/bansos-go/logs", get(dashboard_logs))
-        .route("/bansos-go/logs/", get(dashboard_logs))
-        .route("/bansos-go/doctor", get(dashboard_doctor))
-        .route("/bansos-go/doctor/", get(dashboard_doctor))
-        .route("/bansos-go/relay", get(dashboard_relay))
-        .route("/bansos-go/relay/", get(dashboard_relay));
-    router = dashboard_api_routes(router);
-    router = router
-        .route("/api/settings/require-login", get(require_login))
-        .route("/api/auth/status", get(auth_status))
-        .route("/v1/models", get(models))
-        .route("/v1/chat/completions", post(chat_completions))
-        .route("/v1/messages", post(messages))
-        .route("/v1/responses", post(responses))
-        .route("/responses", post(responses));
+    route!(cfg, "/api/settings", get api_settings, put api_settings_write, patch api_settings_write);
+    route!(cfg, "/api/settings/", get api_settings, put api_settings_write, patch api_settings_write);
+    route!(cfg, "/api/connections", get api_connections);
+    route!(cfg, "/api/connections/", get api_connections);
+    route!(cfg, "/api/providers/catalog", get api_providers_catalog);
+    route!(cfg, "/api/providers/catalog/", get api_providers_catalog);
+    route!(cfg, "/api/providers/client", get api_providers_client);
+    route!(cfg, "/api/providers/client/", get api_providers_client);
+    route!(cfg, "/api/providers/suggested-models", get api_suggested_models);
+    route!(cfg, "/api/providers/suggested-models/", get api_suggested_models);
+    route!(cfg, "/api/combos", get api_combos, post api_combo_create);
+    route!(cfg, "/api/combos/", get api_combos, post api_combo_create);
+    route!(cfg, "/api/combos/reconcile", post api_combo_reconcile);
+    route!(cfg, "/api/combos/{id}", put api_combo_update, delete api_combo_delete);
+    route!(cfg, "/api/combos/{id}/smart/preview", post api_combo_preview);
+    route!(cfg, "/api/combos/{id}/smart/load", post api_combo_load);
+    route!(cfg, "/api/playground/chat", post api_playground_chat);
+    route!(cfg, "/api/system/restart", post api_system_restart);
+    route!(cfg, "/api/provider-nodes", get api_provider_nodes);
+    route!(cfg, "/api/provider-nodes/", get api_provider_nodes);
+    route!(cfg, "/api/keys", get api_keys);
+    route!(cfg, "/api/keys/", get api_keys);
+    route!(cfg, "/api/notifications", get api_notifications);
+    route!(cfg, "/api/notifications/", get api_notifications);
+    route!(cfg, "/api/version", get api_version);
+    route!(cfg, "/api/version/", get api_version);
+    route!(cfg, "/api/health", get api_health);
+    route!(cfg, "/api/health/", get api_health);
+    route!(cfg, "/api/usage/stats", get api_usage_stats);
+    route!(cfg, "/api/usage/stats/", get api_usage_stats);
+    route!(cfg, "/api/usage/chart", get api_usage_chart);
+    route!(cfg, "/api/usage/chart/", get api_usage_chart);
+    route!(cfg, "/api/usage/dashboard", get api_usage_dashboard);
+    route!(cfg, "/api/usage/dashboard/", get api_usage_dashboard);
+    route!(cfg, "/api/usage/api-keys", get api_usage_api_keys);
+    route!(cfg, "/api/usage/api-keys/", get api_usage_api_keys);
+    route!(cfg, "/api/usage/request-details", get api_request_details);
+    route!(cfg, "/api/usage/request-details/", get api_request_details);
+    route!(cfg, "/api/usage/request-details/{id}", get api_request_detail);
+    route!(cfg, "/api/usage/stream", get api_usage_stream);
+    route!(cfg, "/api/usage/{connection_id}", get api_connection_usage);
+    route!(cfg, "/api/cache", get api_cache, delete api_cache_delete);
+    route!(cfg, "/api/cache/", get api_cache, delete api_cache_delete);
+    route!(cfg, "/api/cache/entries", get api_cache_entries, delete api_cache_entry_delete);
+    route!(cfg, "/api/cache/entries/", get api_cache_entries, delete api_cache_entry_delete);
+    route!(cfg, "/api/analytics/compression", get api_compression);
+    route!(cfg, "/api/analytics/compression/", get api_compression);
+    route!(cfg, "/api/models", get api_models_list);
+    route!(cfg, "/api/models/", get api_models_list);
+    route!(cfg, "/api/models/inventory", get api_models_inventory);
+    route!(cfg, "/api/models/inventory/", get api_models_inventory);
+    route!(cfg, "/api/models/routable", get api_models_routable);
+    route!(cfg, "/api/models/routable/", get api_models_routable);
+    route!(cfg, "/api/models/meta", get api_models_meta);
+    route!(cfg, "/api/models/meta/", get api_models_meta);
+    route!(cfg, "/api/models/disabled", get api_models_disabled);
+    route!(cfg, "/api/models/disabled/", get api_models_disabled);
+    route!(cfg, "/api/models/disabled/{provider}", put api_models_disabled_write);
+    route!(cfg, "/api/models/auto-disable", post api_models_auto_disable);
+    route!(cfg, "/api/models/alias", get api_models_alias, put api_models_alias_write, delete api_models_alias_delete);
+    route!(cfg, "/api/models/alias/", get api_models_alias, put api_models_alias_write, delete api_models_alias_delete);
+    route!(cfg, "/api/models/custom", get api_models_custom, post api_models_custom_write);
+    route!(cfg, "/api/models/custom/", get api_models_custom, post api_models_custom_write);
+    route!(cfg, "/api/models/custom/{key}", delete api_models_custom_delete);
+    route!(cfg, "/api/providers/{provider}/models", delete api_provider_models_delete);
+    route!(cfg, "/api/models/deprecations", get api_models_deprecations);
+    route!(cfg, "/api/models/deprecations/", get api_models_deprecations);
+    route!(cfg, "/api/models/health", get api_models_health, put api_models_health_write);
+    route!(cfg, "/api/models/health/", get api_models_health, put api_models_health_write);
+    route!(cfg, "/api/models/caps", get api_models_caps);
+    route!(cfg, "/api/models/caps/", get api_models_caps);
+    route!(cfg, "/api/models/route-check", get api_models_route_check);
+    route!(cfg, "/api/models/route-check/", get api_models_route_check);
+    route!(cfg, "/api/translator/console-logs", get api_console_logs, delete api_console_clear);
+    route!(cfg, "/api/translator/console-logs/", get api_console_logs, delete api_console_clear);
+    route!(cfg, "/api/translator/console-logs/level", get api_console_level, put api_console_level_write);
+    route!(cfg, "/api/translator/console-logs/stream", get api_console_stream);
+    route!(cfg, "/api/model-breakers", get api_model_breakers);
+    route!(cfg, "/api/model-breakers/", get api_model_breakers);
+    route!(cfg, "/api/model-breakers/reset", post api_breakers_reset_all);
+    route!(cfg, "/api/model-breakers/{provider}/{model}/reset", post api_breaker_reset);
+    route!(cfg, "/api/settings/require-login", get require_login);
+    route!(cfg, "/api/auth/status", get auth_status);
+    route!(cfg, "/v1/models", get models);
+    route!(cfg, "/v1/chat/completions", post chat_completions);
+    route!(cfg, "/v1/messages", post messages);
+    route!(cfg, "/v1/responses", post responses);
+    route!(cfg, "/responses", post responses);
     // Dashboard SPA pages + assets (9router-go router.go route
     // set; auth off, so /dashboard is not login-gated here).
     for path in [
@@ -190,175 +350,45 @@ pub fn app(config: &Config) -> Router {
         "/manifest.webmanifest",
         "/manifest.json",
     ] {
-        router = router.route(path, get(web_ui::serve));
+        route!(cfg, path, get web_ui::serve);
     }
     for path in [
-        "/dashboard/{*rest}",
-        "/media-providers/{*rest}",
-        "/assets/{*rest}",
-        "/providers/{*rest}",
-        "/icons/{*rest}",
+        "/dashboard/{rest:.*}",
+        "/media-providers/{rest:.*}",
+        "/assets/{rest:.*}",
+        "/providers/{rest:.*}",
+        "/icons/{rest:.*}",
     ] {
-        router = router.route(path, get(web_ui::serve));
+        route!(cfg, path, get web_ui::serve);
     }
-    router.layer(TraceLayer::new_for_http()).with_state(state)
+    // Unknown paths: bare 404, the pre-migration shape (this
+    // also answers the removed `/bansos-go/*` reads).
+    cfg.service(web::resource("/{tail:.*}").route(web::to(not_found)));
 }
 
-/// Dashboard core `/api` read routes, trailing-slash
-/// variants included like the bansos reads.
-#[allow(clippy::too_many_lines)] // route table
-fn dashboard_api_routes(
-    router: Router<std::sync::Arc<AppState>>,
-) -> Router<std::sync::Arc<AppState>> {
-    router
-        .route(
-            "/api/settings",
-            get(api_settings)
-                .put(api_settings_write)
-                .patch(api_settings_write),
-        )
-        .route(
-            "/api/settings/",
-            get(api_settings)
-                .put(api_settings_write)
-                .patch(api_settings_write),
-        )
-        .route("/api/connections", get(api_connections))
-        .route("/api/connections/", get(api_connections))
-        .route("/api/providers/catalog", get(api_providers_catalog))
-        .route("/api/providers/catalog/", get(api_providers_catalog))
-        .route("/api/providers/client", get(api_providers_client))
-        .route("/api/providers/client/", get(api_providers_client))
-        .route("/api/providers/suggested-models", get(api_suggested_models))
-        .route(
-            "/api/providers/suggested-models/",
-            get(api_suggested_models),
-        )
-        .route("/api/combos", get(api_combos).post(api_combo_create))
-        .route("/api/combos/", get(api_combos).post(api_combo_create))
-        .route("/api/combos/reconcile", post(api_combo_reconcile))
-        .route(
-            "/api/combos/{id}",
-            put(api_combo_update).delete(api_combo_delete),
-        )
-        .route("/api/combos/{id}/smart/preview", post(api_combo_preview))
-        .route("/api/combos/{id}/smart/load", post(api_combo_load))
-        .route("/api/playground/chat", post(api_playground_chat))
-        .route("/api/system/restart", post(api_system_restart))
-        .route("/api/provider-nodes", get(api_provider_nodes))
-        .route("/api/provider-nodes/", get(api_provider_nodes))
-        .route("/api/keys", get(api_keys))
-        .route("/api/keys/", get(api_keys))
-        .route("/api/notifications", get(api_notifications))
-        .route("/api/notifications/", get(api_notifications))
-        .route("/api/version", get(api_version))
-        .route("/api/version/", get(api_version))
-        .route("/api/health", get(api_health))
-        .route("/api/health/", get(api_health))
-        .route("/api/usage/stats", get(api_usage_stats))
-        .route("/api/usage/stats/", get(api_usage_stats))
-        .route("/api/usage/chart", get(api_usage_chart))
-        .route("/api/usage/chart/", get(api_usage_chart))
-        .route("/api/usage/dashboard", get(api_usage_dashboard))
-        .route("/api/usage/dashboard/", get(api_usage_dashboard))
-        .route("/api/usage/api-keys", get(api_usage_api_keys))
-        .route("/api/usage/api-keys/", get(api_usage_api_keys))
-        .route("/api/usage/request-details", get(api_request_details))
-        .route("/api/usage/request-details/", get(api_request_details))
-        .route("/api/usage/request-details/{id}", get(api_request_detail))
-        .route("/api/usage/stream", get(api_usage_stream))
-        .route("/api/usage/{connection_id}", get(api_connection_usage))
-        .route("/api/cache", get(api_cache).delete(api_cache_delete))
-        .route("/api/cache/", get(api_cache).delete(api_cache_delete))
-        .route(
-            "/api/cache/entries",
-            get(api_cache_entries).delete(api_cache_entry_delete),
-        )
-        .route(
-            "/api/cache/entries/",
-            get(api_cache_entries).delete(api_cache_entry_delete),
-        )
-        .route("/api/analytics/compression", get(api_compression))
-        .route("/api/analytics/compression/", get(api_compression))
-        .route("/api/models", get(api_models_list))
-        .route("/api/models/", get(api_models_list))
-        .route("/api/models/inventory", get(api_models_inventory))
-        .route("/api/models/inventory/", get(api_models_inventory))
-        .route("/api/models/routable", get(api_models_routable))
-        .route("/api/models/routable/", get(api_models_routable))
-        .route("/api/models/meta", get(api_models_meta))
-        .route("/api/models/meta/", get(api_models_meta))
-        .route("/api/models/disabled", get(api_models_disabled))
-        .route("/api/models/disabled/", get(api_models_disabled))
-        .route(
-            "/api/models/disabled/{provider}",
-            put(api_models_disabled_write),
-        )
-        .route("/api/models/auto-disable", post(api_models_auto_disable))
-        .route(
-            "/api/models/alias",
-            get(api_models_alias)
-                .put(api_models_alias_write)
-                .delete(api_models_alias_delete),
-        )
-        .route(
-            "/api/models/alias/",
-            get(api_models_alias)
-                .put(api_models_alias_write)
-                .delete(api_models_alias_delete),
-        )
-        .route(
-            "/api/models/custom",
-            get(api_models_custom).post(api_models_custom_write),
-        )
-        .route(
-            "/api/models/custom/",
-            get(api_models_custom).post(api_models_custom_write),
-        )
-        .route("/api/models/custom/{key}", delete(api_models_custom_delete))
-        .route(
-            "/api/providers/{provider}/models",
-            delete(api_provider_models_delete),
-        )
-        .route("/api/models/deprecations", get(api_models_deprecations))
-        .route("/api/models/deprecations/", get(api_models_deprecations))
-        .route(
-            "/api/models/health",
-            get(api_models_health).put(api_models_health_write),
-        )
-        .route(
-            "/api/models/health/",
-            get(api_models_health).put(api_models_health_write),
-        )
-        .route("/api/models/caps", get(api_models_caps))
-        .route("/api/models/caps/", get(api_models_caps))
-        .route("/api/models/route-check", get(api_models_route_check))
-        .route("/api/models/route-check/", get(api_models_route_check))
-        .route(
-            "/api/translator/console-logs",
-            get(api_console_logs).delete(api_console_clear),
-        )
-        .route(
-            "/api/translator/console-logs/",
-            get(api_console_logs).delete(api_console_clear),
-        )
-        .route(
-            "/api/translator/console-logs/level",
-            get(api_console_level).put(api_console_level_write),
-        )
-        .route(
-            "/api/translator/console-logs/stream",
-            get(api_console_stream),
-        )
-        .route("/api/model-breakers", get(api_model_breakers))
-        .route("/api/model-breakers/", get(api_model_breakers))
-        .route("/api/model-breakers/reset", post(api_breakers_reset_all))
-        .route(
-            "/api/model-breakers/{provider}/{model}/reset",
-            post(api_breaker_reset),
-        )
-    // Dashboard boot contract: auth is off (requireLogin
-    // false), so the SPA opens straight in.
+async fn not_found() -> Response {
+    HttpResponse::NotFound().finish()
+}
+
+/// Request tracing (the tower-http `TraceLayer` equivalent):
+/// one info line per completed request. No CORS layer existed
+/// before the migration, so none is added here.
+async fn trace(
+    req: actix_web::dev::ServiceRequest,
+    next: actix_web::middleware::Next<actix_web::body::BoxBody>,
+) -> Result<actix_web::dev::ServiceResponse<actix_web::body::BoxBody>, actix_web::Error> {
+    let started = std::time::Instant::now();
+    let method = req.method().clone();
+    let path = req.path().to_string();
+    let response = next.call(req).await?;
+    tracing::info!(
+        %method,
+        path,
+        status = response.status().as_u16(),
+        latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        "request"
+    );
+    Ok(response)
 }
 
 async fn healthz() -> Json<Value> {
@@ -385,7 +415,7 @@ async fn auth_status() -> Json<Value> {
     }))
 }
 
-async fn providers(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
+async fn providers(State(state): State) -> Json<Value> {
     // Stored config summary; the Kilo API key itself never leaves
     // the process, only whether one is set.
     let mut config = serde_json::to_value(stored_snapshot(&state)).unwrap_or_else(|_| json!({}));
@@ -443,180 +473,13 @@ fn relay_visible(state: &AppState) -> dashboard::RelayState {
     )
 }
 
-async fn health(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
+async fn health(State(state): State) -> Json<Value> {
     Json(dashboard::health_view(
         uptime_seconds(&state),
         &catalog_snapshot(&state),
         state.catalog_ready.load(Ordering::Relaxed),
         state.catalog_refreshing.load(Ordering::Relaxed),
         &relay_visible(&state),
-        &stored_snapshot(&state).security,
-    ))
-}
-
-async fn status(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
-    Json(dashboard::status_view(
-        env!("CARGO_PKG_VERSION"),
-        uptime_seconds(&state),
-        i64::from(state.bind.port()),
-        &catalog_snapshot(&state),
-        &relay_visible(&state),
-        &stored_snapshot(&state).security,
-    ))
-}
-
-async fn usage(State(state): State<std::sync::Arc<AppState>>, uri: axum::http::Uri) -> Json<Value> {
-    let view = state.activity.lock().map_or_else(
-        |_| json!({}),
-        |store| dashboard::usage_view(&store, uri.query(), now_ms()),
-    );
-    Json(view)
-}
-
-async fn events(
-    State(state): State<std::sync::Arc<AppState>>,
-    uri: axum::http::Uri,
-) -> Json<Value> {
-    let view = state.activity.lock().map_or_else(
-        |_| json!({ "events": [], "inFlight": [] }),
-        |mut store| dashboard::events_view(&mut store, uri.query(), now_ms()),
-    );
-    Json(view)
-}
-
-/// Peer address: `ConnectInfo` over a socket, `None`
-/// in-process. Admin reads are loopback-only with the
-/// original's 403; a missing peer fails closed.
-#[derive(Clone, Copy)]
-struct PeerAddr(Option<std::net::SocketAddr>);
-
-impl<S> axum::extract::FromRequestParts<S> for PeerAddr
-where
-    S: Send + Sync,
-{
-    type Rejection = std::convert::Infallible;
-
-    #[allow(clippy::unused_async_trait_impl)] // trait shape
-    async fn from_request_parts(
-        parts: &mut axum::http::request::Parts,
-        _state: &S,
-    ) -> Result<Self, Self::Rejection> {
-        Ok(Self(
-            parts
-                .extensions
-                .get::<ConnectInfo<std::net::SocketAddr>>()
-                .map(|ConnectInfo(addr)| *addr),
-        ))
-    }
-}
-
-fn admin_guard(peer: PeerAddr) -> Result<(), Response> {
-    let allowed = peer
-        .0
-        .is_some_and(|addr| dashboard::is_loopback_host(&addr.ip().to_string()));
-    if allowed {
-        Ok(())
-    } else {
-        Err(reply_response(
-            403,
-            Some("application/json"),
-            dashboard::err_body(dashboard::ADMIN_FORBIDDEN_MESSAGE)
-                .to_string()
-                .into_bytes(),
-        ))
-    }
-}
-
-async fn dashboard_config(
-    State(state): State<std::sync::Arc<AppState>>,
-    peer: PeerAddr,
-) -> Response {
-    if let Err(response) = admin_guard(peer) {
-        return response;
-    }
-    let content = std::fs::read(&state.config_file).ok();
-    let (saved, invalid) = router_core::config_store::load_from_bytes(content.as_deref());
-    let path = state.config_file.display().to_string();
-    let warnings = router_core::config_store::load_config_warnings(&path, content.as_deref());
-    // Running settings: stored config with the effective
-    // bind/port this process actually serves.
-    let mut running = stored_snapshot(&state);
-    running.port = i64::from(state.bind.port());
-    running.bind = state.bind.ip().to_string();
-    let view = dashboard::config_view(&dashboard::ConfigViewInput {
-        path: &path,
-        exists: state.config_file.exists(),
-        invalid,
-        warnings,
-        saved: &saved,
-        running: &running,
-        upstreams: vec!["zen".to_string(), "kilo".to_string()],
-        port_flag: state.port_flag,
-        bind_flag: state.bind_flag,
-        unsafe_allow_non_loopback: false,
-        can_restart: false,
-    });
-    reply_response(200, Some("application/json"), view.to_string().into_bytes())
-}
-
-async fn dashboard_logs(
-    State(state): State<std::sync::Arc<AppState>>,
-    peer: PeerAddr,
-    uri: axum::http::Uri,
-) -> Response {
-    if let Err(response) = admin_guard(peer) {
-        return response;
-    }
-    // Our daemon log (`start --bg`); the original tails
-    // `logs/bansosd.log` under its state dir.
-    let file = state.data_dir.join("9router-rs.log");
-    let tail = read_tail(&file, 512 * 1024);
-    let view = dashboard::logs_view(
-        &file.display().to_string(),
-        tail.as_ref()
-            .map(|(buf, truncated)| (buf.as_slice(), *truncated)),
-        uri.query(),
-    );
-    reply_response(200, Some("application/json"), view.to_string().into_bytes())
-}
-
-/// Last `cap` bytes of a file plus whether it was longer
-/// (`tailLines` reads at most the final 512KiB).
-fn read_tail(file: &std::path::Path, cap: u64) -> Option<(Vec<u8>, bool)> {
-    use std::io::{Read as _, Seek as _, SeekFrom};
-    let mut handle = std::fs::File::open(file).ok()?;
-    let size = handle.metadata().ok()?.len();
-    let start = size.saturating_sub(cap);
-    handle.seek(SeekFrom::Start(start)).ok()?;
-    let mut buf = Vec::new();
-    handle.read_to_end(&mut buf).ok()?;
-    Some((buf, start > 0))
-}
-
-async fn dashboard_doctor(
-    State(state): State<std::sync::Arc<AppState>>,
-    peer: PeerAddr,
-) -> Response {
-    if let Err(response) = admin_guard(peer) {
-        return response;
-    }
-    let content = std::fs::read(&state.config_file).ok();
-    let warnings = router_core::config_store::load_config_warnings(
-        &state.config_file.display().to_string(),
-        content.as_deref(),
-    );
-    let view = dashboard::doctor_view(
-        env!("CARGO_PKG_VERSION"),
-        &warnings,
-        &stored_snapshot(&state).security,
-    );
-    reply_response(200, Some("application/json"), view.to_string().into_bytes())
-}
-
-async fn dashboard_relay(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
-    let content = std::fs::read(state.data_dir.join("relay-state.json")).ok();
-    Json(dashboard::relay_view(
-        content.as_deref(),
         &stored_snapshot(&state).security,
     ))
 }
@@ -667,7 +530,7 @@ fn lane_model_ids(state: &AppState) -> (Vec<String>, Vec<String>) {
     (ids("zen"), ids("kilo"))
 }
 
-async fn api_settings(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
+async fn api_settings(State(state): State) -> Json<Value> {
     let stored = fresh_stored(&state);
     Json(dashboard_api::settings_view(
         &raw_config_map(&stored),
@@ -675,7 +538,7 @@ async fn api_settings(State(state): State<std::sync::Arc<AppState>>) -> Json<Val
     ))
 }
 
-async fn api_connections(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
+async fn api_connections(State(state): State) -> Json<Value> {
     let (zen_ids, kilo_ids) = lane_model_ids(&state);
     Json(dashboard_api::connections_view(
         &zen_ids,
@@ -688,10 +551,7 @@ async fn api_providers_catalog() -> Json<Value> {
     Json(dashboard_api::catalog_view())
 }
 
-async fn api_providers_client(
-    State(state): State<std::sync::Arc<AppState>>,
-    uri: axum::http::Uri,
-) -> Json<Value> {
+async fn api_providers_client(State(state): State, uri: Uri) -> Json<Value> {
     let query = uri.query();
     let get = |key: &str| dashboard::query_get(query, key);
     let (provider, account_status, sort, page, page_size) = (
@@ -720,7 +580,7 @@ async fn api_providers_client(
 /// the two advertised URL+type pairs fetch (exact-match
 /// allowlist, see `dashboard_api::suggested_target`); any
 /// fetch/parse failure answers `200 {data: []}` like Go.
-async fn api_suggested_models(uri: axum::http::Uri) -> Response {
+async fn api_suggested_models(uri: Uri) -> Response {
     let url = dashboard::query_get(uri.query(), "url");
     let filter_type = dashboard::query_get(uri.query(), "type");
     if url.is_empty() || filter_type.is_empty() {
@@ -793,7 +653,7 @@ async fn fetch_suggested_models(url: &str) -> Vec<Value> {
     )
 }
 
-async fn api_combos(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
+async fn api_combos(State(state): State) -> Json<Value> {
     let stored = fresh_stored(&state);
     Json(dashboard_api::combos_view(
         &stored.combos,
@@ -833,7 +693,10 @@ async fn api_health() -> Json<Value> {
 /// (tmp + rename, 0600 like the recorded atomic write) and
 /// swap the live stored config so writes apply without a
 /// restart. Returns Go's 500 shape on failure.
-fn persist_raw(state: &AppState, raw: &serde_json::Map<String, Value>) -> Result<(), Response> {
+fn persist_raw(
+    state: &AppState,
+    raw: &serde_json::Map<String, Value>,
+) -> Result<(), Box<Response>> {
     let body = format!(
         "{}\n",
         serde_json::to_string_pretty(&Value::Object(raw.clone()))
@@ -853,7 +716,7 @@ fn persist_raw(state: &AppState, raw: &serde_json::Map<String, Value>) -> Result
         std::fs::rename(&tmp, &state.config_file)
     })();
     if let Err(err) = write {
-        return Err(reply_response(
+        return Err(Box::new(reply_response(
             500,
             Some("application/json"),
             json!({
@@ -865,7 +728,7 @@ fn persist_raw(state: &AppState, raw: &serde_json::Map<String, Value>) -> Result
             })
             .to_string()
             .into_bytes(),
-        ));
+        )));
     }
     let (stored, _) = router_core::config_store::load_from_bytes(Some(body.as_bytes()));
     if let Ok(mut guard) = state.stored.lock() {
@@ -881,7 +744,7 @@ fn run_write(state: &AppState, outcome: dashboard_writes::WriteOutcome) -> Respo
     if let Some(raw) = &outcome.raw
         && let Err(response) = persist_raw(state, raw)
     {
-        return response;
+        return *response;
     }
     reply_response(
         outcome.status,
@@ -894,10 +757,7 @@ fn fresh_raw(state: &AppState) -> serde_json::Map<String, Value> {
     raw_config_map(&fresh_stored(state))
 }
 
-async fn api_settings_write(
-    State(state): State<std::sync::Arc<AppState>>,
-    body: String,
-) -> Response {
+async fn api_settings_write(State(state): State, body: String) -> Response {
     let outcome = dashboard_writes::settings_write(&fresh_raw(&state), &body);
     if outcome.status != 200 {
         return run_write(&state, outcome);
@@ -906,7 +766,7 @@ async fn api_settings_write(
     if let Some(raw) = &outcome.raw
         && let Err(response) = persist_raw(&state, raw)
     {
-        return response;
+        return *response;
     }
     let stored = fresh_stored(&state);
     Json(dashboard_api::settings_view(
@@ -916,28 +776,23 @@ async fn api_settings_write(
     .into_response()
 }
 
-async fn api_combo_create(State(state): State<std::sync::Arc<AppState>>, body: String) -> Response {
+async fn api_combo_create(State(state): State, body: String) -> Response {
     run_write(
         &state,
         dashboard_writes::combo_create(&fresh_raw(&state), &body),
     )
 }
 
-async fn api_combo_update(
-    State(state): State<std::sync::Arc<AppState>>,
-    Path(id): Path<String>,
-    body: String,
-) -> Response {
+async fn api_combo_update(State(state): State, path: web::Path<String>, body: String) -> Response {
+    let id = path.into_inner();
     run_write(
         &state,
         dashboard_writes::combo_update(&fresh_raw(&state), &id, &body),
     )
 }
 
-async fn api_combo_delete(
-    State(state): State<std::sync::Arc<AppState>>,
-    Path(id): Path<String>,
-) -> Response {
+async fn api_combo_delete(State(state): State, path: web::Path<String>) -> Response {
+    let id = path.into_inner();
     run_write(
         &state,
         dashboard_writes::combo_delete(&fresh_raw(&state), &id),
@@ -955,11 +810,8 @@ fn candidate_ids(state: &AppState) -> Vec<String> {
     ids
 }
 
-async fn api_combo_preview(
-    State(state): State<std::sync::Arc<AppState>>,
-    Path(id): Path<String>,
-    body: String,
-) -> Response {
+async fn api_combo_preview(State(state): State, path: web::Path<String>, body: String) -> Response {
+    let id = path.into_inner();
     run_write(
         &state,
         dashboard_writes::combo_smart(
@@ -972,21 +824,15 @@ async fn api_combo_preview(
     )
 }
 
-async fn api_combo_load(
-    State(state): State<std::sync::Arc<AppState>>,
-    Path(id): Path<String>,
-    body: String,
-) -> Response {
+async fn api_combo_load(State(state): State, path: web::Path<String>, body: String) -> Response {
+    let id = path.into_inner();
     run_write(
         &state,
         dashboard_writes::combo_smart(&fresh_raw(&state), &id, &body, &candidate_ids(&state), true),
     )
 }
 
-async fn api_combo_reconcile(
-    State(state): State<std::sync::Arc<AppState>>,
-    uri: axum::http::Uri,
-) -> Response {
+async fn api_combo_reconcile(State(state): State, uri: Uri) -> Response {
     let id = query_opt(uri.query(), "id");
     run_write(
         &state,
@@ -1002,8 +848,8 @@ async fn api_combo_reconcile(
 /// same chat machinery (combo/failover/activity included);
 /// the reply is the chat lane's verbatim, SSE when streamed.
 async fn api_playground_chat(
-    State(state): State<std::sync::Arc<AppState>>,
-    caller_headers: HeaderMap,
+    State(state): State,
+    caller_headers: CallerHeaders,
     body: String,
 ) -> Response {
     let chat = match dashboard_writes::playground_body(&body) {
@@ -1039,7 +885,7 @@ async fn api_playground_chat(
 /// this binary with its original arguments after a short
 /// delay so the response flushes first. The listener fd is
 /// close-on-exec, so the new image rebinds the same port.
-async fn api_system_restart(headers: HeaderMap, body: String) -> Response {
+async fn api_system_restart(headers: CallerHeaders, body: String) -> Response {
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok());
@@ -1074,30 +920,23 @@ fn restart_process() {
     tracing::error!("restart: re-exec unsupported on this platform");
 }
 
-async fn api_models_custom_write(
-    State(state): State<std::sync::Arc<AppState>>,
-    body: String,
-) -> Response {
+async fn api_models_custom_write(State(state): State, body: String) -> Response {
     run_write(
         &state,
         dashboard_writes::custom_model_write(&fresh_raw(&state), &body),
     )
 }
 
-async fn api_models_custom_delete(
-    State(state): State<std::sync::Arc<AppState>>,
-    Path(key): Path<String>,
-) -> Response {
+async fn api_models_custom_delete(State(state): State, path: web::Path<String>) -> Response {
+    let key = path.into_inner();
     run_write(
         &state,
         dashboard_writes::custom_model_delete(&fresh_raw(&state), &key),
     )
 }
 
-async fn api_provider_models_delete(
-    State(state): State<std::sync::Arc<AppState>>,
-    Path(provider): Path<String>,
-) -> Response {
+async fn api_provider_models_delete(State(state): State, path: web::Path<String>) -> Response {
+    let provider = path.into_inner();
     run_write(
         &state,
         dashboard_writes::provider_models_delete(&fresh_raw(&state), &provider),
@@ -1105,50 +944,39 @@ async fn api_provider_models_delete(
 }
 
 async fn api_models_disabled_write(
-    State(state): State<std::sync::Arc<AppState>>,
-    Path(provider): Path<String>,
+    State(state): State,
+    path: web::Path<String>,
     body: String,
 ) -> Response {
+    let provider = path.into_inner();
     run_write(
         &state,
         dashboard_writes::disabled_write(&fresh_raw(&state), &provider, &body),
     )
 }
 
-async fn api_models_auto_disable(
-    State(state): State<std::sync::Arc<AppState>>,
-    body: String,
-) -> Response {
+async fn api_models_auto_disable(State(state): State, body: String) -> Response {
     run_write(
         &state,
         dashboard_writes::auto_disable_write(&fresh_raw(&state), &body),
     )
 }
 
-async fn api_models_health_write(
-    State(state): State<std::sync::Arc<AppState>>,
-    body: String,
-) -> Response {
+async fn api_models_health_write(State(state): State, body: String) -> Response {
     run_write(
         &state,
         dashboard_writes::health_write(&fresh_raw(&state), &body),
     )
 }
 
-async fn api_models_alias_write(
-    State(state): State<std::sync::Arc<AppState>>,
-    body: String,
-) -> Response {
+async fn api_models_alias_write(State(state): State, body: String) -> Response {
     run_write(
         &state,
         dashboard_writes::alias_write(&fresh_raw(&state), &body),
     )
 }
 
-async fn api_models_alias_delete(
-    State(state): State<std::sync::Arc<AppState>>,
-    uri: axum::http::Uri,
-) -> Response {
+async fn api_models_alias_delete(State(state): State, uri: Uri) -> Response {
     let alias = query_opt(uri.query(), "alias");
     run_write(
         &state,
@@ -1156,7 +984,7 @@ async fn api_models_alias_delete(
     )
 }
 
-async fn api_cache_delete(uri: axum::http::Uri) -> Response {
+async fn api_cache_delete(uri: Uri) -> Response {
     let model = query_opt(uri.query(), "model");
     let signature = query_opt(uri.query(), "signature");
     let stale = query_opt(uri.query(), "staleMs");
@@ -1169,7 +997,7 @@ async fn api_cache_delete(uri: axum::http::Uri) -> Response {
     )
 }
 
-async fn api_cache_entry_delete(uri: axum::http::Uri) -> Response {
+async fn api_cache_entry_delete(uri: Uri) -> Response {
     let id = query_opt(uri.query(), "id");
     let signature = query_opt(uri.query(), "signature");
     let outcome = dashboard_writes::cache_entry_delete(id.as_deref(), signature.as_deref());
@@ -1180,17 +1008,15 @@ async fn api_cache_entry_delete(uri: axum::http::Uri) -> Response {
     )
 }
 
-async fn api_breakers_reset_all(State(state): State<std::sync::Arc<AppState>>) -> Response {
+async fn api_breakers_reset_all(State(state): State) -> Response {
     if let Ok(mut cooldowns) = state.cooldowns.lock() {
         cooldowns.clear_all();
     }
     Json(json!({ "status": "ok" })).into_response()
 }
 
-async fn api_breaker_reset(
-    State(state): State<std::sync::Arc<AppState>>,
-    Path((provider, model)): Path<(String, String)>,
-) -> Response {
+async fn api_breaker_reset(State(state): State, path: web::Path<(String, String)>) -> Response {
+    let (provider, model) = path.into_inner();
     let outcome = dashboard_writes::breaker_reset(&provider, &model);
     if outcome.status == 200
         && let Ok(mut cooldowns) = state.cooldowns.lock()
@@ -1206,10 +1032,7 @@ async fn api_breaker_reset(
     )
 }
 
-async fn api_console_level_write(
-    State(state): State<std::sync::Arc<AppState>>,
-    body: String,
-) -> Response {
+async fn api_console_level_write(State(state): State, body: String) -> Response {
     let outcome = dashboard_writes::console_level_write(&body);
     if outcome.status == 200
         && let Some(level) = outcome.body.get("level").and_then(Value::as_str)
@@ -1224,7 +1047,7 @@ async fn api_console_level_write(
     )
 }
 
-async fn api_console_clear(State(state): State<std::sync::Arc<AppState>>) -> Response {
+async fn api_console_clear(State(state): State) -> Response {
     // Truncate the daemon log (append-mode writers continue
     // at offset 0) and bump the epoch so streams emit clear.
     let path = console_log_path(&state);
@@ -1264,10 +1087,7 @@ fn activity_snapshot(
     )
 }
 
-async fn api_usage_stats(
-    State(state): State<std::sync::Arc<AppState>>,
-    uri: axum::http::Uri,
-) -> Json<Value> {
+async fn api_usage_stats(State(state): State, uri: Uri) -> Json<Value> {
     let now = now_ms();
     let (events, in_flight) = activity_snapshot(&state, now);
     let period = dashboard::query_get(uri.query(), "period");
@@ -1282,10 +1102,7 @@ async fn api_usage_stats(
     ))
 }
 
-async fn api_usage_chart(
-    State(state): State<std::sync::Arc<AppState>>,
-    uri: axum::http::Uri,
-) -> Json<Value> {
+async fn api_usage_chart(State(state): State, uri: Uri) -> Json<Value> {
     let now = now_ms();
     let (events, _) = activity_snapshot(&state, now);
     let period = dashboard::query_get(uri.query(), "period");
@@ -1297,7 +1114,7 @@ async fn api_usage_chart(
     ))
 }
 
-async fn api_usage_dashboard(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
+async fn api_usage_dashboard(State(state): State) -> Json<Value> {
     let now = now_ms();
     let (events, _) = activity_snapshot(&state, now);
     Json(dashboard_usage::usage_dashboard_view(
@@ -1307,7 +1124,7 @@ async fn api_usage_dashboard(State(state): State<std::sync::Arc<AppState>>) -> J
     ))
 }
 
-async fn api_usage_api_keys(uri: axum::http::Uri) -> Json<Value> {
+async fn api_usage_api_keys(uri: Uri) -> Json<Value> {
     let period = dashboard::query_get(uri.query(), "period");
     Json(dashboard_usage::usage_api_keys_view(
         &period,
@@ -1316,10 +1133,7 @@ async fn api_usage_api_keys(uri: axum::http::Uri) -> Json<Value> {
     ))
 }
 
-async fn api_request_details(
-    State(state): State<std::sync::Arc<AppState>>,
-    uri: axum::http::Uri,
-) -> Json<Value> {
+async fn api_request_details(State(state): State, uri: Uri) -> Json<Value> {
     let now = now_ms();
     let (events, _) = activity_snapshot(&state, now);
     let limit = query_opt(uri.query(), "limit");
@@ -1335,10 +1149,8 @@ async fn api_request_details(
     ))
 }
 
-async fn api_request_detail(
-    State(state): State<std::sync::Arc<AppState>>,
-    axum::extract::Path(id): axum::extract::Path<String>,
-) -> Response {
+async fn api_request_detail(State(state): State, path: web::Path<String>) -> Response {
+    let id = path.into_inner();
     let (events, _) = activity_snapshot(&state, now_ms());
     let (status, view) = dashboard_usage::request_detail_view(&events, &id);
     reply_response(
@@ -1348,9 +1160,8 @@ async fn api_request_detail(
     )
 }
 
-async fn api_connection_usage(
-    axum::extract::Path(connection_id): axum::extract::Path<String>,
-) -> Response {
+async fn api_connection_usage(path: web::Path<String>) -> Response {
+    let connection_id = path.into_inner();
     let (status, view) = dashboard_usage::connection_usage_view(&connection_id);
     reply_response(
         status,
@@ -1359,7 +1170,7 @@ async fn api_connection_usage(
     )
 }
 
-async fn api_cache(uri: axum::http::Uri) -> Json<Value> {
+async fn api_cache(uri: Uri) -> Json<Value> {
     let period = query_opt(uri.query(), "period");
     let since = query_opt(uri.query(), "since");
     let trend = query_opt(uri.query(), "trendHours");
@@ -1372,7 +1183,7 @@ async fn api_cache(uri: axum::http::Uri) -> Json<Value> {
     ))
 }
 
-async fn api_cache_entries(uri: axum::http::Uri) -> Json<Value> {
+async fn api_cache_entries(uri: Uri) -> Json<Value> {
     let page = query_opt(uri.query(), "page");
     let limit = query_opt(uri.query(), "limit");
     Json(dashboard_usage::cache_entries_view(
@@ -1381,7 +1192,7 @@ async fn api_cache_entries(uri: axum::http::Uri) -> Json<Value> {
     ))
 }
 
-async fn api_compression(uri: axum::http::Uri) -> Json<Value> {
+async fn api_compression(uri: Uri) -> Json<Value> {
     let period = query_opt(uri.query(), "period");
     let since = query_opt(uri.query(), "since");
     Json(dashboard_usage::compression_analytics_view(
@@ -1395,11 +1206,11 @@ async fn api_compression(uri: axum::http::Uri) -> Json<Value> {
 /// Minimal SSE body stream over an mpsc channel (no extra
 /// stream combinator dependency beyond futures-core traits).
 struct SseStream {
-    rx: tokio::sync::mpsc::Receiver<Result<axum::body::Bytes, std::convert::Infallible>>,
+    rx: tokio::sync::mpsc::Receiver<Result<web::Bytes, std::convert::Infallible>>,
 }
 
 impl futures_core::Stream for SseStream {
-    type Item = Result<axum::body::Bytes, std::convert::Infallible>;
+    type Item = Result<web::Bytes, std::convert::Infallible>;
 
     fn poll_next(
         mut self: std::pin::Pin<&mut Self>,
@@ -1410,27 +1221,17 @@ impl futures_core::Stream for SseStream {
 }
 
 fn sse_response(
-    rx: tokio::sync::mpsc::Receiver<Result<axum::body::Bytes, std::convert::Infallible>>,
+    rx: tokio::sync::mpsc::Receiver<Result<web::Bytes, std::convert::Infallible>>,
 ) -> Response {
-    let mut response = Response::new(Body::from_stream(SseStream { rx }));
-    let headers = response.headers_mut();
-    headers.insert(
-        header::CONTENT_TYPE,
-        header::HeaderValue::from_static("text/event-stream"),
-    );
-    headers.insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("no-cache, no-transform"),
-    );
-    headers.insert(
-        header::CONNECTION,
-        header::HeaderValue::from_static("keep-alive"),
-    );
-    headers.insert("x-accel-buffering", header::HeaderValue::from_static("no"));
-    response
+    HttpResponse::Ok()
+        .content_type("text/event-stream")
+        .insert_header((header::CACHE_CONTROL, "no-cache, no-transform"))
+        .insert_header((header::CONNECTION, "keep-alive"))
+        .insert_header(("x-accel-buffering", "no"))
+        .streaming(SseStream { rx })
 }
 
-async fn api_usage_stream(State(state): State<std::sync::Arc<AppState>>) -> Response {
+async fn api_usage_stream(State(state): State) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel(16);
     tokio::spawn(async move {
         let mut last = String::new();
@@ -1449,7 +1250,7 @@ async fn api_usage_stream(State(state): State<std::sync::Arc<AppState>>) -> Resp
                 None
             };
             if let Some(frame) = frame
-                && tx.send(Ok(axum::body::Bytes::from(frame))).await.is_err()
+                && tx.send(Ok(web::Bytes::from(frame))).await.is_err()
             {
                 return;
             }
@@ -1475,59 +1276,53 @@ fn models_inputs(
     )
 }
 
-async fn api_models_inventory(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
+async fn api_models_inventory(State(state): State) -> Json<Value> {
     let (catalog, combos, raw) = models_inputs(&state);
     Json(dashboard_models::inventory_view(&catalog, &combos, &raw))
 }
 
-async fn api_models_routable(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
+async fn api_models_routable(State(state): State) -> Json<Value> {
     let (catalog, combos, raw) = models_inputs(&state);
     Json(dashboard_models::routable_view(&catalog, &combos, &raw))
 }
 
-async fn api_models_list(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
+async fn api_models_list(State(state): State) -> Json<Value> {
     let (catalog, combos, raw) = models_inputs(&state);
     Json(dashboard_models::models_list_view(&catalog, &combos, &raw))
 }
 
-async fn api_models_meta(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
+async fn api_models_meta(State(state): State) -> Json<Value> {
     let (catalog, _, raw) = models_inputs(&state);
     Json(dashboard_models::meta_view(&catalog, &raw))
 }
 
-async fn api_models_disabled(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
+async fn api_models_disabled(State(state): State) -> Json<Value> {
     let (_, _, raw) = models_inputs(&state);
     Json(dashboard_models::disabled_view(&raw))
 }
 
-async fn api_models_alias(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
+async fn api_models_alias(State(state): State) -> Json<Value> {
     let (_, _, raw) = models_inputs(&state);
     Json(dashboard_models::alias_view(&raw))
 }
 
-async fn api_models_custom(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
+async fn api_models_custom(State(state): State) -> Json<Value> {
     let (_, _, raw) = models_inputs(&state);
     Json(dashboard_models::custom_view(&raw))
 }
 
-async fn api_models_deprecations(
-    State(state): State<std::sync::Arc<AppState>>,
-    uri: axum::http::Uri,
-) -> Json<Value> {
+async fn api_models_deprecations(State(state): State, uri: Uri) -> Json<Value> {
     let (_, _, raw) = models_inputs(&state);
     let provider = dashboard::query_get(uri.query(), "provider");
     Json(dashboard_models::deprecations_view(&raw, &provider))
 }
 
-async fn api_models_health(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
+async fn api_models_health(State(state): State) -> Json<Value> {
     let (_, _, raw) = models_inputs(&state);
     Json(dashboard_models::health_view(&raw))
 }
 
-async fn api_models_caps(
-    State(state): State<std::sync::Arc<AppState>>,
-    uri: axum::http::Uri,
-) -> Response {
+async fn api_models_caps(State(state): State, uri: Uri) -> Response {
     let (catalog, _, raw) = models_inputs(&state);
     let provider = dashboard::query_get(uri.query(), "provider");
     let (status, view) = dashboard_models::caps_view(&catalog, &raw, &provider);
@@ -1538,10 +1333,7 @@ async fn api_models_caps(
     )
 }
 
-async fn api_models_route_check(
-    State(state): State<std::sync::Arc<AppState>>,
-    uri: axum::http::Uri,
-) -> Response {
+async fn api_models_route_check(State(state): State, uri: Uri) -> Response {
     let (catalog, combos, raw) = models_inputs(&state);
     let id = dashboard::query_get(uri.query(), "id");
     let (status, view) = dashboard_models::route_check_view(&catalog, &combos, &raw, &id);
@@ -1556,10 +1348,7 @@ fn console_log_path(state: &AppState) -> std::path::PathBuf {
     state.data_dir.join("9router-rs.log")
 }
 
-async fn api_console_logs(
-    State(state): State<std::sync::Arc<AppState>>,
-    uri: axum::http::Uri,
-) -> Json<Value> {
+async fn api_console_logs(State(state): State, uri: Uri) -> Json<Value> {
     let limit = dashboard::query_get(uri.query(), "limit")
         .parse::<usize>()
         .unwrap_or(0);
@@ -1570,7 +1359,7 @@ async fn api_console_logs(
     ))
 }
 
-async fn api_console_level(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
+async fn api_console_level(State(state): State) -> Json<Value> {
     // Dashboard-set level wins; else first RUST_LOG
     // directive's level (or the bare level), default info.
     if let Ok(level) = state.console_level.lock()
@@ -1587,7 +1376,7 @@ async fn api_console_level(State(state): State<std::sync::Arc<AppState>>) -> Jso
     Json(dashboard_models::console_level_view(level))
 }
 
-async fn api_console_stream(State(state): State<std::sync::Arc<AppState>>) -> Response {
+async fn api_console_stream(State(state): State) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel(64);
     tokio::spawn(async move {
         let path = console_log_path(&state);
@@ -1600,7 +1389,7 @@ async fn api_console_stream(State(state): State<std::sync::Arc<AppState>>) -> Re
                 epoch = current_epoch;
                 seen = Vec::new();
                 if tx
-                    .send(Ok(axum::body::Bytes::from(
+                    .send(Ok(web::Bytes::from(
                         dashboard_models::console_stream_clear_frame(),
                     )))
                     .await
@@ -1621,7 +1410,7 @@ async fn api_console_stream(State(state): State<std::sync::Arc<AppState>>) -> Re
                     &dashboard_api::format_rfc3339(now_ms()),
                 );
                 if let Some(frame) = dashboard_models::console_stream_init_frame(&entries)
-                    && tx.send(Ok(axum::body::Bytes::from(frame))).await.is_err()
+                    && tx.send(Ok(web::Bytes::from(frame))).await.is_err()
                 {
                     return;
                 }
@@ -1633,17 +1422,14 @@ async fn api_console_stream(State(state): State<std::sync::Arc<AppState>>) -> Re
                     );
                     for entry in &entries {
                         let frame = dashboard_models::console_stream_line_frame(entry);
-                        if tx.send(Ok(axum::body::Bytes::from(frame))).await.is_err() {
+                        if tx.send(Ok(web::Bytes::from(frame))).await.is_err() {
                             return;
                         }
                     }
                 }
                 if fresh.is_empty()
                     && ticks.is_multiple_of(25)
-                    && tx
-                        .send(Ok(axum::body::Bytes::from(": ping\n\n")))
-                        .await
-                        .is_err()
+                    && tx.send(Ok(web::Bytes::from(": ping\n\n"))).await.is_err()
                 {
                     return;
                 }
@@ -1656,7 +1442,7 @@ async fn api_console_stream(State(state): State<std::sync::Arc<AppState>>) -> Re
     sse_response(rx)
 }
 
-async fn api_model_breakers(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
+async fn api_model_breakers(State(state): State) -> Json<Value> {
     let cooldowns = state
         .cooldowns
         .lock()
@@ -1783,7 +1569,7 @@ fn to_header_map(headers: &BTreeMap<String, String>) -> wreq::header::HeaderMap 
     map
 }
 
-async fn models(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
+async fn models(State(state): State) -> Json<Value> {
     let models = fetch_catalog(&state).await;
     let mut data: Vec<Value> = models
         .iter()
@@ -1810,22 +1596,19 @@ fn error_response(status: i64, typ: &str, message: &str, retry_after_ms: i64) ->
             "code": error.code,
         }
     });
-    let mut response = Response::new(Body::from(body.to_string()));
-    *response.status_mut() = StatusCode::from_u16(u16::try_from(error.status).unwrap_or(500))
+    let status = StatusCode::from_u16(u16::try_from(error.status).unwrap_or(500))
         .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        "application/json".parse().expect("static header"),
-    );
+    let mut builder = HttpResponse::build(status);
+    builder.content_type("application/json");
     for (key, value) in retry_headers(&error) {
         if let (Ok(name), Ok(value)) = (
             header::HeaderName::from_bytes(key.as_bytes()),
             header::HeaderValue::from_str(&value),
         ) {
-            response.headers_mut().insert(name, value);
+            builder.insert_header((name, value));
         }
     }
-    response
+    builder.body(body.to_string())
 }
 
 /// A buffered upstream reply, before wire translation.
@@ -1870,8 +1653,8 @@ fn forward_error_for(model: &ModelDef, status: i64, message: String) -> ForwardE
 }
 
 async fn chat_completions(
-    State(state): State<std::sync::Arc<AppState>>,
-    caller_headers: HeaderMap,
+    State(state): State,
+    caller_headers: CallerHeaders,
     body: String,
 ) -> Response {
     let started = std::time::Instant::now();
@@ -1901,14 +1684,14 @@ async fn chat_completions(
 }
 
 fn reply_response(status: u16, content_type: Option<&str>, body: Vec<u8>) -> Response {
-    let mut response = Response::new(Body::from(body));
-    *response.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut builder = HttpResponse::build(status);
     if let Some(content_type) = content_type
         && let Ok(value) = header::HeaderValue::from_str(content_type)
     {
-        response.headers_mut().insert(header::CONTENT_TYPE, value);
+        builder.insert_header((header::CONTENT_TYPE, value));
     }
-    response
+    builder.body(body)
 }
 
 /// Resolve the model/combo and forward one chat-shaped body with
@@ -1921,7 +1704,7 @@ fn reply_response(status: u16, content_type: Option<&str>, body: Vec<u8>) -> Res
 /// (`recordCompletion`/`recordError` in the original).
 async fn forward_chat(
     state: &std::sync::Arc<AppState>,
-    caller_headers: &HeaderMap,
+    caller_headers: &CallerHeaders,
     parsed: &router_translator::value::Value,
     kind: &str,
     started: std::time::Instant,
@@ -2068,7 +1851,7 @@ fn finish_reason_from_reply(reply: &UpstreamReply) -> String {
 #[allow(clippy::too_many_lines)] // attempt driver mirrors bansos forward
 async fn forward_chat_inner(
     state: &std::sync::Arc<AppState>,
-    caller_headers: &HeaderMap,
+    caller_headers: &CallerHeaders,
     parsed: &router_translator::value::Value,
 ) -> Result<UpstreamReply, ForwardError> {
     let requested = parsed
@@ -2420,7 +2203,7 @@ fn upstream_error_parts(body: &[u8], strict: bool) -> (String, String) {
 /// fingerprint rotation, or paced Kilo).
 async fn send_once(
     state: &std::sync::Arc<AppState>,
-    caller_headers: &HeaderMap,
+    caller_headers: &CallerHeaders,
     model: &ModelDef,
     parsed: router_translator::value::Value,
 ) -> Result<UpstreamReply, ForwardError> {
@@ -3073,11 +2856,7 @@ fn transform_anthropic_reply(
 
 /// `POST /v1/messages`: Anthropic request -> chat forward ->
 /// Anthropic reply.
-async fn messages(
-    State(state): State<std::sync::Arc<AppState>>,
-    caller_headers: HeaderMap,
-    body: String,
-) -> Response {
+async fn messages(State(state): State, caller_headers: CallerHeaders, body: String) -> Response {
     let started = std::time::Instant::now();
     // CPU-bound parse/translation off the async workers.
     let parsed = tokio::task::spawn_blocking(move || {
@@ -3256,11 +3035,7 @@ fn transform_responses_reply(
 
 /// `POST /v1/responses`: Responses turn -> chat forward -> Responses
 /// reply.
-async fn responses(
-    State(state): State<std::sync::Arc<AppState>>,
-    caller_headers: HeaderMap,
-    body: String,
-) -> Response {
+async fn responses(State(state): State, caller_headers: CallerHeaders, body: String) -> Response {
     let started = std::time::Instant::now();
     let parsed = tokio::task::spawn_blocking(move || {
         let value = TtValue::parse(&body).map_err(|_| "invalid JSON body".to_string())?;
@@ -3317,40 +3092,74 @@ async fn responses(
     }
 }
 
-/// Serve until the process is stopped.
+/// Serve until the process is stopped (blocking; owns the
+/// actix runtime). Two workers: this is a phone gateway, and
+/// handlers are async + `spawn_blocking` for CPU work, so a
+/// worker per core would only multiply thread stacks; two
+/// keeps a slow handler from head-of-line blocking the rest.
+/// Shared state is one `Arc` cloned into both workers.
+/// Shutdown timeout 2s so `9router-rs stop` (SIGTERM, 3s
+/// wait) reports stopped even with SSE streams open.
 ///
 /// # Errors
 /// Returns the bind/serve IO error.
-pub async fn serve(config: Config) -> Result<(), router_core::Error> {
-    let listener = tokio::net::TcpListener::bind(config.bind).await?;
-    tracing::info!(bind = %config.bind, "9router-rs listening");
-    axum::serve(
-        listener,
-        app(&config).into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .await?;
+pub fn serve(config: &Config) -> Result<(), router_core::Error> {
+    let state = build_state(config);
+    let bind = config.bind;
+    actix_web::rt::System::new().block_on(async move {
+        let server = HttpServer::new(move || {
+            App::new()
+                .app_data(web::Data::new(state.clone()))
+                .wrap(actix_web::middleware::from_fn(trace))
+                .configure(routes)
+        })
+        .workers(2)
+        .shutdown_timeout(2)
+        .bind(bind)?;
+        tracing::info!(%bind, "9router-rs listening");
+        server.run().await?;
+        Ok::<(), std::io::Error>(())
+    })?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::body::Body;
-    use axum::http::{Request, StatusCode};
-    use tower::ServiceExt as _;
+
+    /// One in-process request through the actix app (fresh
+    /// state per call, like the pre-migration oneshot tests).
+    async fn call(
+        config: &Config,
+        method: &str,
+        uri: &str,
+        body: Option<&str>,
+    ) -> (StatusCode, String) {
+        let app = actix_web::test::init_service(
+            App::new()
+                .app_data(web::Data::new(build_state(config)))
+                .configure(routes),
+        )
+        .await;
+        let mut request = actix_web::test::TestRequest::default()
+            .method(actix_web::http::Method::from_bytes(method.as_bytes()).expect("method"))
+            .uri(uri);
+        if let Some(body) = body {
+            request = request.set_payload(body.to_string());
+        }
+        let response = actix_web::test::call_service(&app, request.to_request()).await;
+        let status = response.status();
+        let bytes = actix_web::test::read_body(response).await;
+        (
+            status,
+            String::from_utf8(bytes.to_vec()).expect("utf8 body"),
+        )
+    }
 
     #[tokio::test]
     async fn healthz_is_ok() {
-        let response = app(&Config::default())
-            .oneshot(
-                Request::builder()
-                    .uri("/healthz")
-                    .body(Body::empty())
-                    .expect("request builds"),
-            )
-            .await
-            .expect("router responds");
-        assert_eq!(response.status(), StatusCode::OK);
+        let (status, _) = call(&Config::default(), "GET", "/healthz", None).await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     #[tokio::test]
@@ -3362,20 +3171,8 @@ mod tests {
         ));
         assert!(!invalid);
         config.stored = stored;
-        let response = app(&config)
-            .oneshot(
-                Request::builder()
-                    .uri("/api/providers")
-                    .body(Body::empty())
-                    .expect("request builds"),
-            )
-            .await
-            .expect("router responds");
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("body reads");
-        let text = String::from_utf8(body.to_vec()).expect("utf8 body");
+        let (status, text) = call(&config, "GET", "/api/providers", None).await;
+        assert_eq!(status, StatusCode::OK);
         assert!(text.contains(r#""name":"fast""#), "{text}");
         assert!(text.contains(r#""maxRetries":5"#), "{text}");
         assert!(text.contains(r#""kiloApiKeySet":true"#), "{text}");
@@ -3383,91 +3180,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dashboard_reads_and_admin_guard() {
-        async fn get(
-            config: &Config,
-            uri: &str,
-            peer: Option<std::net::SocketAddr>,
-        ) -> (StatusCode, String) {
-            let mut request = Request::builder().uri(uri);
-            if let Some(addr) = peer {
-                request = request.extension(ConnectInfo(addr));
-            }
-            let response = app(config)
-                .oneshot(request.body(Body::empty()).expect("request builds"))
-                .await
-                .expect("router responds");
-            let status = response.status();
-            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .expect("body reads");
-            (status, String::from_utf8(body.to_vec()).expect("utf8 body"))
-        }
+    async fn health_ok_and_bansos_routes_removed() {
         let dir = std::env::temp_dir().join(format!("dashboard-reads-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
-        std::fs::write(
-            dir.join("config.json"),
-            br#"{"port":20128,"combos":[{"name":"fast","models":["big-pickle"]}],"kiloApiKey":"secret-key"}"#,
-        )
-        .expect("config writes");
-        std::fs::write(dir.join("9router-rs.log"), "one\ntwo\n").expect("log writes");
-        let (stored, invalid) = router_core::config_store::load_from_bytes(Some(
-            br#"{"port":20128,"combos":[{"name":"fast","models":["big-pickle"]}],"kiloApiKey":"secret-key"}"#,
-        ));
-        assert!(!invalid);
         let config = Config {
             data_dir: dir.clone(),
-            stored,
             ..Config::default()
         };
-
-        let loopback: std::net::SocketAddr = "127.0.0.1:5000".parse().expect("addr");
-        let remote: std::net::SocketAddr = "192.168.1.9:5000".parse().expect("addr");
-
-        let (status, text) = get(&config, "/health", None).await;
+        let (status, text) = call(&config, "GET", "/health", None).await;
         assert_eq!(status, StatusCode::OK);
         assert!(text.contains(r#""catalogReady":false"#), "{text}");
         assert!(text.contains(r#""modelCount":10"#), "{text}");
-
-        let (status, text) = get(&config, "/bansos-go/status", None).await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(text.contains(r#""id":"zen","models":10"#), "{text}");
-        assert!(!text.contains("secret-key"), "{text}");
-
-        let (status, text) = get(&config, "/bansos-go/usage?window=today", None).await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(text.contains(r#""totalRequests":0"#), "{text}");
-
-        let (status, text) = get(&config, "/bansos-go/events?limit=5", None).await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(text.contains(r#""events":[]"#), "{text}");
-
-        // Admin reads: remote and missing peer fail closed.
-        for peer in [Some(remote), None] {
-            let (status, text) = get(&config, "/bansos-go/config", peer).await;
-            assert_eq!(status, StatusCode::FORBIDDEN);
-            assert!(text.contains("settings can only be changed"), "{text}");
+        // Removed with the actix migration (dashboard uses
+        // /api/* only): every /bansos-go/* read now 404s.
+        for uri in [
+            "/bansos-go/status",
+            "/bansos-go/usage?window=today",
+            "/bansos-go/events?limit=5",
+            "/bansos-go/config",
+            "/bansos-go/logs?lines=1",
+            "/bansos-go/doctor",
+            "/bansos-go/relay",
+        ] {
+            let (status, _) = call(&config, "GET", uri, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
         }
-        let (status, text) = get(&config, "/bansos-go/config", Some(loopback)).await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(text.contains(r#""exists":true"#), "{text}");
-        assert!(text.contains(r#""canRestart":false"#), "{text}");
-        assert!(!text.contains("secret-key"), "{text}");
-
-        let (status, text) = get(&config, "/bansos-go/logs?lines=1", Some(loopback)).await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(text.contains(r#""lines":["two"]"#), "{text}");
-
-        let (status, text) = get(&config, "/bansos-go/doctor", Some(loopback)).await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(text.contains(r#""update":null"#), "{text}");
-        assert!(text.contains(r#""harnesses":[]"#), "{text}");
-
-        let (status, text) = get(&config, "/bansos-go/relay", None).await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(text.contains(r#""locked":false"#), "{text}");
-
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3587,21 +3325,9 @@ mod tests {
             (r#"{"input":"hi"}"#, "missing required field: model"),
             (r#"{"model":"m"}"#, "missing required field: input"),
         ] {
-            let response = app(&Config::default())
-                .oneshot(
-                    Request::builder()
-                        .method("POST")
-                        .uri("/v1/responses")
-                        .body(Body::from(body))
-                        .expect("request builds"),
-                )
-                .await
-                .expect("router responds");
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .expect("body");
-            let text = String::from_utf8(bytes.to_vec()).expect("utf8");
+            let (status, text) =
+                call(&Config::default(), "POST", "/v1/responses", Some(body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
             assert!(text.contains(needle), "{text}");
             assert!(text.contains(r#"{"error":{"message":"#), "{text}");
         }
@@ -3609,21 +3335,14 @@ mod tests {
 
     #[tokio::test]
     async fn messages_rejects_bad_body() {
-        let response = app(&Config::default())
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/v1/messages")
-                    .body(Body::from(r#"{"model":"m"}"#))
-                    .expect("request builds"),
-            )
-            .await
-            .expect("router responds");
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("body");
-        let text = String::from_utf8(bytes.to_vec()).expect("utf8");
+        let (status, text) = call(
+            &Config::default(),
+            "POST",
+            "/v1/messages",
+            Some(r#"{"model":"m"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(
             text.contains("missing required field: max_tokens"),
             "{text}"
@@ -3635,20 +3354,8 @@ mod tests {
     #[allow(clippy::too_many_lines)] // one boot-contract pass over every read
     async fn dashboard_api_reads() {
         async fn get(config: &Config, uri: &str) -> (StatusCode, Value) {
-            let response = app(config)
-                .oneshot(
-                    Request::builder()
-                        .uri(uri)
-                        .body(Body::empty())
-                        .expect("request builds"),
-                )
-                .await
-                .expect("router responds");
-            let status = response.status();
-            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .expect("body reads");
-            (status, serde_json::from_slice(&body).expect("json body"))
+            let (status, text) = call(config, "GET", uri, None).await;
+            (status, serde_json::from_str(&text).expect("json body"))
         }
         let dir = std::env::temp_dir().join(format!("dashboard-api-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

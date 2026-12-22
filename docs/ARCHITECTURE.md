@@ -11,7 +11,7 @@ is ported; structure is designed for Rust.
 | --- | --- |
 | `router-core` | Configuration, shared errors, ids. No IO beyond env. |
 | `router-providers` | Provider lanes (Zen free, Kilo free first), upstream clients, the Bun TLS fingerprint. |
-| `router-server` | axum HTTP surface: compatible API + management routes. |
+| `router-server` | actix-web HTTP surface: compatible API + management routes. |
 | `router-cli` | The `9router-rs` binary: `serve`, `doctor`, later daemon/config commands. |
 
 Crates are added when their first gated unit lands, not before — no stub

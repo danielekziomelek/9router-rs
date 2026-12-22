@@ -18,6 +18,14 @@
 
 ### Changed
 
+- HTTP server migrated from axum to actix-web (all routes:
+  `/v1/*`, `/api/*`, dashboard SPA, health), for actix-web's
+  release cadence (axum 0.8.9 Apr 2026, still pre-1.0).
+  Behavior parity kept: route shapes, trailing-slash variants,
+  2MiB body cap, SSE streams, restart re-exec; two workers.
+- `/bansos-go/*` read routes removed (dashboard uses `/api/*`
+  only); they now 404. Activity recording stays for `/api`
+  usage reads.
 - Dashboard branding is 9router-rs throughout: crab-9 logo
   (`assets/logo.svg`) replaces the vendored 9router-go
   favicon/icons/logo, brand name/support/update text rebranded,
