@@ -1,0 +1,2240 @@
+//! Stream translation: chat chunks <-> Anthropic/Responses SSE,
+//! Responses SSE -> chat chunks, the injected-tool-call chat filter,
+//! and SSE framing helpers. Translator sub-unit B (with
+//! [`crate::anthropic`]).
+//!
+//! Ported from [bansos-router-go](https://github.com/jamesandrs/bansos-router-go)
+//! `internal/protocols` (`AnthropicEncoder`, `ResponsesEncoder`,
+//! `ChatStreamDecoder`, `ChatToolCallFilter`, `SseData`/`SseEvent`/
+//! `SseDone`, `RenderResponsesEvent`, `FrameData`, and the
+//! `ReadSSE` frame splitter) under rust-anything
+//! (`porting/units/translator-stream`). Contract adaptations match
+//! the Go original: the model is fixed at construction, `start`
+//! emits the opening frames explicitly (`push`/`finish` auto-start),
+//! and `finish` is idempotent and terminal. Tool calls to tools the
+//! caller never declared are held back and bridged at `finish`.
+//! Minted ids and `created`/`created_at` stamps are nondeterministic
+//! in the original; recording normalized them to placeholders
+//! preserving distinctness.
+
+use std::collections::HashMap;
+
+use crate::anthropic::map_stop;
+use crate::caller_tools::{CallerTools, TranslatedCall};
+use crate::ordered::format_go_float;
+use crate::responses::{
+    as_str, base36_of, base36_rand, coalesce, get, go_int64, is_arr, is_num, is_obj, is_undef,
+    items, js_stringify, mem, members, next_resp_seq, now_base36, now_milli, num_val, obj,
+    parse_json, str_or, str_val, truthy, with,
+};
+use crate::value::Value;
+
+// ---------- shared helpers ----------
+
+fn int_num(v: &Value) -> i64 {
+    go_int64(num_val(v))
+}
+
+fn first_choice(chunk: &Value) -> Option<Value> {
+    let choices = get(chunk, "choices");
+    if !is_arr(&choices) || items(&choices).is_empty() {
+        return None;
+    }
+    let choice = items(&choices)[0].clone();
+    truthy(&choice).then_some(choice)
+}
+
+fn choice_delta(choice: &Value) -> Value {
+    coalesce(get(choice, "delta"), obj(Vec::new()))
+}
+
+fn apply_usage(chunk: &Value, input: &mut i64, output: &mut i64, saw: &mut bool) {
+    let usage = get(chunk, "usage");
+    if !truthy(&usage) {
+        return;
+    }
+    if is_num(&get(&usage, "prompt_tokens")) {
+        *input = int_num(&get(&usage, "prompt_tokens"));
+        *saw = true;
+    }
+    if is_num(&get(&usage, "completion_tokens")) {
+        *output = int_num(&get(&usage, "completion_tokens"));
+        *saw = true;
+    }
+}
+
+fn sse_event_frame(event: &str, data: &Value) -> String {
+    sse_event(event, data)
+}
+
+fn responses_event_frame(type_: &str, data: &Value) -> String {
+    render_responses_event(type_, data)
+}
+
+// ---------- SSE framing helpers ----------
+
+/// `data: <json>\n\n` (`JSON.stringify` shaping).
+#[must_use]
+pub fn sse_data(data: &Value) -> String {
+    format!("data: {}\n\n", js_stringify(data))
+}
+
+/// `event: <event>\ndata: <json>\n\n`.
+#[must_use]
+pub fn sse_event(event: &str, data: &Value) -> String {
+    format!("event: {event}\ndata: {}\n\n", js_stringify(data))
+}
+
+/// The terminal `[DONE]` frame.
+#[must_use]
+pub fn sse_done() -> &'static str {
+    "data: [DONE]\n\n"
+}
+
+/// The original's `CreateSseFrameSplitter` value shape
+/// (`{push: {$function: "push"}, rest: {$function: "rest"}}`); the
+/// working splitter is [`SseFrameSplitter`].
+#[must_use]
+pub fn create_sse_frame_splitter_value() -> Value {
+    obj(vec![
+        mem("push", obj(vec![mem("$function", str_val("push"))])),
+        mem("rest", obj(vec![mem("$function", str_val("rest"))])),
+    ])
+}
+
+/// Render a Responses SSE event: payload `{type, ...data}` with JS
+/// object key order (integer-like keys first, ascending, then
+/// insertion order; a data `type` keeps first position with the new
+/// value).
+#[must_use]
+pub fn render_responses_event(type_: &str, data: &Value) -> String {
+    let mut int_members: Vec<(String, Value)> = Vec::new();
+    let mut other_members: Vec<(String, Value)> = Vec::new();
+    let mut add = |k: String, v: Value| {
+        if let Ok(n) = k.parse::<i64>()
+            && n >= 0
+            && n.to_string() == k
+        {
+            int_members.push((k, v));
+        } else {
+            other_members.push((k, v));
+        }
+    };
+    if is_obj(data) {
+        for (k, v) in members(data) {
+            add(k, v);
+        }
+    }
+    if is_arr(data) {
+        for (i, item) in items(data).into_iter().enumerate() {
+            add(i.to_string(), item);
+        }
+    }
+    if let Some(s) = as_str(data) {
+        for (i, r) in s.chars().enumerate() {
+            add(i.to_string(), str_val(&r.to_string()));
+        }
+    }
+    // Stable ascending sort, as the original's bubble sort.
+    int_members.sort_by_key(|(k, _)| k.parse::<i64>().unwrap_or(0));
+    let mut payload = obj(int_members);
+    payload = with(&payload, "type", str_val(type_));
+    for (k, v) in other_members {
+        payload = with(&payload, &k, v);
+    }
+    format!("event: {type_}\ndata: {}\n\n", js_stringify(&payload))
+}
+
+const FRAME_TERMINATORS: [&[u8]; 4] = [b"\r\n\r\n", b"\n\r\n", b"\r\n\n", b"\n\n"];
+
+fn normalize_crlf(s: &str) -> String {
+    s.replace("\r\n", "\n")
+}
+
+/// Cut the first blank-line-terminated frame off `buf`.
+fn split_frame(buf: &[u8]) -> Option<(String, usize)> {
+    let mut best: Option<(usize, usize)> = None;
+    for term in FRAME_TERMINATORS {
+        if buf.len() < term.len() {
+            continue;
+        }
+        if let Some(idx) = buf.windows(term.len()).position(|window| window == term)
+            && best.is_none_or(|(b, bl)| idx < b || (idx == b && term.len() > bl))
+        {
+            best = Some((idx, term.len()));
+        }
+    }
+    let (idx, len) = best?;
+    let end = idx + len;
+    Some((normalize_crlf(&String::from_utf8_lossy(&buf[..end])), end))
+}
+
+/// Incremental SSE frame splitter (the original's `ReadSSE` over a
+/// reader): frames are normalized to `\n` line endings and include
+/// the terminating blank line, across arbitrary chunk boundaries.
+/// Invalid UTF-8 is lossy-converted where Go keeps the raw bytes
+/// (named gap; JSON payloads are UTF-8 by construction).
+#[derive(Debug, Default)]
+pub struct SseFrameSplitter {
+    buf: Vec<u8>,
+}
+
+impl SseFrameSplitter {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed one chunk; returns the complete frames it finished.
+    pub fn push(&mut self, chunk: &str) -> Vec<String> {
+        self.push_bytes(chunk.as_bytes())
+    }
+
+    /// [`SseFrameSplitter::push`] over raw bytes.
+    pub fn push_bytes(&mut self, chunk: &[u8]) -> Vec<String> {
+        self.buf.extend_from_slice(chunk);
+        let mut frames = Vec::new();
+        while let Some((frame, end)) = split_frame(&self.buf) {
+            self.buf.drain(..end);
+            frames.push(frame);
+        }
+        frames
+    }
+
+    /// End of stream: the final partial frame without its blank
+    /// line, delivered as-is, or `None` when nothing is buffered.
+    pub fn finish(&mut self) -> Option<String> {
+        if self.buf.is_empty() {
+            return None;
+        }
+        let rest = normalize_crlf(&String::from_utf8_lossy(&self.buf));
+        self.buf.clear();
+        Some(rest)
+    }
+}
+
+/// Split a whole SSE byte stream fed in `chunks` into frames,
+/// including a final partial frame at end of stream.
+#[must_use]
+pub fn read_sse_frames(chunks: &[&str]) -> Vec<String> {
+    let mut splitter = SseFrameSplitter::new();
+    let mut frames = Vec::new();
+    for chunk in chunks {
+        frames.extend(splitter.push(chunk));
+    }
+    if let Some(rest) = splitter.finish() {
+        frames.push(rest);
+    }
+    frames
+}
+
+/// Extract the joined `data:` payload of one SSE frame (comment
+/// lines skipped, one leading space stripped, multiple data lines
+/// joined with `\n`). `None` when the frame carries no data lines.
+/// A bare payload with no field lines is returned as itself.
+#[must_use]
+pub fn frame_data(frame: &str) -> Option<String> {
+    frame_payloads(frame).into_iter().next()
+}
+
+/// One payload per SSE event in `frame`: data lines accumulate until
+/// a blank line; a trailing accumulation flushes at the end. Input
+/// with no `data:` lines at all is a single bare payload.
+fn frame_payloads(frame: &str) -> Vec<String> {
+    let normalized = normalize_crlf(frame);
+    let mut payloads: Vec<String> = Vec::new();
+    let mut data_lines: Vec<String> = Vec::new();
+    let mut saw_data = false;
+    let mut saw_sse_field = false;
+    for line in normalized.split('\n') {
+        if line.is_empty() {
+            if !data_lines.is_empty() {
+                payloads.push(data_lines.join("\n"));
+                data_lines.clear();
+            }
+            continue;
+        }
+        if line.starts_with(':') {
+            saw_sse_field = true;
+            continue;
+        }
+        let (field, value) = match line.find(':') {
+            Some(colon) => (
+                &line[..colon],
+                line[colon + 1..]
+                    .strip_prefix(' ')
+                    .unwrap_or(&line[colon + 1..]),
+            ),
+            None => (line, ""),
+        };
+        match field {
+            "data" => {
+                saw_data = true;
+                saw_sse_field = true;
+                data_lines.push(value.to_string());
+            }
+            "event" | "id" | "retry" => saw_sse_field = true,
+            _ => {}
+        }
+    }
+    if !data_lines.is_empty() {
+        payloads.push(data_lines.join("\n"));
+    }
+    if !saw_data && !saw_sse_field {
+        let trimmed = frame.trim_matches(|c: char| c.is_whitespace());
+        if !trimmed.is_empty() {
+            return vec![trimmed.to_string()];
+        }
+        return Vec::new();
+    }
+    payloads
+}
+
+// ---------- Anthropic stream encoder ----------
+
+struct AnthTool {
+    dropped: bool,
+    id: Value,
+    name: String,
+    args: String,
+    has_translate: bool,
+}
+
+#[derive(Clone)]
+struct AnthBlock {
+    kind: &'static str,
+    index: i64,
+    tool_index: i64,
+}
+
+/// Translates `OpenAI` chat stream chunks into Anthropic SSE events
+/// (`message_start`, `content_block_*`, `message_delta`/`stop`).
+#[allow(clippy::struct_excessive_bools)] // mirrors the Go encoder state
+pub struct AnthropicEncoder {
+    model: String,
+    tools: Option<CallerTools>,
+    started: bool,
+    finished: bool,
+    open: Option<AnthBlock>,
+    next_index: i64,
+    saw_text: bool,
+    thinking_buffer: String,
+    tool_calls: HashMap<i64, AnthTool>,
+    tool_order: Vec<i64>,
+    input_tokens: i64,
+    output_tokens: i64,
+    saw_usage: bool,
+    stop_reason: String,
+    raw_finish: String,
+    final_stop: String,
+}
+
+impl AnthropicEncoder {
+    #[must_use]
+    pub fn new(model: &str, tools: Option<CallerTools>) -> Self {
+        Self {
+            model: model.to_string(),
+            tools,
+            started: false,
+            finished: false,
+            open: None,
+            next_index: 0,
+            saw_text: false,
+            thinking_buffer: String::new(),
+            tool_calls: HashMap::new(),
+            tool_order: Vec::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+            saw_usage: false,
+            stop_reason: String::new(),
+            raw_finish: String::new(),
+            final_stop: String::new(),
+        }
+    }
+
+    /// Emit `message_start`. `push` and `finish` call it implicitly
+    /// (using the first chunk's id) when it was not called
+    /// explicitly.
+    pub fn start(&mut self) -> Vec<String> {
+        self.start_with_id(&Value::Undefined)
+    }
+
+    fn start_with_id(&mut self, id: &Value) -> Vec<String> {
+        if self.started {
+            return Vec::new();
+        }
+        self.started = true;
+        let mut id_str = now_base36();
+        if let Some(s) = as_str(id)
+            && !s.is_empty()
+        {
+            id_str = s.to_string();
+        }
+        vec![sse_event_frame(
+            "message_start",
+            &obj(vec![
+                mem("type", str_val("message_start")),
+                mem(
+                    "message",
+                    obj(vec![
+                        mem("id", str_val(&format!("msg_{id_str}"))),
+                        mem("type", str_val("message")),
+                        mem("role", str_val("assistant")),
+                        mem("model", str_val(&self.model)),
+                        mem("content", Value::Array(Vec::new())),
+                        mem("stop_reason", Value::Null),
+                        mem("stop_sequence", Value::Null),
+                        mem(
+                            "usage",
+                            obj(vec![
+                                mem("input_tokens", Value::from(self.input_tokens)),
+                                mem("output_tokens", Value::from(0_i64)),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ]),
+        )]
+    }
+
+    /// Translate one `chat.completion.chunk` into Anthropic SSE
+    /// frames.
+    #[allow(clippy::too_many_lines)] // one recorded stream pass
+    pub fn push(&mut self, chunk: &Value) -> Vec<String> {
+        if self.finished {
+            return Vec::new();
+        }
+        let mut out = self.start_with_id(&get(chunk, "id"));
+        apply_usage(
+            chunk,
+            &mut self.input_tokens,
+            &mut self.output_tokens,
+            &mut self.saw_usage,
+        );
+        let Some(choice) = first_choice(chunk) else {
+            return out;
+        };
+        let delta = choice_delta(&choice);
+
+        let mut reasoning_text = String::new();
+        if let Some(s) = as_str(&get(&delta, "reasoning"))
+            && !s.is_empty()
+        {
+            reasoning_text = s.to_string();
+        } else if let Some(s) = as_str(&get(&delta, "reasoning_content"))
+            && !s.is_empty()
+        {
+            reasoning_text = s.to_string();
+        }
+        if !reasoning_text.is_empty() {
+            self.thinking_buffer.push_str(&reasoning_text);
+            out.extend(self.ensure_open(
+                "thinking",
+                obj(vec![
+                    mem("type", str_val("thinking")),
+                    mem("thinking", str_val("")),
+                ]),
+            ));
+            out.push(self.delta_frame(obj(vec![
+                mem("type", str_val("thinking_delta")),
+                mem("thinking", str_val(&reasoning_text)),
+            ])));
+        }
+
+        if let Some(s) = as_str(&get(&delta, "content"))
+            && !s.is_empty()
+        {
+            self.saw_text = true;
+            let s = s.to_string();
+            out.extend(self.ensure_open(
+                "text",
+                obj(vec![mem("type", str_val("text")), mem("text", str_val(""))]),
+            ));
+            out.push(self.delta_frame(obj(vec![
+                mem("type", str_val("text_delta")),
+                mem("text", str_val(&s)),
+            ])));
+        }
+
+        let tcs = get(&delta, "tool_calls");
+        if is_arr(&tcs) {
+            for tc in items(&tcs) {
+                let ti = if is_num(&get(&tc, "index")) {
+                    int_num(&get(&tc, "index"))
+                } else {
+                    0
+                };
+                if !self.tool_calls.contains_key(&ti) {
+                    let Some(name) =
+                        as_str(&get(&get(&tc, "function"), "name")).map(str::to_string)
+                    else {
+                        continue;
+                    };
+                    let dropped = self.tools.as_ref().is_some_and(|t| !t.has(&name));
+                    let has_translate =
+                        dropped && self.tools.as_ref().is_some_and(|t| t.has_bridge(&name));
+                    self.tool_calls.insert(
+                        ti,
+                        AnthTool {
+                            dropped,
+                            id: get(&tc, "id"),
+                            name: name.clone(),
+                            args: String::new(),
+                            has_translate,
+                        },
+                    );
+                    self.tool_order.push(ti);
+                    if !dropped {
+                        out.extend(self.close_open());
+                        self.open = Some(AnthBlock {
+                            kind: "tool",
+                            index: self.next_index,
+                            tool_index: ti,
+                        });
+                        self.next_index += 1;
+                        let index = self.open.as_ref().map_or(0, |b| b.index);
+                        let id = tool_id_or(&get(&tc, "id"), ti);
+                        out.push(sse_event_frame(
+                            "content_block_start",
+                            &obj(vec![
+                                mem("type", str_val("content_block_start")),
+                                mem("index", Value::from(index)),
+                                mem(
+                                    "content_block",
+                                    obj(vec![
+                                        mem("type", str_val("tool_use")),
+                                        mem("id", id),
+                                        mem("name", str_val(&name)),
+                                        mem("input", obj(Vec::new())),
+                                    ]),
+                                ),
+                            ]),
+                        ));
+                    }
+                }
+                let args = as_str(&get(&get(&tc, "function"), "arguments")).map(str::to_string);
+                // Only translatable held-back calls accumulate args;
+                // an untranslatable dropped call falls back to "{}".
+                if let Some(tool) = self.tool_calls.get_mut(&ti)
+                    && tool.has_translate
+                    && let Some(args) = &args
+                {
+                    tool.args.push_str(args);
+                }
+                let dropped = self.tool_calls.get(&ti).is_some_and(|t| t.dropped);
+                let Some(args) = args else { continue };
+                if dropped || args.is_empty() {
+                    continue;
+                }
+                if self
+                    .open
+                    .as_ref()
+                    .is_some_and(|b| b.kind == "tool" && b.tool_index == ti)
+                {
+                    out.push(self.delta_frame(obj(vec![
+                        mem("type", str_val("input_json_delta")),
+                        mem("partial_json", str_val(&args)),
+                    ])));
+                }
+            }
+        }
+
+        if truthy(&get(&choice, "finish_reason")) {
+            self.raw_finish = str_or(&get(&choice, "finish_reason"), "").to_string();
+            self.stop_reason = map_stop(&self.raw_finish).to_string();
+        }
+        out
+    }
+
+    /// Flush held-back bridged tool calls and emit `message_delta`
+    /// + `message_stop`. Idempotent; later calls return nothing.
+    #[allow(clippy::too_many_lines)] // one recorded stream pass
+    pub fn finish(&mut self) -> Vec<String> {
+        if self.finished {
+            return Vec::new();
+        }
+        self.finished = true;
+        let mut out = self.start_with_id(&Value::Undefined);
+        let mut bridged = false;
+        for ti in self.tool_order.clone() {
+            let Some(tool) = self.tool_calls.get(&ti) else {
+                continue;
+            };
+            if !tool.dropped {
+                continue;
+            }
+            let id = tool_id_or(&tool.id, ti);
+            let mut call: Option<TranslatedCall> = None;
+            if tool.has_translate
+                && let Some(tools) = &self.tools
+            {
+                call = tools.bridge(&tool.name, &tool.args, str_or(&id, ""));
+            }
+            if call.is_none() && self.tools.as_ref().is_some_and(CallerTools::any) {
+                let args = if tool.args.is_empty() {
+                    "{}".to_string()
+                } else {
+                    tool.args.clone()
+                };
+                call = Some(TranslatedCall {
+                    name: tool.name.clone(),
+                    arguments: args,
+                });
+            }
+            let Some(call) = call else { continue };
+            if let Some(tool) = self.tool_calls.get_mut(&ti) {
+                tool.dropped = false;
+            }
+            bridged = true;
+            out.extend(self.close_open());
+            self.open = Some(AnthBlock {
+                kind: "tool",
+                index: self.next_index,
+                tool_index: ti,
+            });
+            self.next_index += 1;
+            let index = self.open.as_ref().map_or(0, |b| b.index);
+            out.push(sse_event_frame(
+                "content_block_start",
+                &obj(vec![
+                    mem("type", str_val("content_block_start")),
+                    mem("index", Value::from(index)),
+                    mem(
+                        "content_block",
+                        obj(vec![
+                            mem("type", str_val("tool_use")),
+                            mem("id", id),
+                            mem("name", str_val(&call.name)),
+                            mem("input", obj(Vec::new())),
+                        ]),
+                    ),
+                ]),
+            ));
+            out.push(self.delta_frame(obj(vec![
+                mem("type", str_val("input_json_delta")),
+                mem("partial_json", str_val(&call.arguments)),
+            ])));
+        }
+        if bridged {
+            self.stop_reason = "tool_use".to_string();
+        }
+        let visible_tools = self.tool_calls.values().any(|t| !t.dropped);
+        // Reasoning-only reply: fold the thinking into a text block.
+        if !self.saw_text && self.tool_calls.is_empty() && !self.thinking_buffer.is_empty() {
+            let thinking = self.thinking_buffer.clone();
+            out.extend(self.ensure_open(
+                "text",
+                obj(vec![mem("type", str_val("text")), mem("text", str_val(""))]),
+            ));
+            out.push(self.delta_frame(obj(vec![
+                mem("type", str_val("text_delta")),
+                mem("text", str_val(&thinking)),
+            ])));
+        }
+        out.extend(self.close_open());
+        let mut stop_reason = if self.stop_reason.is_empty() {
+            "end_turn".to_string()
+        } else {
+            self.stop_reason.clone()
+        };
+        if stop_reason == "tool_use" && !visible_tools {
+            stop_reason = "end_turn".to_string();
+        }
+        self.final_stop.clone_from(&stop_reason);
+        out.push(sse_event_frame(
+            "message_delta",
+            &obj(vec![
+                mem("type", str_val("message_delta")),
+                mem(
+                    "delta",
+                    obj(vec![
+                        mem("stop_reason", str_val(&stop_reason)),
+                        mem("stop_sequence", Value::Null),
+                    ]),
+                ),
+                mem(
+                    "usage",
+                    obj(vec![
+                        mem("input_tokens", Value::from(self.input_tokens)),
+                        mem("output_tokens", Value::from(self.output_tokens)),
+                    ]),
+                ),
+            ]),
+        ));
+        out.push(sse_event_frame(
+            "message_stop",
+            &obj(vec![mem("type", str_val("message_stop"))]),
+        ));
+        out
+    }
+
+    /// Emit an Anthropic error event.
+    pub fn fail(&mut self, message: &str) -> Vec<String> {
+        if self.finished {
+            return Vec::new();
+        }
+        self.finished = true;
+        let lower = message.to_lowercase().replace('\u{17f}', "s");
+        let err_type =
+            if lower.contains("overload") || lower.contains("busy") || lower.contains("capacity") {
+                "overloaded_error"
+            } else {
+                "api_error"
+            };
+        let mut out = self.start_with_id(&Value::Undefined);
+        out.push(sse_event_frame(
+            "error",
+            &obj(vec![
+                mem("type", str_val("error")),
+                mem(
+                    "error",
+                    obj(vec![
+                        mem("type", str_val(err_type)),
+                        mem("message", str_val(message)),
+                    ]),
+                ),
+            ]),
+        ));
+        out
+    }
+
+    /// Last usage counts seen; `ok` is false until a chunk carried
+    /// numeric usage.
+    #[must_use]
+    pub fn usage(&self) -> (i64, i64, bool) {
+        (self.input_tokens, self.output_tokens, self.saw_usage)
+    }
+
+    /// The Anthropic `stop_reason`: final after `finish`, mapped
+    /// value seen so far before it, or `""` if none arrived.
+    #[must_use]
+    pub fn finish_reason(&self) -> &str {
+        if self.final_stop.is_empty() {
+            &self.stop_reason
+        } else {
+            &self.final_stop
+        }
+    }
+
+    fn ensure_open(&mut self, kind: &'static str, block: Value) -> Vec<String> {
+        if self.open.as_ref().is_some_and(|b| b.kind == kind) {
+            return Vec::new();
+        }
+        let mut out = self.close_open();
+        self.open = Some(AnthBlock {
+            kind,
+            index: self.next_index,
+            tool_index: 0,
+        });
+        self.next_index += 1;
+        let index = self.open.as_ref().map_or(0, |b| b.index);
+        out.push(sse_event_frame(
+            "content_block_start",
+            &obj(vec![
+                mem("type", str_val("content_block_start")),
+                mem("index", Value::from(index)),
+                mem("content_block", block),
+            ]),
+        ));
+        out
+    }
+
+    fn close_open(&mut self) -> Vec<String> {
+        let Some(open) = self.open.take() else {
+            return Vec::new();
+        };
+        vec![sse_event_frame(
+            "content_block_stop",
+            &obj(vec![
+                mem("type", str_val("content_block_stop")),
+                mem("index", Value::from(open.index)),
+            ]),
+        )]
+    }
+
+    fn delta_frame(&self, delta: Value) -> String {
+        // Callers always hold an open block here, as in the original
+        // (which would dereference nil otherwise).
+        let index = self.open.as_ref().map_or(0, |b| b.index);
+        sse_event_frame(
+            "content_block_delta",
+            &obj(vec![
+                mem("type", str_val("content_block_delta")),
+                mem("index", Value::from(index)),
+                mem("delta", delta),
+            ]),
+        )
+    }
+}
+
+fn tool_id_or(id: &Value, tool_index: i64) -> Value {
+    if truthy(id) {
+        id.clone()
+    } else {
+        str_val(&format!("toolu_{tool_index}_{}", now_base36()))
+    }
+}
+
+// ---------- Responses stream encoder ----------
+
+struct RespStreamCall {
+    item_id: String,
+    call_id: String,
+    name: String,
+    args: String,
+    output_index: i64,
+    dropped: bool,
+    has_translate: bool,
+    bridged: bool,
+}
+
+struct RespStreamItem {
+    output_index: i64,
+    item: Value,
+}
+
+struct RespTextItem {
+    id: String,
+    output_index: i64,
+    text: String,
+    closed: bool,
+}
+
+/// Translates `OpenAI` chat stream chunks into Responses SSE events
+/// (`response.created`/`in_progress`, output-item/content-part
+/// lifecycle, reasoning summary, function-call arguments,
+/// `response.completed`).
+pub struct ResponsesEncoder {
+    model: String,
+    tools: Option<CallerTools>,
+    started: bool,
+    finished: bool,
+    response_id: String,
+    next_index: i64,
+    message: Option<RespTextItem>,
+    reasoning: Option<RespTextItem>,
+    calls: HashMap<i64, RespStreamCall>,
+    call_order: Vec<i64>,
+    items: Vec<RespStreamItem>,
+    input_tokens: i64,
+    output_tokens: i64,
+    saw_usage: bool,
+    raw_finish: String,
+}
+
+impl ResponsesEncoder {
+    #[must_use]
+    pub fn new(model: &str, tools: Option<CallerTools>) -> Self {
+        let seq = next_resp_seq();
+        Self {
+            model: model.to_string(),
+            tools,
+            started: false,
+            finished: false,
+            response_id: format!("resp_{}{}", now_base36(), base36_of(seq)),
+            next_index: 0,
+            message: None,
+            reasoning: None,
+            calls: HashMap::new(),
+            call_order: Vec::new(),
+            items: Vec::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+            saw_usage: false,
+            raw_finish: String::new(),
+        }
+    }
+
+    /// Emit `response.created` + `response.in_progress`. `push` and
+    /// `finish` call it implicitly.
+    pub fn start(&mut self) -> Vec<String> {
+        let model = self.model.clone();
+        self.open(&model)
+    }
+
+    fn open(&mut self, model: &str) -> Vec<String> {
+        if self.started {
+            return Vec::new();
+        }
+        self.started = true;
+        let created = obj(vec![mem(
+            "response",
+            obj(vec![
+                mem("id", str_val(&self.response_id)),
+                mem("object", str_val("response")),
+                mem("created_at", Value::from(now_milli() / 1000)),
+                mem("status", str_val("in_progress")),
+                mem("model", str_val(model)),
+                mem("output", Value::Array(Vec::new())),
+                mem("usage", Value::Null),
+            ]),
+        )]);
+        vec![
+            responses_event_frame("response.created", &created),
+            responses_event_frame("response.in_progress", &created),
+        ]
+    }
+
+    /// Translate one `chat.completion.chunk` into Responses SSE
+    /// frames.
+    #[allow(clippy::too_many_lines)] // one recorded stream pass
+    pub fn push(&mut self, chunk: &Value) -> Vec<String> {
+        if self.finished {
+            return Vec::new();
+        }
+        let mut out = self.start();
+        apply_usage(
+            chunk,
+            &mut self.input_tokens,
+            &mut self.output_tokens,
+            &mut self.saw_usage,
+        );
+        let Some(choice) = first_choice(chunk) else {
+            return out;
+        };
+        let delta = choice_delta(&choice);
+        if let Some(s) = as_str(&get(&choice, "finish_reason"))
+            && !s.is_empty()
+        {
+            self.raw_finish = s.to_string();
+        }
+
+        let reasoning_delta = format!(
+            "{}{}",
+            str_or(&get(&delta, "reasoning"), ""),
+            str_or(&get(&delta, "reasoning_content"), "")
+        );
+        if !reasoning_delta.is_empty() {
+            if self.reasoning.as_ref().is_some_and(|r| r.closed) {
+                self.reasoning = None;
+            }
+            if self.reasoning.is_none() {
+                let item = RespTextItem {
+                    id: format!("rs_{}", base36_rand(10)),
+                    output_index: self.next_index,
+                    text: String::new(),
+                    closed: false,
+                };
+                self.next_index += 1;
+                out.push(responses_event_frame(
+                    "response.output_item.added",
+                    &obj(vec![
+                        mem("output_index", Value::from(item.output_index)),
+                        mem(
+                            "item",
+                            obj(vec![
+                                mem("id", str_val(&item.id)),
+                                mem("type", str_val("reasoning")),
+                                mem("summary", Value::Array(Vec::new())),
+                            ]),
+                        ),
+                    ]),
+                ));
+                out.push(responses_event_frame(
+                    "response.reasoning_summary_part.added",
+                    &obj(vec![
+                        mem("item_id", str_val(&item.id)),
+                        mem("output_index", Value::from(item.output_index)),
+                        mem("summary_index", Value::from(0_i64)),
+                        mem(
+                            "part",
+                            obj(vec![
+                                mem("type", str_val("summary_text")),
+                                mem("text", str_val("")),
+                            ]),
+                        ),
+                    ]),
+                ));
+                self.reasoning = Some(item);
+            }
+            let (id, output_index) = self
+                .reasoning
+                .as_ref()
+                .map_or_else(|| (String::new(), 0), |r| (r.id.clone(), r.output_index));
+            if let Some(r) = &mut self.reasoning {
+                r.text.push_str(&reasoning_delta);
+            }
+            out.push(responses_event_frame(
+                "response.reasoning_summary_text.delta",
+                &obj(vec![
+                    mem("item_id", str_val(&id)),
+                    mem("output_index", Value::from(output_index)),
+                    mem("summary_index", Value::from(0_i64)),
+                    mem("delta", str_val(&reasoning_delta)),
+                ]),
+            ));
+        }
+
+        if let Some(s) = as_str(&get(&delta, "content"))
+            && !s.is_empty()
+        {
+            let s = s.to_string();
+            out.extend(self.close_reasoning());
+            out.extend(self.append_text(&s));
+        }
+
+        let tcs = get(&delta, "tool_calls");
+        if is_arr(&tcs) {
+            for tc in items(&tcs) {
+                let index = if is_num(&get(&tc, "index")) {
+                    int_num(&get(&tc, "index"))
+                } else {
+                    0
+                };
+                if !self.calls.contains_key(&index) {
+                    let Some(name) =
+                        as_str(&get(&get(&tc, "function"), "name")).map(str::to_string)
+                    else {
+                        continue;
+                    };
+                    out.extend(self.close_reasoning());
+                    out.extend(self.close_message());
+                    let dropped = self.tools.as_ref().is_some_and(|t| !t.has(&name));
+                    let mut call_id = format!("call_{}", base36_rand(10));
+                    if let Some(s) = as_str(&get(&tc, "id"))
+                        && !s.is_empty()
+                    {
+                        call_id = s.to_string();
+                    }
+                    let has_translate =
+                        dropped && self.tools.as_ref().is_some_and(|t| t.has_bridge(&name));
+                    let mut call = RespStreamCall {
+                        item_id: format!("fc_{}", base36_rand(10)),
+                        call_id,
+                        name: name.clone(),
+                        args: String::new(),
+                        output_index: -1,
+                        dropped,
+                        has_translate,
+                        bridged: false,
+                    };
+                    if !dropped {
+                        call.output_index = self.next_index;
+                        self.next_index += 1;
+                    }
+                    let added = (!dropped).then(|| {
+                        responses_event_frame(
+                            "response.output_item.added",
+                            &obj(vec![
+                                mem("output_index", Value::from(call.output_index)),
+                                mem(
+                                    "item",
+                                    obj(vec![
+                                        mem("id", str_val(&call.item_id)),
+                                        mem("type", str_val("function_call")),
+                                        mem("status", str_val("in_progress")),
+                                        mem("call_id", str_val(&call.call_id)),
+                                        mem("name", str_val(&name)),
+                                        mem("arguments", str_val("")),
+                                    ]),
+                                ),
+                            ]),
+                        )
+                    });
+                    self.calls.insert(index, call);
+                    self.call_order.push(index);
+                    if let Some(frame) = added {
+                        out.push(frame);
+                    }
+                }
+                if let Some(arg_delta) = as_str(&get(&get(&tc, "function"), "arguments"))
+                    && !arg_delta.is_empty()
+                {
+                    let arg_delta = arg_delta.to_string();
+                    let mut frame = None;
+                    if let Some(call) = self.calls.get_mut(&index) {
+                        call.args.push_str(&arg_delta);
+                        if !call.dropped {
+                            frame = Some(responses_event_frame(
+                                "response.function_call_arguments.delta",
+                                &obj(vec![
+                                    mem("item_id", str_val(&call.item_id)),
+                                    mem("output_index", Value::from(call.output_index)),
+                                    mem("delta", str_val(&arg_delta)),
+                                ]),
+                            ));
+                        }
+                    }
+                    if let Some(frame) = frame {
+                        out.push(frame);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Bridge held-back calls, close open items and emit
+    /// `response.completed`. Idempotent.
+    #[allow(clippy::too_many_lines)] // one recorded stream pass
+    pub fn finish(&mut self) -> Vec<String> {
+        if self.finished {
+            return Vec::new();
+        }
+        self.finished = true;
+        let model = self.model_or_unknown().to_string();
+        let mut out = self.open(&model);
+        for index in self.call_order.clone() {
+            let Some(call) = self.calls.get(&index) else {
+                continue;
+            };
+            if !call.dropped {
+                continue;
+            }
+            let mut translated: Option<TranslatedCall> = None;
+            if call.has_translate
+                && let Some(tools) = &self.tools
+            {
+                translated = tools.bridge(&call.name, &call.args, &call.call_id);
+            }
+            if translated.is_none() && self.tools.as_ref().is_some_and(CallerTools::any) {
+                let args = if call.args.is_empty() {
+                    "{}".to_string()
+                } else {
+                    call.args.clone()
+                };
+                translated = Some(TranslatedCall {
+                    name: call.name.clone(),
+                    arguments: args,
+                });
+            }
+            let Some(translated) = translated else {
+                continue;
+            };
+            if let Some(call) = self.calls.get_mut(&index) {
+                call.name = translated.name;
+                call.args = translated.arguments;
+                call.dropped = false;
+                call.bridged = true;
+            }
+        }
+        let visible: Vec<i64> = self
+            .call_order
+            .iter()
+            .copied()
+            .filter(|i| self.calls.get(i).is_some_and(|c| !c.dropped))
+            .collect();
+        if self.message.is_none() && visible.is_empty() {
+            // Reasoning-only reply folds into a message.
+            let fold = if self.calls.is_empty() {
+                self.reasoning
+                    .as_ref()
+                    .map_or_else(String::new, |r| r.text.clone())
+            } else {
+                String::new()
+            };
+            out.extend(self.close_reasoning());
+            out.extend(self.append_text(&fold));
+        }
+        out.extend(self.close_reasoning());
+        out.extend(self.close_message());
+        for index in &visible {
+            let Some(call) = self.calls.get(index) else {
+                continue;
+            };
+            if !call.bridged {
+                continue;
+            }
+            let output_index = self.next_index;
+            self.next_index += 1;
+            if let Some(call) = self.calls.get_mut(index) {
+                call.output_index = output_index;
+            }
+            let Some(call) = self.calls.get(index) else {
+                continue;
+            };
+            out.push(responses_event_frame(
+                "response.output_item.added",
+                &obj(vec![
+                    mem("output_index", Value::from(call.output_index)),
+                    mem(
+                        "item",
+                        obj(vec![
+                            mem("id", str_val(&call.item_id)),
+                            mem("type", str_val("function_call")),
+                            mem("status", str_val("in_progress")),
+                            mem("call_id", str_val(&call.call_id)),
+                            mem("name", str_val(&call.name)),
+                            mem("arguments", str_val("")),
+                        ]),
+                    ),
+                ]),
+            ));
+            out.push(responses_event_frame(
+                "response.function_call_arguments.delta",
+                &obj(vec![
+                    mem("item_id", str_val(&call.item_id)),
+                    mem("output_index", Value::from(call.output_index)),
+                    mem("delta", str_val(&call.args)),
+                ]),
+            ));
+        }
+        for index in &visible {
+            let Some(call) = self.calls.get(index) else {
+                continue;
+            };
+            let args = if call.args.is_empty() {
+                "{}".to_string()
+            } else {
+                call.args.clone()
+            };
+            out.push(responses_event_frame(
+                "response.function_call_arguments.done",
+                &obj(vec![
+                    mem("item_id", str_val(&call.item_id)),
+                    mem("output_index", Value::from(call.output_index)),
+                    mem("arguments", str_val(&args)),
+                ]),
+            ));
+            let item = obj(vec![
+                mem("id", str_val(&call.item_id)),
+                mem("type", str_val("function_call")),
+                mem("status", str_val("completed")),
+                mem("call_id", str_val(&call.call_id)),
+                mem("name", str_val(&call.name)),
+                mem("arguments", str_val(&args)),
+            ]);
+            let output_index = call.output_index;
+            self.items.push(RespStreamItem {
+                output_index,
+                item: item.clone(),
+            });
+            out.push(responses_event_frame(
+                "response.output_item.done",
+                &obj(vec![
+                    mem("output_index", Value::from(output_index)),
+                    mem("item", item),
+                ]),
+            ));
+        }
+        let mut sorted: Vec<&RespStreamItem> = self.items.iter().collect();
+        sorted.sort_by_key(|item| item.output_index);
+        let output: Vec<Value> = sorted.iter().map(|item| item.item.clone()).collect();
+        out.push(responses_event_frame(
+            "response.completed",
+            &obj(vec![mem(
+                "response",
+                obj(vec![
+                    mem("id", str_val(&self.response_id)),
+                    mem("object", str_val("response")),
+                    mem("created_at", Value::from(now_milli() / 1000)),
+                    mem("status", str_val("completed")),
+                    mem("model", str_val(&self.model)),
+                    mem("output", Value::Array(output)),
+                    mem("parallel_tool_calls", Value::Bool(true)),
+                    mem(
+                        "usage",
+                        obj(vec![
+                            mem("input_tokens", Value::from(self.input_tokens)),
+                            mem("output_tokens", Value::from(self.output_tokens)),
+                            mem(
+                                "total_tokens",
+                                Value::from(self.input_tokens.wrapping_add(self.output_tokens)),
+                            ),
+                        ]),
+                    ),
+                ]),
+            )]),
+        ));
+        out
+    }
+
+    /// Emit `response.failed`.
+    pub fn fail(&mut self, message: &str) -> Vec<String> {
+        if self.finished {
+            return Vec::new();
+        }
+        self.finished = true;
+        let model = self.model_or_unknown().to_string();
+        let mut out = self.open(&model);
+        out.push(responses_event_frame(
+            "response.failed",
+            &obj(vec![mem(
+                "response",
+                obj(vec![
+                    mem("id", str_val(&self.response_id)),
+                    mem("object", str_val("response")),
+                    mem("created_at", Value::from(now_milli() / 1000)),
+                    mem("status", str_val("failed")),
+                    mem("model", str_val(&self.model)),
+                    mem("output", Value::Array(Vec::new())),
+                    mem(
+                        "error",
+                        obj(vec![
+                            mem("code", str_val("server_error")),
+                            mem("message", str_val(message)),
+                        ]),
+                    ),
+                    mem("usage", Value::Null),
+                ]),
+            )]),
+        ));
+        out
+    }
+
+    /// Last usage counts seen; `ok` is false until numeric usage.
+    #[must_use]
+    pub fn usage(&self) -> (i64, i64, bool) {
+        (self.input_tokens, self.output_tokens, self.saw_usage)
+    }
+
+    /// The raw chat `finish_reason` seen; after `finish`, when none
+    /// arrived, `"tool_calls"` if a visible call was emitted and
+    /// `"stop"` otherwise. Before `finish` with none seen, `""`.
+    #[must_use]
+    pub fn finish_reason(&self) -> String {
+        if !self.raw_finish.is_empty() {
+            return self.raw_finish.clone();
+        }
+        if !self.finished {
+            return String::new();
+        }
+        if self.calls.values().any(|c| !c.dropped) {
+            "tool_calls".to_string()
+        } else {
+            "stop".to_string()
+        }
+    }
+
+    fn model_or_unknown(&self) -> &str {
+        if self.model.is_empty() {
+            "unknown"
+        } else {
+            &self.model
+        }
+    }
+
+    fn append_text(&mut self, text: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.message.as_ref().is_some_and(|m| m.closed) {
+            if text.is_empty() {
+                return out;
+            }
+            self.message = None;
+        }
+        if self.message.is_none() {
+            let item = RespTextItem {
+                id: format!("msg_{}", base36_rand(10)),
+                output_index: self.next_index,
+                text: String::new(),
+                closed: false,
+            };
+            self.next_index += 1;
+            out.push(responses_event_frame(
+                "response.output_item.added",
+                &obj(vec![
+                    mem("output_index", Value::from(item.output_index)),
+                    mem(
+                        "item",
+                        obj(vec![
+                            mem("id", str_val(&item.id)),
+                            mem("type", str_val("message")),
+                            mem("status", str_val("in_progress")),
+                            mem("role", str_val("assistant")),
+                            mem("content", Value::Array(Vec::new())),
+                        ]),
+                    ),
+                ]),
+            ));
+            out.push(responses_event_frame(
+                "response.content_part.added",
+                &obj(vec![
+                    mem("output_index", Value::from(item.output_index)),
+                    mem("content_index", Value::from(0_i64)),
+                    mem("item_id", str_val(&item.id)),
+                    mem(
+                        "part",
+                        obj(vec![
+                            mem("type", str_val("output_text")),
+                            mem("text", str_val("")),
+                            mem("annotations", Value::Array(Vec::new())),
+                        ]),
+                    ),
+                ]),
+            ));
+            self.message = Some(item);
+        }
+        if !text.is_empty() {
+            let (id, output_index) = self
+                .message
+                .as_ref()
+                .map_or_else(|| (String::new(), 0), |m| (m.id.clone(), m.output_index));
+            if let Some(m) = &mut self.message {
+                m.text.push_str(text);
+            }
+            out.push(responses_event_frame(
+                "response.output_text.delta",
+                &obj(vec![
+                    mem("item_id", str_val(&id)),
+                    mem("output_index", Value::from(output_index)),
+                    mem("content_index", Value::from(0_i64)),
+                    mem("delta", str_val(text)),
+                ]),
+            ));
+        }
+        out
+    }
+
+    fn close_message(&mut self) -> Vec<String> {
+        let Some(m) = &mut self.message else {
+            return Vec::new();
+        };
+        if m.closed {
+            return Vec::new();
+        }
+        m.closed = true;
+        let (id, output_index, text) = (m.id.clone(), m.output_index, m.text.clone());
+        let part = obj(vec![
+            mem("type", str_val("output_text")),
+            mem("text", str_val(&text)),
+            mem("annotations", Value::Array(Vec::new())),
+        ]);
+        let item = obj(vec![
+            mem("id", str_val(&id)),
+            mem("type", str_val("message")),
+            mem("status", str_val("completed")),
+            mem("role", str_val("assistant")),
+            mem("content", Value::Array(vec![part.clone()])),
+        ]);
+        self.items.push(RespStreamItem {
+            output_index,
+            item: item.clone(),
+        });
+        vec![
+            responses_event_frame(
+                "response.output_text.done",
+                &obj(vec![
+                    mem("item_id", str_val(&id)),
+                    mem("output_index", Value::from(output_index)),
+                    mem("content_index", Value::from(0_i64)),
+                    mem("text", str_val(&text)),
+                ]),
+            ),
+            responses_event_frame(
+                "response.content_part.done",
+                &obj(vec![
+                    mem("output_index", Value::from(output_index)),
+                    mem("content_index", Value::from(0_i64)),
+                    mem("item_id", str_val(&id)),
+                    mem("part", part),
+                ]),
+            ),
+            responses_event_frame(
+                "response.output_item.done",
+                &obj(vec![
+                    mem("output_index", Value::from(output_index)),
+                    mem("item", item),
+                ]),
+            ),
+        ]
+    }
+
+    fn close_reasoning(&mut self) -> Vec<String> {
+        let Some(r) = &mut self.reasoning else {
+            return Vec::new();
+        };
+        if r.closed {
+            return Vec::new();
+        }
+        r.closed = true;
+        let (id, output_index, text) = (r.id.clone(), r.output_index, r.text.clone());
+        let part = obj(vec![
+            mem("type", str_val("summary_text")),
+            mem("text", str_val(&text)),
+        ]);
+        let item = obj(vec![
+            mem("id", str_val(&id)),
+            mem("type", str_val("reasoning")),
+            mem("summary", Value::Array(vec![part.clone()])),
+        ]);
+        self.items.push(RespStreamItem {
+            output_index,
+            item: item.clone(),
+        });
+        vec![
+            responses_event_frame(
+                "response.reasoning_summary_text.done",
+                &obj(vec![
+                    mem("item_id", str_val(&id)),
+                    mem("output_index", Value::from(output_index)),
+                    mem("summary_index", Value::from(0_i64)),
+                    mem("text", str_val(&text)),
+                ]),
+            ),
+            responses_event_frame(
+                "response.reasoning_summary_part.done",
+                &obj(vec![
+                    mem("output_index", Value::from(output_index)),
+                    mem("summary_index", Value::from(0_i64)),
+                    mem("item_id", str_val(&id)),
+                    mem("part", part),
+                ]),
+            ),
+            responses_event_frame(
+                "response.output_item.done",
+                &obj(vec![
+                    mem("output_index", Value::from(output_index)),
+                    mem("item", item),
+                ]),
+            ),
+        ]
+    }
+}
+
+// ---------- Responses -> chat stream decoder ----------
+
+/// Translates upstream Responses SSE frames into `OpenAI`
+/// `chat.completion.chunk` values. The terminal `[DONE]` marker has
+/// no value representation and is not returned; `finish` emits the
+/// closing chunk if the upstream hung up before
+/// `response.completed`/`incomplete`.
+pub struct ChatStreamDecoder {
+    model: String,
+    id: String,
+    created: i64,
+    role_sent: bool,
+    saw_tool: bool,
+    closed: bool,
+    tool_index: HashMap<String, i64>,
+    args_sent: HashMap<String, bool>,
+}
+
+impl ChatStreamDecoder {
+    #[must_use]
+    pub fn new(model: &str) -> Self {
+        Self {
+            model: model.to_string(),
+            id: format!("chatcmpl_{}", base36_rand(10)),
+            created: now_milli() / 1000,
+            role_sent: false,
+            saw_tool: false,
+            closed: false,
+            tool_index: HashMap::new(),
+            args_sent: HashMap::new(),
+        }
+    }
+
+    /// Decode one SSE frame (a bare data payload or several frames
+    /// at once also work) into zero or more chat chunks.
+    pub fn push(&mut self, frame: &str) -> Vec<Value> {
+        let mut out = Vec::new();
+        for payload in frame_payloads(frame) {
+            if payload.is_empty() || payload == "[DONE]" {
+                continue;
+            }
+            let Some(event) = parse_json(&payload) else {
+                continue; // a malformed frame is not worth killing the stream
+            };
+            out.extend(self.handle(&event));
+        }
+        out
+    }
+
+    /// Close the chat stream if no terminal event arrived.
+    pub fn finish(&mut self) -> Vec<Value> {
+        if self.closed {
+            return Vec::new();
+        }
+        self.closed = true;
+        let finish = if self.saw_tool { "tool_calls" } else { "stop" };
+        vec![self.chunk(obj(Vec::new()), str_val(finish))]
+    }
+
+    fn chunk(&self, delta: Value, finish: Value) -> Value {
+        obj(vec![
+            mem("id", str_val(&self.id)),
+            mem("object", str_val("chat.completion.chunk")),
+            mem("created", Value::from(self.created)),
+            mem("model", str_val(&self.model)),
+            mem(
+                "choices",
+                Value::Array(vec![obj(vec![
+                    mem("index", Value::from(0_i64)),
+                    mem("delta", delta),
+                    mem("finish_reason", finish),
+                ])]),
+            ),
+        ])
+    }
+
+    fn with_role(&mut self, delta: Value) -> Value {
+        if self.role_sent {
+            return delta;
+        }
+        self.role_sent = true;
+        let mut out = vec![mem("role", str_val("assistant"))];
+        for (k, v) in members(&delta) {
+            if k != "role" {
+                out.push((k, v));
+            }
+        }
+        obj(out)
+    }
+
+    fn handle(&mut self, event: &Value) -> Vec<Value> {
+        match str_or(&get(event, "type"), "") {
+            "response.output_text.delta" => {
+                if let Some(s) = as_str(&get(event, "delta"))
+                    && !s.is_empty()
+                {
+                    let delta = self.with_role(obj(vec![mem("content", str_val(s))]));
+                    return vec![self.chunk(delta, Value::Null)];
+                }
+                Vec::new()
+            }
+            "response.output_item.added" => {
+                let item = get(event, "item");
+                if str_or(&get(&item, "type"), "") != "function_call" {
+                    return Vec::new();
+                }
+                let index = i64::try_from(self.tool_index.len()).unwrap_or(i64::MAX);
+                let key = output_index_key(event);
+                self.tool_index.insert(key.clone(), index);
+                self.saw_tool = true;
+                let upfront = str_or(&get(&item, "arguments"), "").to_string();
+                if !upfront.is_empty() {
+                    self.args_sent.insert(key, true);
+                }
+                let id = coalesce(
+                    coalesce(get(&item, "call_id"), get(&item, "id")),
+                    str_val(&format!("call_{}", base36_rand(10))),
+                );
+                let delta = obj(vec![mem(
+                    "tool_calls",
+                    Value::Array(vec![obj(vec![
+                        mem("index", Value::from(index)),
+                        mem("id", id),
+                        mem("type", str_val("function")),
+                        mem(
+                            "function",
+                            obj(vec![
+                                mem("name", coalesce(get(&item, "name"), str_val("tool"))),
+                                mem("arguments", str_val(&upfront)),
+                            ]),
+                        ),
+                    ])]),
+                )]);
+                let delta = self.with_role(delta);
+                vec![self.chunk(delta, Value::Null)]
+            }
+            "response.function_call_arguments.delta" => {
+                let key = output_index_key(event);
+                let Some(&index) = self.tool_index.get(&key) else {
+                    return Vec::new();
+                };
+                let Some(delta) = as_str(&get(event, "delta")).map(str::to_string) else {
+                    return Vec::new();
+                };
+                self.args_sent.insert(key, true);
+                vec![self.tool_args_chunk(index, &delta)]
+            }
+            "response.function_call_arguments.done" | "response.output_item.done" => {
+                let key = output_index_key(event);
+                let Some(&index) = self.tool_index.get(&key) else {
+                    return Vec::new();
+                };
+                if self.args_sent.get(&key).copied().unwrap_or(false) {
+                    return Vec::new();
+                }
+                let mut whole = str_or(&get(event, "arguments"), "").to_string();
+                if whole.is_empty() && as_str(&get(event, "arguments")).is_none() {
+                    whole = str_or(&get(&get(event, "item"), "arguments"), "").to_string();
+                }
+                if whole.is_empty() {
+                    return Vec::new();
+                }
+                self.args_sent.insert(key, true);
+                vec![self.tool_args_chunk(index, &whole)]
+            }
+            "response.completed" | "response.incomplete" => {
+                if self.closed {
+                    return Vec::new();
+                }
+                self.closed = true;
+                let finish = if self.saw_tool {
+                    "tool_calls"
+                } else if str_or(&get(event, "type"), "") == "response.incomplete" {
+                    "length"
+                } else {
+                    "stop"
+                };
+                let mut final_chunk = self.chunk(obj(Vec::new()), str_val(finish));
+                let usage = get(&get(event, "response"), "usage");
+                if truthy(&usage) {
+                    final_chunk = with(&final_chunk, "usage", chat_usage(&usage));
+                }
+                vec![final_chunk]
+            }
+            // response.created / in_progress / content_part.* /
+            // reasoning / ping carry nothing chat expresses.
+            _ => Vec::new(),
+        }
+    }
+
+    fn tool_args_chunk(&self, index: i64, args: &str) -> Value {
+        self.chunk(
+            obj(vec![mem(
+                "tool_calls",
+                Value::Array(vec![obj(vec![
+                    mem("index", Value::from(index)),
+                    mem("function", obj(vec![mem("arguments", str_val(args))])),
+                ])]),
+            )]),
+            Value::Null,
+        )
+    }
+}
+
+fn output_index_key(event: &Value) -> String {
+    let oi = get(event, "output_index");
+    if is_undef(&oi) {
+        "undefined".to_string()
+    } else {
+        js_stringify(&oi)
+    }
+}
+
+/// Responses usage `{input_tokens, output_tokens, ...}` -> chat
+/// usage `{prompt_tokens, completion_tokens, ...}`.
+fn chat_usage(usage: &Value) -> Value {
+    let in_tok = coalesce(get(usage, "input_tokens"), Value::from(0_i64));
+    let out_tok = coalesce(get(usage, "output_tokens"), Value::from(0_i64));
+    let mut total = get(usage, "total_tokens");
+    if crate::responses::nullish(&total) {
+        let sum = num_val(&in_tok) + num_val(&out_tok);
+        #[allow(clippy::float_cmp)] // exact trunc check, as the original
+        let integral = sum == sum.trunc();
+        total = if integral {
+            Value::from(go_int64(sum))
+        } else {
+            Value::float_js(sum)
+        };
+    }
+    let mut out = obj(vec![
+        mem("prompt_tokens", in_tok),
+        mem("completion_tokens", out_tok),
+        mem("total_tokens", total),
+    ]);
+    let cached = coalesce(
+        get(&get(usage, "input_tokens_details"), "cached_tokens"),
+        get(&get(usage, "prompt_tokens_details"), "cached_tokens"),
+    );
+    if is_num(&cached) {
+        out = with(
+            &out,
+            "prompt_tokens_details",
+            obj(vec![mem("cached_tokens", cached)]),
+        );
+    }
+    out
+}
+
+// ---------- chat tool-call filter ----------
+
+/// Go `encoding/json` map shape: objects dedupe last-wins, numbers
+/// are `float64`. `None` where `json.Unmarshal` into
+/// `map[string]any` would error (including an overflowing number
+/// literal anywhere in the payload).
+fn go_any(value: &Value) -> Option<Value> {
+    match value {
+        Value::Null | Value::Bool(_) | Value::String(_) => Some(value.clone()),
+        Value::Undefined => Some(Value::Null),
+        Value::Number(literal) => {
+            let f: f64 = literal.parse().ok()?;
+            if !f.is_finite() {
+                return None;
+            }
+            Some(Value::Number(format_go_float(f)))
+        }
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(go_any(item)?);
+            }
+            Some(Value::Array(out))
+        }
+        Value::Object(members) => {
+            let mut out: Vec<(String, Value)> = Vec::new();
+            for (k, v) in members {
+                let v = go_any(v)?;
+                if let Some(slot) = out.iter_mut().find(|(key, _)| key == k) {
+                    slot.1 = v;
+                } else {
+                    out.push((k.clone(), v));
+                }
+            }
+            Some(Value::Object(out))
+        }
+    }
+}
+
+/// Go `encoding/json.Marshal` of a `map[string]any` value: keys
+/// sorted, HTML escaping (`<`, `>`, `&`, U+2028/U+2029), `float64`
+/// number formatting.
+fn go_json_marshal(value: &Value) -> String {
+    let mut out = String::new();
+    go_json_write(value, &mut out);
+    out
+}
+
+fn go_json_write(value: &Value, out: &mut String) {
+    match value {
+        Value::Null | Value::Undefined => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        // Numbers here are already Go-formatted literals (go_any /
+        // indexValue / envelope fallbacks).
+        Value::Number(literal) => out.push_str(literal),
+        Value::String(s) => go_json_string(s, out),
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                go_json_write(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(members) => {
+            let mut sorted: Vec<&(String, Value)> = members.iter().collect();
+            sorted.sort_by(|a, b| a.0.cmp(&b.0));
+            out.push('{');
+            for (i, (k, v)) in sorted.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                go_json_string(k, out);
+                out.push(':');
+                go_json_write(v, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn go_json_string(s: &str, out: &mut String) {
+    use std::fmt::Write as _;
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ChatCallIndex {
+    bits: u64,
+    present: bool,
+}
+
+impl ChatCallIndex {
+    fn absent() -> Self {
+        Self {
+            bits: 0,
+            present: false,
+        }
+    }
+    fn of(value: f64) -> Self {
+        // Go float map keys: +0 and -0 are the same key.
+        let value = if value == 0.0 { 0.0 } else { value };
+        Self {
+            bits: value.to_bits(),
+            present: true,
+        }
+    }
+    fn value(self) -> f64 {
+        f64::from_bits(self.bits)
+    }
+}
+
+struct BridgedChatCall {
+    id: Option<String>,
+    name: String,
+    args: String,
+    rename: bool,
+}
+
+/// Filters a raw chat SSE stream: tool calls the caller never
+/// declared are buffered and bridged onto the caller's own tools
+/// when possible, dropped when the caller declared no tools, and
+/// forwarded as-is otherwise. A `finish_reason` of `"tool_calls"`
+/// with nothing forwarded becomes `"stop"`.
+pub struct ChatToolCallFilter {
+    tools: Option<CallerTools>,
+    verdict: HashMap<ChatCallIndex, bool>,
+    bridged: HashMap<ChatCallIndex, BridgedChatCall>,
+    order: Vec<ChatCallIndex>,
+    forwarded: bool,
+    envelope: Vec<(String, Value)>,
+}
+
+impl ChatToolCallFilter {
+    #[must_use]
+    pub fn new(tools: Option<CallerTools>) -> Self {
+        Self {
+            tools,
+            verdict: HashMap::new(),
+            bridged: HashMap::new(),
+            order: Vec::new(),
+            forwarded: false,
+            envelope: Vec::new(),
+        }
+    }
+
+    fn envelope_field(&self, key: &str, fallback: Value) -> Value {
+        match self.envelope.iter().find(|(k, _)| k == key) {
+            Some((_, v)) if *v != Value::Null => v.clone(),
+            _ => fallback,
+        }
+    }
+
+    fn flush_bridged(&mut self) -> String {
+        if self.order.is_empty() {
+            return String::new();
+        }
+        let mut tool_calls: Vec<Value> = Vec::new();
+        for index in self.order.clone() {
+            let Some(b) = self.bridged.get(&index) else {
+                continue;
+            };
+            let id = if let Some(id) = &b.id {
+                id.clone()
+            } else {
+                let label = if index.present {
+                    go_int64(index.value()).to_string()
+                } else {
+                    "undefined".to_string()
+                };
+                format!("call_{label}_{}", now_base36())
+            };
+            let args = b.args.clone();
+            let call = self.tools.as_ref().and_then(|tools| {
+                if b.rename {
+                    tools.own_args(&b.name, &args)
+                } else {
+                    tools.bridge(&b.name, &args, &id)
+                }
+            });
+            let (name, arguments) = match call {
+                Some(call) => (call.name, call.arguments),
+                None => (
+                    b.name.clone(),
+                    if args.is_empty() {
+                        "{}".to_string()
+                    } else {
+                        args
+                    },
+                ),
+            };
+            let mut entry = vec![
+                mem("id", str_val(&id)),
+                mem("type", str_val("function")),
+                mem(
+                    "function",
+                    obj(vec![
+                        mem("name", str_val(&name)),
+                        mem("arguments", str_val(&arguments)),
+                    ]),
+                ),
+            ];
+            if index.present {
+                entry.push(mem("index", index_value(index.value())));
+            }
+            tool_calls.push(obj(entry));
+        }
+        self.bridged.clear();
+        self.order.clear();
+        self.forwarded = true;
+        let payload = obj(vec![
+            mem("id", self.envelope_field("id", str_val("chatcmpl-bridge"))),
+            mem("object", str_val("chat.completion.chunk")),
+            mem(
+                "created",
+                self.envelope_field("created", Value::from(now_milli() / 1000)),
+            ),
+            mem("model", self.envelope_field("model", str_val(""))),
+            mem(
+                "choices",
+                Value::Array(vec![obj(vec![
+                    mem("index", Value::from(0_i64)),
+                    mem(
+                        "delta",
+                        obj(vec![mem("tool_calls", Value::Array(tool_calls))]),
+                    ),
+                    mem("finish_reason", Value::Null),
+                ])]),
+            ),
+        ]);
+        format!("data: {}\n\n", go_json_marshal(&payload))
+    }
+
+    /// Emit any buffered bridged calls at end of stream.
+    /// `rewrite_frame` already flushes on `[DONE]` and on a
+    /// finish-reason frame, so this is usually empty.
+    pub fn flush(&mut self) -> String {
+        self.flush_bridged()
+    }
+
+    /// Filter one SSE frame (with or without its trailing blank
+    /// line). Unchanged frames come back byte-identical; a flushed
+    /// bridged call may prefix the returned frame.
+    #[allow(clippy::too_many_lines)] // one recorded filter pass
+    pub fn rewrite_frame(&mut self, frame: &str) -> String {
+        let line = frame.trim_start_matches([' ', '\t', '\r', '\n']);
+        let Some(rest) = line.strip_prefix("data:") else {
+            return frame.to_string();
+        };
+        let payload = rest.trim_matches(|c: char| c.is_whitespace());
+        if payload == "[DONE]" {
+            return format!("{}{frame}", self.flush_bridged());
+        }
+        if payload.is_empty() {
+            return frame.to_string();
+        }
+        // Fast path: a plain content/reasoning delta needs no
+        // filtering; only tool_calls and finish frames can change.
+        if !payload.contains("\"tool_calls\"")
+            && !payload.contains("\"finish_reason\":\"")
+            && !payload.contains("\"finish_reason\": \"")
+        {
+            return frame.to_string();
+        }
+        let Some(parsed) = parse_json(payload) else {
+            return frame.to_string();
+        };
+        let Some(mut root) = go_any(&parsed) else {
+            return frame.to_string();
+        };
+        if !is_obj(&root) || is_undef(&root) {
+            return frame.to_string();
+        }
+        if js_truthy_any(&get(&root, "id")) || js_truthy_any(&get(&root, "model")) {
+            self.envelope = vec![
+                mem("id", get(&root, "id")),
+                mem("model", get(&root, "model")),
+                mem("created", get(&root, "created")),
+            ];
+            // Missing members are nil in the Go map; get() yields
+            // undefined, which envelope_field must treat as absent.
+            for (_, v) in &mut self.envelope {
+                if is_undef(v) {
+                    *v = Value::Null;
+                }
+            }
+        }
+        let choices = get(&root, "choices");
+        if !is_arr(&choices) || items(&choices).is_empty() {
+            return frame.to_string();
+        }
+        let choice = items(&choices)[0].clone();
+        if !is_obj(&choice) || is_undef(&choice) {
+            return frame.to_string();
+        }
+        let mut changed = false;
+        let mut new_choice = choice.clone();
+
+        let delta = get(&choice, "delta");
+        if is_obj(&delta) && !is_undef(&delta) {
+            let calls = get(&delta, "tool_calls");
+            if is_arr(&calls) {
+                let calls = items(&calls);
+                let mut kept: Vec<Value> = Vec::new();
+                for raw in &calls {
+                    let tc = if is_obj(raw) && !is_undef(raw) {
+                        Some(raw.clone())
+                    } else {
+                        None
+                    };
+                    let mut index = ChatCallIndex::absent();
+                    let mut function: Option<Value> = None;
+                    if let Some(tc) = &tc {
+                        if let Some(n) = get(tc, "index").as_f64()
+                            && is_num(&get(tc, "index"))
+                        {
+                            index = ChatCallIndex::of(n);
+                        }
+                        let f = get(tc, "function");
+                        if is_obj(&f) && !is_undef(&f) {
+                            function = Some(f);
+                        }
+                    }
+                    if let Some(function) = &function
+                        && let Some(name) = as_str(&get(function, "name"))
+                    {
+                        let name = name.to_string();
+                        if !self.verdict.contains_key(&index) {
+                            let own = self.tools.as_ref().is_some_and(|t| t.has(&name));
+                            let rename = own
+                                && self
+                                    .tools
+                                    .as_ref()
+                                    .is_some_and(|t| t.rename_own_args(&name));
+                            self.verdict.insert(index, own && !rename);
+                            let has_translate = if rename {
+                                true
+                            } else if own {
+                                false
+                            } else {
+                                self.tools.as_ref().is_some_and(|t| t.has_bridge(&name))
+                            };
+                            if has_translate {
+                                let id = tc
+                                    .as_ref()
+                                    .and_then(|tc| as_str(&get(tc, "id")).map(str::to_string));
+                                self.bridged.insert(
+                                    index,
+                                    BridgedChatCall {
+                                        id,
+                                        name,
+                                        args: String::new(),
+                                        rename,
+                                    },
+                                );
+                                self.order.push(index);
+                            } else if !own && self.tools.as_ref().is_some_and(CallerTools::any) {
+                                self.verdict.insert(index, true);
+                            }
+                        }
+                    }
+                    if let Some(b) = self.bridged.get_mut(&index)
+                        && let Some(function) = &function
+                        && let Some(args) = as_str(&get(function, "arguments"))
+                    {
+                        b.args.push_str(args);
+                    }
+                    match self.verdict.get(&index) {
+                        None | Some(true) => kept.push(raw.clone()),
+                        Some(false) => {}
+                    }
+                }
+                if !kept.is_empty() {
+                    self.forwarded = true;
+                }
+                if kept.len() != calls.len() {
+                    changed = true;
+                    let mut new_delta = delta.clone();
+                    if kept.is_empty() {
+                        if let Value::Object(members) = &mut new_delta {
+                            members.retain(|(k, _)| k != "tool_calls");
+                        }
+                    } else {
+                        new_delta = with(&new_delta, "tool_calls", Value::Array(kept));
+                    }
+                    new_choice = with(&new_choice, "delta", new_delta);
+                }
+            }
+        }
+
+        let mut prefix = String::new();
+        let finish_reason = get(&choice, "finish_reason");
+        if js_truthy_any(&finish_reason) {
+            prefix = self.flush_bridged();
+            if !prefix.is_empty() && finish_reason != str_val("tool_calls") {
+                new_choice = with(&new_choice, "finish_reason", str_val("tool_calls"));
+                changed = true;
+            }
+        }
+        if get(&new_choice, "finish_reason") == str_val("tool_calls") && !self.forwarded {
+            new_choice = with(&new_choice, "finish_reason", str_val("stop"));
+            changed = true;
+        }
+        if !changed {
+            return format!("{prefix}{frame}");
+        }
+        let mut new_choices = items(&choices);
+        new_choices[0] = new_choice;
+        root = with(&root, "choices", Value::Array(new_choices));
+        format!("{prefix}data: {}\n\n", go_json_marshal(&root))
+    }
+}
+
+fn index_value(v: f64) -> Value {
+    let i = go_int64(v);
+    #[allow(clippy::cast_precision_loss, clippy::float_cmp)] // Go exact index check
+    if v == i as f64 {
+        Value::from(i)
+    } else {
+        Value::Number(format_go_float(v))
+    }
+}
+
+/// `jsTruthy` over a Go `any` value: arrays/objects are truthy,
+/// numbers are truthy when non-zero (an overflowing literal never
+/// reaches here — unmarshal rejects it).
+fn js_truthy_any(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::Undefined => false,
+        Value::Bool(b) => *b,
+        Value::String(s) => !s.is_empty(),
+        Value::Number(_) => num_val(value) != 0.0,
+        Value::Array(_) | Value::Object(_) => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chunk(delta: &str, finish: &str) -> Value {
+        Value::parse(&format!(
+            r#"{{"id":"chatcmpl-1","choices":[{{"delta":{delta},"finish_reason":{finish}}}]}}"#
+        ))
+        .expect("parse")
+    }
+
+    #[test]
+    fn anthropic_and_responses_encoders() {
+        let mut enc = AnthropicEncoder::new("m", None);
+        let mut frames = enc.start();
+        frames.extend(enc.push(&chunk(r#"{"content":"hi"}"#, "null")));
+        frames.extend(enc.push(&chunk("{}", "\"stop\"")));
+        frames.extend(enc.finish());
+        let joined = frames.concat();
+        assert!(joined.contains("message_start"), "{joined}");
+        assert!(joined.contains("text_delta"), "{joined}");
+        assert_eq!(enc.finish_reason(), "end_turn");
+
+        let mut enc = ResponsesEncoder::new("m", None);
+        let mut frames = enc.push(&chunk(r#"{"content":"hi"}"#, "null"));
+        frames.extend(enc.finish());
+        let joined = frames.concat();
+        assert!(joined.contains("response.created"), "{joined}");
+        assert!(joined.contains("response.completed"), "{joined}");
+        assert_eq!(enc.finish_reason(), "stop");
+    }
+
+    #[test]
+    fn decoder_and_filter_and_splitter() {
+        let mut dec = ChatStreamDecoder::new("m");
+        let chunks = dec.push(
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
+        );
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(dec.finish().len(), 1);
+        assert_eq!(frame_data("data: x\n\n").as_deref(), Some("x"));
+        assert_eq!(
+            read_sse_frames(&["data: a\r\n\r", "\ndata: b\n\npartial"]),
+            vec!["data: a\n\n", "data: b\n\n", "partial"]
+        );
+        let mut filter = ChatToolCallFilter::new(None);
+        let frame = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"shell\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n";
+        let out = filter.rewrite_frame(frame);
+        assert!(!out.contains("tool_calls\":[{"), "{out}");
+        assert!(out.contains("\"finish_reason\":\"stop\""), "{out}");
+    }
+}

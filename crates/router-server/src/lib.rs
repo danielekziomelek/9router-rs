@@ -1,10 +1,14 @@
 //! HTTP surface: OpenAI/Anthropic-compatible API plus management routes.
 //!
-//! The Zen and Kilo free lanes are live here: `/v1/models` (catalog fetch with
-//! seed fallback) and `/v1/chat/completions` (attempt build +
-//! executor rotation over the Bun-fingerprint client). Stream
-//! translation and the responses wire land with the translator unit;
-//! upstream bodies pass through as-is for now.
+//! The Zen and Kilo free lanes are live here: `/v1/models` (catalog
+//! fetch with seed fallback), `/v1/chat/completions` (attempt build
+//! and executor rotation over the Bun-fingerprint client,
+//! responses-wire replies decoded back to chat, streamed replies
+//! through the injected-tool-call filter) and `/v1/messages`
+//! (Anthropic request lowered to chat, reply raised back through
+//! the Anthropic translator/encoder). Upstream bodies are buffered
+//! whole, then translated on a blocking thread; the translation
+//! itself is the recorded translator sub-unit B behavior.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -52,6 +56,7 @@ pub fn app(config: &Config) -> Router {
         .route("/api/providers", get(providers))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/messages", post(messages))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -216,6 +221,24 @@ fn error_response(status: i64, typ: &str, message: &str, retry_after_ms: i64) ->
     response
 }
 
+/// A buffered upstream reply, before wire translation.
+struct UpstreamReply {
+    status: u16,
+    content_type: Option<String>,
+    body: Vec<u8>,
+    model_id: String,
+    responses_wire: bool,
+}
+
+struct ForwardError {
+    status: i64,
+    message: String,
+}
+
+fn forward_error(status: i64, message: String) -> ForwardError {
+    ForwardError { status, message }
+}
+
 async fn chat_completions(
     State(state): State<std::sync::Arc<AppState>>,
     caller_headers: HeaderMap,
@@ -224,18 +247,57 @@ async fn chat_completions(
     let Some(parsed) = parse_request_body(&body) else {
         return error_response(400, "", "invalid request body", 0);
     };
+    match forward_chat(&state, &caller_headers, &parsed).await {
+        Ok(reply) => {
+            // CPU-bound wire translation (responses decode, tool
+            // filter) off the async workers.
+            let request = parsed.clone();
+            let (status, content_type, body) =
+                tokio::task::spawn_blocking(move || transform_chat_reply(reply, &request))
+                    .await
+                    .unwrap_or_else(|_| {
+                        (
+                            502,
+                            Some("application/json".to_string()),
+                            br#"{"error":{"message":"translation failed","type":"api_error"}}"#
+                                .to_vec(),
+                        )
+                    });
+            reply_response(status, content_type.as_deref(), body)
+        }
+        Err(e) => error_response(e.status, "", &e.message, 0),
+    }
+}
+
+fn reply_response(status: u16, content_type: Option<&str>, body: Vec<u8>) -> Response {
+    let mut response = Response::new(Body::from(body));
+    *response.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+    if let Some(content_type) = content_type
+        && let Ok(value) = header::HeaderValue::from_str(content_type)
+    {
+        response.headers_mut().insert(header::CONTENT_TYPE, value);
+    }
+    response
+}
+
+/// Resolve the model and forward one chat-shaped body to its lane.
+async fn forward_chat(
+    state: &std::sync::Arc<AppState>,
+    caller_headers: &HeaderMap,
+    parsed: &router_translator::value::Value,
+) -> Result<UpstreamReply, ForwardError> {
     let requested = parsed
         .get("model")
         .and_then(|m| m.as_str())
         .unwrap_or("big-pickle")
         .to_string();
-    let catalog = fetch_catalog(&state).await;
+    let catalog = fetch_catalog(state).await;
     let Some(model) = catalog.iter().find(|m| m.id == requested).cloned() else {
-        return error_response(400, "", &format!("unknown model: {requested}"), 0);
+        return Err(forward_error(400, format!("unknown model: {requested}")));
     };
 
     if model.source == "kilo" {
-        return kilo_chat(state, &model, parsed).await;
+        return kilo_chat(state, &model, parsed.clone()).await;
     }
 
     let caller: BTreeMap<String, Vec<String>> = caller_headers
@@ -250,7 +312,7 @@ async fn chat_completions(
         let mut store = state.store.lock().await;
         match store.opencode_headers(Some(&caller), false, now_ms()) {
             Ok(headers) => headers,
-            Err(e) => return error_response(500, "", &e, 0),
+            Err(e) => return Err(forward_error(500, e)),
         }
     };
     let mut headers: BTreeMap<String, String> = headers
@@ -269,7 +331,7 @@ async fn chat_completions(
         zen_rotation_disabled(&std::env::var("ROUTER_ZEN_ROTATION").unwrap_or_default());
 
     let plan = attempt_plan(
-        &parsed,
+        parsed,
         &model.id,
         &model.wire_api,
         model.max_tokens,
@@ -283,7 +345,9 @@ async fn chat_completions(
     };
     let client = match router_providers::fingerprint::bun_client() {
         Ok(client) => client,
-        Err(e) => return error_response(502, "", &format!("upstream request failed: {e}"), 0),
+        Err(e) => {
+            return Err(forward_error(502, format!("upstream request failed: {e}")));
+        }
     };
     let send = |url: String, headers: BTreeMap<String, String>, payload: Vec<u8>| {
         let client = client.clone();
@@ -333,25 +397,23 @@ async fn chat_completions(
                 rotations = outcome.rotations,
                 "zen attempt finished"
             );
-            let mut response = Response::new(Body::from(outcome.body));
-            *response.status_mut() =
-                StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::BAD_GATEWAY);
-            if let Some(content_type) = outcome.headers.get("content-type")
-                && let Ok(value) = header::HeaderValue::from_str(content_type)
-            {
-                response.headers_mut().insert(header::CONTENT_TYPE, value);
-            }
-            response
+            Ok(UpstreamReply {
+                status: outcome.status,
+                content_type: outcome.headers.get("content-type").cloned(),
+                body: outcome.body,
+                model_id: model.id.clone(),
+                responses_wire: plan.responses_wire,
+            })
         }
-        Err(e) => error_response(502, "", &format!("upstream request failed: {e}"), 0),
+        Err(e) => Err(forward_error(502, format!("upstream request failed: {e}"))),
     }
 }
 
 async fn kilo_chat(
-    state: std::sync::Arc<AppState>,
+    state: &std::sync::Arc<AppState>,
     model: &ModelDef,
     parsed: router_translator::value::Value,
-) -> Response {
+) -> Result<UpstreamReply, ForwardError> {
     {
         let mut pacer = state.kilo_pacer.lock().await;
         let wait = pacer.wait_ms(model, now_ms());
@@ -377,7 +439,9 @@ async fn kilo_chat(
         .build()
     {
         Ok(client) => client,
-        Err(e) => return error_response(502, "", &format!("upstream request failed: {e}"), 0),
+        Err(e) => {
+            return Err(forward_error(502, format!("upstream request failed: {e}")));
+        }
     };
     let sent = client
         .post(KILO_CHAT_URL)
@@ -397,20 +461,527 @@ async fn kilo_chat(
             match upstream.bytes().await {
                 Ok(bytes) => {
                     tracing::info!(model = %model.id, status, "kilo attempt finished");
-                    let mut response = Response::new(Body::from(bytes.to_vec()));
-                    *response.status_mut() =
-                        StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
-                    if let Some(content_type) = content_type
-                        && let Ok(value) = header::HeaderValue::from_str(&content_type)
-                    {
-                        response.headers_mut().insert(header::CONTENT_TYPE, value);
-                    }
-                    response
+                    Ok(UpstreamReply {
+                        status,
+                        content_type,
+                        body: bytes.to_vec(),
+                        model_id: model.id.clone(),
+                        responses_wire: false,
+                    })
                 }
-                Err(e) => error_response(502, "", &format!("upstream request failed: {e}"), 0),
+                Err(e) => Err(forward_error(502, format!("upstream request failed: {e}"))),
             }
         }
-        Err(e) => error_response(502, "", &format!("upstream request failed: {e}"), 0),
+        Err(e) => Err(forward_error(502, format!("upstream request failed: {e}"))),
+    }
+}
+
+// ---------- wire translation (translator sub-unit B) ----------
+
+use router_translator::anthropic::{
+    openai_completion_to_anthropic_message, parse_anthropic_request,
+};
+use router_translator::caller_tools::CallerTools;
+use router_translator::responses::to_chat_response;
+use router_translator::stream::{
+    AnthropicEncoder, ChatStreamDecoder, ChatToolCallFilter, SseFrameSplitter, frame_data,
+};
+use router_translator::value::Value as TtValue;
+
+fn split_frames(body: &[u8]) -> Vec<String> {
+    let mut splitter = SseFrameSplitter::new();
+    let mut frames = splitter.push_bytes(body);
+    if let Some(rest) = splitter.finish() {
+        frames.push(rest);
+    }
+    frames
+}
+
+fn is_event_stream(content_type: Option<&str>) -> bool {
+    content_type.is_some_and(|ct| ct.contains("text/event-stream"))
+}
+
+/// Decode a responses-wire reply back to chat shape: JSON via
+/// `to_chat_response`, SSE via the chat stream decoder. `None`
+/// when the body does not parse (caller passes it through).
+fn decode_responses_reply(
+    reply: &UpstreamReply,
+    stream_requested: bool,
+) -> Option<(String, Vec<u8>)> {
+    let content_type = reply.content_type.as_deref().unwrap_or("");
+    if !stream_requested || content_type.contains("json") {
+        let parsed = TtValue::parse_bytes(&reply.body).ok()?;
+        let chat = to_chat_response(&parsed, &reply.model_id);
+        return Some((
+            "application/json".to_string(),
+            chat.to_json_string().into_bytes(),
+        ));
+    }
+    let mut decoder = ChatStreamDecoder::new(&reply.model_id);
+    let mut out = String::new();
+    {
+        use std::fmt::Write as _;
+        for frame in split_frames(&reply.body) {
+            for chunk in decoder.push(&frame) {
+                let _ = write!(out, "data: {}\n\n", chunk.to_json_string());
+            }
+        }
+        for chunk in decoder.finish() {
+            let _ = write!(out, "data: {}\n\n", chunk.to_json_string());
+        }
+    }
+    out.push_str("data: [DONE]\n\n");
+    Some(("text/event-stream".to_string(), out.into_bytes()))
+}
+
+/// Run a chat SSE body through the injected-tool-call filter,
+/// guaranteeing a terminating `[DONE]`.
+fn filter_chat_sse(body: &[u8], request: &TtValue) -> Vec<u8> {
+    let tools = CallerTools::from_body(request);
+    let mut filter = ChatToolCallFilter::new(tools);
+    let mut out = String::new();
+    let mut saw_done = false;
+    for frame in split_frames(body) {
+        if frame_data(&frame).as_deref() == Some("[DONE]") {
+            saw_done = true;
+        }
+        let rewritten = filter.rewrite_frame(&frame);
+        out.push_str(&rewritten);
+        if !rewritten.ends_with("\n\n") {
+            out.push('\n');
+        }
+    }
+    let tail = filter.flush();
+    if !tail.is_empty() {
+        out.push_str(&tail);
+    }
+    if !saw_done {
+        out.push_str("\ndata: [DONE]\n\n");
+    }
+    out.into_bytes()
+}
+
+/// Fold a forced-stream chat SSE body into one chat completion
+/// (the original's `streamToChatResponse`): content/reasoning
+/// concatenated, tool calls accumulated by index and bridged onto
+/// caller tools (unbridgeable injected calls dropped), usage and
+/// finish reason from the last chunk that carried them.
+#[derive(Default)]
+struct FoldCall {
+    id: String,
+    name: String,
+    args: String,
+}
+
+#[allow(clippy::too_many_lines)] // one fold pass, mirroring streamToChatResponse
+fn fold_chat_sse(
+    body: &[u8],
+    model_id: &str,
+    tools: Option<&CallerTools>,
+) -> Result<TtValue, String> {
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut finish = "stop".to_string();
+    let mut usage: Option<TtValue> = None;
+    let mut stream_err = String::new();
+    let mut calls: std::collections::BTreeMap<i64, FoldCall> = std::collections::BTreeMap::new();
+    for frame in split_frames(body) {
+        let Some(data) = frame_data(&frame) else {
+            continue;
+        };
+        if data == "[DONE]" {
+            break;
+        }
+        let Ok(chunk) = TtValue::parse(&data) else {
+            continue;
+        };
+        if stream_err.is_empty()
+            && let Some(message) = chunk
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(|m| m.as_str())
+        {
+            stream_err = message.to_string();
+        }
+        if let Some(u) = chunk.get("usage")
+            && *u != TtValue::Null
+        {
+            usage = Some(u.clone());
+        }
+        let Some(choice) = chunk.get("choices").and_then(|c| match c {
+            TtValue::Array(items) => items.first().cloned(),
+            _ => None,
+        }) else {
+            continue;
+        };
+        if let Some(fr) = choice.get("finish_reason").and_then(|f| f.as_str())
+            && !fr.is_empty()
+        {
+            finish = fr.to_string();
+        }
+        let Some(delta) = choice.get("delta").cloned() else {
+            continue;
+        };
+        if let Some(c) = delta.get("content").and_then(|c| c.as_str()) {
+            content.push_str(c);
+        }
+        if let Some(r) = delta.get("reasoning").and_then(|r| r.as_str())
+            && !r.is_empty()
+        {
+            reasoning.push_str(r);
+        } else if let Some(r) = delta.get("reasoning_content").and_then(|r| r.as_str()) {
+            reasoning.push_str(r);
+        }
+        if let Some(TtValue::Array(tcs)) = delta.get("tool_calls") {
+            for tc in tcs {
+                let index = tc.get("index").and_then(TtValue::as_f64).map_or(0, |n| {
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        n as i64
+                    }
+                });
+                let slot = calls.entry(index).or_default();
+                if let Some(id) = tc.get("id").and_then(|i| i.as_str()) {
+                    slot.id = id.to_string();
+                }
+                if let Some(function) = tc.get("function") {
+                    if let Some(name) = function.get("name").and_then(|n| n.as_str()) {
+                        slot.name = name.to_string();
+                    }
+                    if let Some(args) = function.get("arguments").and_then(|a| a.as_str()) {
+                        slot.args.push_str(args);
+                    }
+                }
+            }
+        }
+    }
+    let mut tool_calls: Vec<TtValue> = Vec::new();
+    for call in calls.values() {
+        if call.name.is_empty() {
+            continue;
+        }
+        let id = if call.id.is_empty() {
+            format!("call_{}", now_ms() % 1_000_000_000)
+        } else {
+            call.id.clone()
+        };
+        let args = if call.args.is_empty() {
+            "{}".to_string()
+        } else {
+            call.args.clone()
+        };
+        let translated = match tools {
+            Some(tools) if tools.has(&call.name) => {
+                Some(tools.own_args(&call.name, &args).unwrap_or(
+                    router_translator::caller_tools::TranslatedCall {
+                        name: call.name.clone(),
+                        arguments: args,
+                    },
+                ))
+            }
+            Some(tools) => tools.bridge(&call.name, &args, &id),
+            None => None,
+        };
+        let Some(translated) = translated else {
+            continue;
+        };
+        tool_calls.push(TtValue::Object(vec![
+            ("id".to_string(), TtValue::from(id.as_str())),
+            ("type".to_string(), TtValue::from("function")),
+            (
+                "function".to_string(),
+                TtValue::Object(vec![
+                    ("name".to_string(), TtValue::from(translated.name.as_str())),
+                    (
+                        "arguments".to_string(),
+                        TtValue::from(translated.arguments.as_str()),
+                    ),
+                ]),
+            ),
+        ]));
+    }
+    if tool_calls.is_empty() && finish == "tool_calls" {
+        finish = "stop".to_string();
+    }
+    if !stream_err.is_empty() && content.is_empty() && reasoning.is_empty() && tool_calls.is_empty()
+    {
+        return Err(stream_err);
+    }
+    let mut message = vec![
+        ("role".to_string(), TtValue::from("assistant")),
+        ("content".to_string(), TtValue::from(content.as_str())),
+    ];
+    if !reasoning.is_empty() {
+        // reasoning_content when some calls were filtered out.
+        let key = if tool_calls.len() < calls.len() {
+            "reasoning_content"
+        } else {
+            "reasoning"
+        };
+        message.push((key.to_string(), TtValue::from(reasoning.as_str())));
+    }
+    if !tool_calls.is_empty() {
+        message.push(("tool_calls".to_string(), TtValue::Array(tool_calls)));
+    }
+    let mut out = vec![
+        (
+            "id".to_string(),
+            TtValue::from(format!("chatcmpl-{}", now_ms() % 1_000_000_000_000).as_str()),
+        ),
+        ("object".to_string(), TtValue::from("chat.completion")),
+        ("created".to_string(), TtValue::from(now_ms() / 1000)),
+        ("model".to_string(), TtValue::from(model_id)),
+        (
+            "choices".to_string(),
+            TtValue::Array(vec![TtValue::Object(vec![
+                ("index".to_string(), TtValue::from(0_i64)),
+                ("message".to_string(), TtValue::Object(message)),
+                ("finish_reason".to_string(), TtValue::from(finish.as_str())),
+            ])]),
+        ),
+    ];
+    if let Some(usage) = usage {
+        out.push(("usage".to_string(), usage));
+    }
+    Ok(TtValue::Object(out))
+}
+
+fn looks_like_sse(body: &[u8], content_type: Option<&str>) -> bool {
+    if is_event_stream(content_type) {
+        return true;
+    }
+    let text = String::from_utf8_lossy(body);
+    let trimmed = text.trim_start();
+    trimmed.starts_with("data:") || trimmed.starts_with("event:")
+}
+
+/// Translate a buffered upstream reply for `/v1/chat/completions`:
+/// responses-wire decode first, then the tool-call filter on
+/// streamed replies. Error replies pass through untouched.
+fn transform_chat_reply(reply: UpstreamReply, request: &TtValue) -> (u16, Option<String>, Vec<u8>) {
+    if !(200..300).contains(&reply.status) {
+        return (reply.status, reply.content_type, reply.body);
+    }
+    let stream_requested = request
+        .get("stream")
+        .and_then(TtValue::as_bool)
+        .unwrap_or(false);
+    let (content_type, body) = if reply.responses_wire {
+        match decode_responses_reply(&reply, stream_requested) {
+            Some(decoded) => (Some(decoded.0), decoded.1),
+            None => (reply.content_type.clone(), reply.body.clone()),
+        }
+    } else {
+        (reply.content_type.clone(), reply.body.clone())
+    };
+    if stream_requested && is_event_stream(content_type.as_deref()) {
+        let filtered = filter_chat_sse(&body, request);
+        return (reply.status, content_type, filtered);
+    }
+    if !stream_requested && looks_like_sse(&body, content_type.as_deref()) {
+        // The Zen transform forces upstream streaming; fold the
+        // chunks back into one completion for a non-stream caller.
+        let tools = CallerTools::from_body(request);
+        return match fold_chat_sse(&body, &reply.model_id, tools.as_ref()) {
+            Ok(completion) => (
+                reply.status,
+                Some("application/json".to_string()),
+                completion.to_json_string().into_bytes(),
+            ),
+            Err(message) => (
+                502,
+                Some("application/json".to_string()),
+                json!({"error": {"message": message, "type": "upstream_error"}})
+                    .to_string()
+                    .into_bytes(),
+            ),
+        };
+    }
+    (reply.status, content_type, body)
+}
+
+fn anthropic_error_type(status: u16) -> &'static str {
+    match status {
+        401 => "authentication_error",
+        403 => "permission_error",
+        404 => "not_found_error",
+        413 => "request_too_large",
+        429 => "rate_limit_error",
+        503 | 529 => "overloaded_error",
+        500.. => "api_error",
+        _ => "invalid_request_error",
+    }
+}
+
+fn anthropic_error_response(status: u16, message: &str) -> Response {
+    let body = json!({
+        "type": "error",
+        "error": { "type": anthropic_error_type(status), "message": message },
+    });
+    reply_response(
+        status,
+        Some("application/json"),
+        body.to_string().into_bytes(),
+    )
+}
+
+/// Raise a buffered chat reply to Anthropic shape: message JSON for
+/// non-streaming, encoder SSE for streaming. A responses-wire reply
+/// is decoded to chat first. `Err((status, message))` for an
+/// upstream error reply or an unparseable body.
+fn transform_anthropic_reply(
+    reply: &UpstreamReply,
+    chat_body: &TtValue,
+    stream: bool,
+) -> Result<(String, Vec<u8>), (u16, String)> {
+    if !(200..300).contains(&reply.status) {
+        let message = TtValue::parse_bytes(&reply.body)
+            .ok()
+            .and_then(|v| {
+                v.get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "upstream error".to_string());
+        return Err((reply.status, message));
+    }
+    // Normalize to a chat-shaped body first.
+    let (content_type, body) = if reply.responses_wire {
+        match decode_responses_reply(reply, stream) {
+            Some(decoded) => decoded,
+            None => (
+                reply.content_type.clone().unwrap_or_default(),
+                reply.body.clone(),
+            ),
+        }
+    } else {
+        (
+            reply.content_type.clone().unwrap_or_default(),
+            reply.body.clone(),
+        )
+    };
+    if !stream {
+        let parsed = if looks_like_sse(&body, Some(&content_type)) {
+            let tools = CallerTools::from_body(chat_body);
+            fold_chat_sse(&body, &reply.model_id, tools.as_ref())
+                .map_err(|message| (502, message))?
+        } else {
+            TtValue::parse_bytes(&body)
+                .map_err(|_| (502, "invalid upstream response".to_string()))?
+        };
+        let message = openai_completion_to_anthropic_message(&parsed, &reply.model_id);
+        return Ok((
+            "application/json".to_string(),
+            message.to_json_string().into_bytes(),
+        ));
+    }
+    let tools = CallerTools::from_body(chat_body);
+    let mut encoder = AnthropicEncoder::new(&reply.model_id, tools);
+    let mut out = String::new();
+    let mut started = false;
+    let mut failed: Option<String> = None;
+    for frame in split_frames(&body) {
+        let Some(data) = frame_data(&frame) else {
+            continue;
+        };
+        if data == "[DONE]" {
+            break;
+        }
+        let Ok(chunk) = TtValue::parse(&data) else {
+            continue;
+        };
+        if !started {
+            started = true;
+            for frame in encoder.start() {
+                out.push_str(&frame);
+            }
+        }
+        if let Some(message) = chunk
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(|m| m.as_str())
+        {
+            failed = Some(message.to_string());
+            break;
+        }
+        for frame in encoder.push(&chunk) {
+            out.push_str(&frame);
+        }
+    }
+    let _ = content_type;
+    if !started {
+        for frame in encoder.start() {
+            out.push_str(&frame);
+        }
+    }
+    let tail = match failed {
+        Some(message) => encoder.fail(&message),
+        None => encoder.finish(),
+    };
+    for frame in tail {
+        out.push_str(&frame);
+    }
+    Ok(("text/event-stream".to_string(), out.into_bytes()))
+}
+
+/// `POST /v1/messages`: Anthropic request -> chat forward ->
+/// Anthropic reply.
+async fn messages(
+    State(state): State<std::sync::Arc<AppState>>,
+    caller_headers: HeaderMap,
+    body: String,
+) -> Response {
+    // CPU-bound parse/translation off the async workers.
+    let parsed = tokio::task::spawn_blocking(move || {
+        let value = TtValue::parse(&body).map_err(|_| "invalid JSON body".to_string())?;
+        let envelope = parse_anthropic_request(&value);
+        if envelope.get("ok").and_then(TtValue::as_bool) != Some(true) {
+            let message = envelope
+                .get("error")
+                .and_then(|e| e.as_str())
+                .unwrap_or("invalid request")
+                .to_string();
+            return Err(message);
+        }
+        let value = envelope.get("value").cloned().unwrap_or(TtValue::Null);
+        let model = value
+            .get("model")
+            .and_then(|m| m.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let stream = value
+            .get("stream")
+            .and_then(TtValue::as_bool)
+            .unwrap_or(false);
+        let chat_body = value.get("chatBody").cloned().unwrap_or(TtValue::Null);
+        Ok((model, stream, chat_body))
+    })
+    .await;
+    let (model, stream, chat_body) = match parsed {
+        Ok(Ok(parsed)) => parsed,
+        Ok(Err(message)) => return anthropic_error_response(400, &message),
+        Err(_) => return anthropic_error_response(500, "translation failed"),
+    };
+    let catalog = fetch_catalog(&state).await;
+    if !catalog.iter().any(|m| m.id == model) {
+        return anthropic_error_response(400, &format!("unknown model: {model}"));
+    }
+    let reply = match forward_chat(&state, &caller_headers, &chat_body).await {
+        Ok(reply) => reply,
+        Err(e) => {
+            let status = u16::try_from(e.status).unwrap_or(502);
+            return anthropic_error_response(status, &e.message);
+        }
+    };
+    let status = reply.status;
+    let transformed =
+        tokio::task::spawn_blocking(move || transform_anthropic_reply(&reply, &chat_body, stream))
+            .await;
+    match transformed {
+        Ok(Ok((content_type, body))) => reply_response(status, Some(&content_type), body),
+        Ok(Err((status, message))) => anthropic_error_response(status, &message),
+        Err(_) => anthropic_error_response(500, "translation failed"),
     }
 }
 
@@ -444,5 +1015,103 @@ mod tests {
             .await
             .expect("router responds");
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    fn reply(status: u16, content_type: &str, body: &str, responses_wire: bool) -> UpstreamReply {
+        UpstreamReply {
+            status,
+            content_type: Some(content_type.to_string()),
+            body: body.as_bytes().to_vec(),
+            model_id: "big-pickle".to_string(),
+            responses_wire,
+        }
+    }
+
+    #[test]
+    fn responses_wire_reply_decodes_to_chat() {
+        let request = TtValue::parse(r#"{"model":"big-pickle"}"#).expect("parse");
+        let (status, content_type, body) = transform_chat_reply(
+            reply(
+                200,
+                "application/json",
+                r#"{"id":"resp_1","output":[{"type":"message","content":[{"type":"output_text","text":"hi"}]}],"usage":{"input_tokens":3,"output_tokens":1}}"#,
+                true,
+            ),
+            &request,
+        );
+        assert_eq!(status, 200);
+        assert_eq!(content_type.as_deref(), Some("application/json"));
+        let text = String::from_utf8(body).expect("utf8");
+        assert!(text.contains(r#""content":"hi""#), "{text}");
+        assert!(text.contains(r#""prompt_tokens":3"#), "{text}");
+    }
+
+    #[test]
+    fn streamed_chat_reply_filters_injected_tools() {
+        let request = TtValue::parse(r#"{"model":"big-pickle","stream":true}"#).expect("parse");
+        let body = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"shell\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n";
+        let (_, _, body) =
+            transform_chat_reply(reply(200, "text/event-stream", body, false), &request);
+        let text = String::from_utf8(body).expect("utf8");
+        assert!(!text.contains("shell"), "{text}");
+        assert!(text.contains(r#""finish_reason":"stop""#), "{text}");
+        assert!(text.contains("[DONE]"), "{text}");
+    }
+
+    #[test]
+    fn anthropic_reply_shapes() {
+        let chat_body = TtValue::parse(r#"{"model":"big-pickle","messages":[]}"#).expect("parse");
+        let (content_type, body) = transform_anthropic_reply(
+            &reply(
+                200,
+                "application/json",
+                r#"{"id":"x","choices":[{"message":{"content":"yo"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1}}"#,
+                false,
+            ),
+            &chat_body,
+            false,
+        )
+        .expect("transform");
+        assert_eq!(content_type, "application/json");
+        let text = String::from_utf8(body).expect("utf8");
+        assert!(text.contains(r#""type":"message""#), "{text}");
+        assert!(text.contains(r#""text":"yo""#), "{text}");
+
+        let chunk = "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let (content_type, body) = transform_anthropic_reply(
+            &reply(200, "text/event-stream", chunk, false),
+            &chat_body,
+            true,
+        )
+        .expect("transform stream");
+        assert_eq!(content_type, "text/event-stream");
+        let text = String::from_utf8(body).expect("utf8");
+        assert!(text.contains("event: message_start"), "{text}");
+        assert!(text.contains("text_delta"), "{text}");
+        assert!(text.contains("event: message_stop"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn messages_rejects_bad_body() {
+        let response = app(&Config::default())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/messages")
+                    .body(Body::from(r#"{"model":"m"}"#))
+                    .expect("request builds"),
+            )
+            .await
+            .expect("router responds");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let text = String::from_utf8(bytes.to_vec()).expect("utf8");
+        assert!(
+            text.contains("missing required field: max_tokens"),
+            "{text}"
+        );
+        assert!(text.contains("invalid_request_error"), "{text}");
     }
 }

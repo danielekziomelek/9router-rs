@@ -6,8 +6,8 @@
 //! `RenderResponse`, `ExtractReasoningText`, `SanitizeChatBody`,
 //! `ParseChatTurn`, `ParseResponsesTurn`, `ToChatResponse`) under
 //! rust-anything (`porting/units/translator-responses`). Stream
-//! encoders/decoders and the Anthropic translators are the next
-//! sub-units.
+//! encoders/decoders and the Anthropic translators are sub-unit B
+//! ([`crate::stream`], [`crate::anthropic`]).
 //!
 //! The helpers mirror the Go original's `jsonv` semantics exactly,
 //! including its quirks: `undefined` is an object
@@ -25,7 +25,7 @@ use crate::value::Value;
 
 // ---------- jsonv-shaped helpers ----------
 
-fn is_undef(value: &Value) -> bool {
+pub(crate) fn is_undef(value: &Value) -> bool {
     match value {
         Value::Undefined => true,
         Value::Object(members) => {
@@ -35,15 +35,15 @@ fn is_undef(value: &Value) -> bool {
     }
 }
 
-fn is_obj(value: &Value) -> bool {
+pub(crate) fn is_obj(value: &Value) -> bool {
     matches!(value, Value::Object(_) | Value::Undefined)
 }
 
-fn is_arr(value: &Value) -> bool {
+pub(crate) fn is_arr(value: &Value) -> bool {
     matches!(value, Value::Array(_))
 }
 
-fn get(value: &Value, key: &str) -> Value {
+pub(crate) fn get(value: &Value, key: &str) -> Value {
     match value {
         Value::Object(_) => value.get(key).cloned().unwrap_or(Value::Undefined),
         Value::Undefined if key == "$undefined" => Value::Bool(true),
@@ -51,7 +51,7 @@ fn get(value: &Value, key: &str) -> Value {
     }
 }
 
-fn has(value: &Value, key: &str) -> bool {
+pub(crate) fn has(value: &Value, key: &str) -> bool {
     match value {
         Value::Object(_) => value.get(key).is_some(),
         Value::Undefined => key == "$undefined",
@@ -59,7 +59,7 @@ fn has(value: &Value, key: &str) -> bool {
     }
 }
 
-fn members(value: &Value) -> Vec<(String, Value)> {
+pub(crate) fn members(value: &Value) -> Vec<(String, Value)> {
     match value {
         Value::Object(members) => members.clone(),
         Value::Undefined => vec![("$undefined".to_string(), Value::Bool(true))],
@@ -67,7 +67,7 @@ fn members(value: &Value) -> Vec<(String, Value)> {
     }
 }
 
-fn items(value: &Value) -> Vec<Value> {
+pub(crate) fn items(value: &Value) -> Vec<Value> {
     match value {
         Value::Array(items) => items.clone(),
         _ => Vec::new(),
@@ -77,7 +77,7 @@ fn items(value: &Value) -> Vec<Value> {
 /// jsonv `With`: existing key keeps its position (first match
 /// replaced), new key appends; on a non-object only the new member
 /// survives (an `undefined` keeps its `$undefined` member first).
-fn with(value: &Value, key: &str, new: Value) -> Value {
+pub(crate) fn with(value: &Value, key: &str, new: Value) -> Value {
     let mut out = members(value);
     if let Some(slot) = out.iter_mut().find(|(k, _)| k == key) {
         slot.1 = new;
@@ -87,46 +87,102 @@ fn with(value: &Value, key: &str, new: Value) -> Value {
     Value::Object(out)
 }
 
-fn obj(members: Vec<(String, Value)>) -> Value {
+pub(crate) fn obj(members: Vec<(String, Value)>) -> Value {
     Value::Object(members)
 }
 
-fn mem(key: &str, value: Value) -> (String, Value) {
+pub(crate) fn mem(key: &str, value: Value) -> (String, Value) {
     (key.to_string(), value)
 }
 
-fn str_val(s: &str) -> Value {
+pub(crate) fn str_val(s: &str) -> Value {
     Value::String(s.to_string())
 }
 
-fn as_str(value: &Value) -> Option<&str> {
+pub(crate) fn as_str(value: &Value) -> Option<&str> {
     value.as_str()
 }
 
-fn str_or<'a>(value: &'a Value, default: &'a str) -> &'a str {
+pub(crate) fn str_or<'a>(value: &'a Value, default: &'a str) -> &'a str {
     value.as_str().unwrap_or(default)
 }
 
-fn nullish(value: &Value) -> bool {
+pub(crate) fn nullish(value: &Value) -> bool {
     matches!(value, Value::Null) || is_undef(value)
 }
 
-fn coalesce(a: Value, b: Value) -> Value {
+pub(crate) fn coalesce(a: Value, b: Value) -> Value {
     if nullish(&a) { b } else { a }
 }
 
-fn is_num(value: &Value) -> bool {
+pub(crate) fn is_num(value: &Value) -> bool {
     matches!(value, Value::Number(_))
 }
 
-fn num_val(value: &Value) -> f64 {
+pub(crate) fn num_val(value: &Value) -> f64 {
     value.as_f64().unwrap_or(0.0)
+}
+
+/// JS truthiness, as the Go original's `truthy` (undefined is an
+/// object kind but falsy).
+pub(crate) fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::Undefined => false,
+        Value::Bool(b) => *b,
+        Value::String(s) => !s.is_empty(),
+        Value::Number(_) => {
+            // Go checks AsFloat's ok: an overflowing literal
+            // (1e999) parses to +Inf with an error, so it is falsy.
+            let f = num_val(value);
+            f != 0.0 && f.is_finite()
+        }
+        Value::Array(_) => true,
+        Value::Object(_) => !is_undef(value),
+    }
+}
+
+/// `jsonv.Parse` success shape: the value, or `None` on error.
+pub(crate) fn parse_json(text: &str) -> Option<Value> {
+    Value::parse(text).ok()
+}
+
+/// JS string length in UTF-16 code units.
+pub(crate) fn js_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+/// JS `String.prototype.slice` over UTF-16 units (lone surrogates
+/// from a split pair become U+FFFD, as Go's `utf16.Decode`).
+pub(crate) fn js_slice(s: &str, start: i64, end: i64) -> String {
+    let units: Vec<u16> = s.encode_utf16().collect();
+    let n = i64::try_from(units.len()).unwrap_or(i64::MAX);
+    let mut start = start;
+    let mut end = end;
+    if start < 0 {
+        start = (n + start).max(0);
+    }
+    if end < 0 {
+        end = (n + end).max(0);
+    }
+    start = start.min(n);
+    end = end.min(n);
+    if end < start {
+        end = start;
+    }
+    let start = usize::try_from(start).unwrap_or(0);
+    let end = usize::try_from(end).unwrap_or(0);
+    String::from_utf16_lossy(&units[start..end])
+}
+
+/// `Date.now().toString(36)`.
+pub(crate) fn now_base36() -> String {
+    base36_of(now_milli())
 }
 
 /// JS `JSON.stringify` for JSON-shaped values, as the Go original:
 /// undefined members drop, undefined array items become `null`, and
 /// U+2028/U+2029 come back unescaped.
-fn js_stringify(value: &Value) -> String {
+pub(crate) fn js_stringify(value: &Value) -> String {
     if is_undef(value) {
         return "undefined".to_string();
     }
@@ -136,7 +192,7 @@ fn js_stringify(value: &Value) -> String {
         .replace("\\u2029", "\u{2029}")
 }
 
-fn strip_undef(value: &Value) -> Value {
+pub(crate) fn strip_undef(value: &Value) -> Value {
     match value {
         Value::Object(_) => {
             if is_undef(value) {
@@ -165,7 +221,7 @@ fn strip_undef(value: &Value) -> Value {
 }
 
 /// JS `String.prototype.trim` character set, as the Go original.
-fn js_trim(s: &str) -> &str {
+pub(crate) fn js_trim(s: &str) -> &str {
     s.trim_matches(|c: char| {
         matches!(
             c,
@@ -184,7 +240,7 @@ fn js_trim(s: &str) -> &str {
 }
 
 /// JS template-string coercion `` `${v}` ``, as the Go original.
-fn js_template(value: &Value) -> String {
+pub(crate) fn js_template(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
         Value::Number(literal) => literal.clone(),
@@ -212,7 +268,7 @@ fn js_template(value: &Value) -> String {
     }
 }
 
-fn err_result(msg: &str) -> Value {
+pub(crate) fn err_result(msg: &str) -> Value {
     obj(vec![
         mem("ok", Value::Bool(false)),
         mem("error", str_val(msg)),
@@ -222,7 +278,7 @@ fn err_result(msg: &str) -> Value {
 /// Go `int64(float64)` on `amd64`/`arm64`: out-of-range and `NaN` convert
 /// to `i64::MIN` (the indefinite value), unlike Rust's saturating
 /// `as`.
-fn go_int64(f: f64) -> i64 {
+pub(crate) fn go_int64(f: f64) -> i64 {
     if f.is_nan() || f >= 9_223_372_036_854_775_808.0 || f < -9_223_372_036_854_775_808.0 {
         i64::MIN
     } else {
@@ -233,7 +289,7 @@ fn go_int64(f: f64) -> i64 {
     }
 }
 
-fn now_milli() -> i64 {
+pub(crate) fn now_milli() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
@@ -245,7 +301,7 @@ static MINT_SEQ: AtomicU64 = AtomicU64::new(0);
 /// process counter. The Go original slices `Math.random().toString(36)`
 /// (usually `n` chars, occasionally fewer when the float terminates);
 /// the shape is the same and recording normalized the values.
-fn base36_rand(n: usize) -> String {
+pub(crate) fn base36_rand(n: usize) -> String {
     const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
     let seed = (now_milli().cast_unsigned())
         ^ MINT_SEQ
@@ -264,11 +320,11 @@ fn base36_rand(n: usize) -> String {
     out
 }
 
-fn random_id(prefix: &str) -> String {
+pub(crate) fn random_id(prefix: &str) -> String {
     format!("{prefix}_{}", base36_rand(10))
 }
 
-fn base36_of(mut n: i64) -> String {
+pub(crate) fn base36_of(mut n: i64) -> String {
     const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
     if n == 0 {
         return "0".to_string();
@@ -815,6 +871,12 @@ fn split_paragraphs(raw: &str) -> Vec<&str> {
 
 static RESP_SEQ: AtomicI64 = AtomicI64::new(0);
 
+/// The shared `respSeq` counter (`RenderResponse` and the Responses
+/// stream encoder mint `resp_…` ids from it).
+pub(crate) fn next_resp_seq() -> i64 {
+    RESP_SEQ.fetch_add(1, Ordering::Relaxed) + 1
+}
+
 /// Render a chat completion as a Responses response object.
 #[must_use]
 pub fn render_response(chat_json: &Value, model: &str) -> Value {
@@ -876,7 +938,7 @@ pub fn render_response(chat_json: &Value, model: &str) -> Value {
     let in_tok = coalesce(get(&usage, "prompt_tokens"), Value::from(0_i64));
     let out_tok = coalesce(get(&usage, "completion_tokens"), Value::from(0_i64));
     let total = usage_total(&usage, &in_tok, &out_tok);
-    let seq = RESP_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    let seq = next_resp_seq();
     let id = format!("resp_{}{}", base36_of(now_milli()), base36_of(seq));
     #[allow(clippy::cast_precision_loss)]
     let created_at = go_int64(now_milli() as f64 / 1000.0);

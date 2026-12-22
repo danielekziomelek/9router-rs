@@ -1,0 +1,511 @@
+//! Anthropic request/response translation: translator sub-unit B
+//! (with [`crate::stream`]).
+//!
+//! Ported from [bansos-router-go](https://github.com/jamesandrs/bansos-router-go)
+//! `internal/protocols` (`ParseAnthropicRequest`,
+//! `OpenAiCompletionToAnthropicMessage`, `ImageToOpenAi`, and the
+//! `convertMessage`/`convertTools`/`convertToolChoice`/`mapStop`
+//! helpers) under rust-anything (`porting/units/translator-stream`).
+//! The `{ok, value|error}` envelope shape is the original's.
+
+use crate::responses::{
+    as_str, coalesce, err_result, extract_reasoning_text, get, is_arr, is_num, is_obj, items,
+    js_stringify, js_template, js_trim, mem, now_milli, nullish, obj, parse_json, str_or, str_val,
+    truthy, with,
+};
+use crate::value::Value;
+
+fn normalize_text(x: &Value) -> Option<String> {
+    if nullish(x) {
+        return None;
+    }
+    if let Some(s) = as_str(x) {
+        let t = js_trim(s);
+        return (!t.is_empty()).then(|| t.to_string());
+    }
+    if is_arr(x) {
+        let mut parts: Vec<String> = Vec::new();
+        for b in items(x) {
+            if !is_obj(&b) {
+                continue;
+            }
+            if let Some(t) = as_str(&get(&b, "text"))
+                && !t.is_empty()
+            {
+                parts.push(t.to_string());
+            }
+        }
+        let t = js_trim(&parts.join("\n\n")).to_string();
+        return (!t.is_empty()).then_some(t);
+    }
+    None
+}
+
+fn blocks_to_text(blocks: &[Value]) -> String {
+    let mut texts: Vec<String> = Vec::new();
+    for b in blocks {
+        if is_obj(b)
+            && let Some(t) = as_str(&get(b, "text"))
+            && !t.is_empty()
+        {
+            texts.push(t.to_string());
+        }
+    }
+    texts.join("\n\n")
+}
+
+/// Anthropic image block -> `OpenAI` `image_url` part, or `null` when
+/// the block is not a usable image.
+#[must_use]
+pub fn image_to_open_ai(block: &Value) -> Value {
+    if !is_obj(block) || str_or(&get(block, "type"), "") != "image" {
+        return Value::Null;
+    }
+    let source = get(block, "source");
+    if !is_obj(&source) {
+        return Value::Null;
+    }
+    if str_or(&get(&source, "type"), "") == "base64"
+        && truthy(&get(&source, "media_type"))
+        && truthy(&get(&source, "data"))
+    {
+        let url = format!(
+            "data:{};base64,{}",
+            js_template(&get(&source, "media_type")),
+            js_template(&get(&source, "data"))
+        );
+        return obj(vec![
+            mem("type", str_val("image_url")),
+            mem("image_url", obj(vec![mem("url", str_val(&url))])),
+        ]);
+    }
+    if str_or(&get(&source, "type"), "") == "url" && truthy(&get(&source, "url")) {
+        return obj(vec![
+            mem("type", str_val("image_url")),
+            mem("image_url", obj(vec![mem("url", get(&source, "url"))])),
+        ]);
+    }
+    Value::Null
+}
+
+fn tool_result_content(content: &Value) -> String {
+    if let Some(s) = as_str(content) {
+        return s.to_string();
+    }
+    if is_arr(content) {
+        let mut parts: Vec<String> = Vec::new();
+        for b in items(content) {
+            if is_obj(&b) && str_or(&get(&b, "type"), "") == "text" {
+                let t = coalesce(get(&b, "text"), str_val(""));
+                if truthy(&t) {
+                    parts.push(js_template(&t));
+                }
+            }
+        }
+        return parts.join("\n");
+    }
+    String::new()
+}
+
+#[allow(clippy::too_many_lines)] // one recorded conversion pass
+fn convert_message(m: &Value) -> Option<Vec<Value>> {
+    if !is_obj(m) {
+        return None;
+    }
+    let role = str_or(&get(m, "role"), "\0").to_string();
+    let content = get(m, "content");
+    let content_text = |content: &Value| -> String {
+        if let Some(s) = as_str(content) {
+            return s.to_string();
+        }
+        if is_arr(content) {
+            return blocks_to_text(&items(content));
+        }
+        String::new()
+    };
+    match role.as_str() {
+        "system" | "developer" => Some(vec![obj(vec![
+            mem("role", str_val("system")),
+            mem("content", str_val(&content_text(&content))),
+        ])]),
+        "tool" => {
+            let id = coalesce(
+                coalesce(get(m, "tool_call_id"), get(m, "tool_use_id")),
+                str_val("unknown"),
+            );
+            Some(vec![obj(vec![
+                mem("role", str_val("tool")),
+                mem("tool_call_id", id),
+                mem("content", str_val(&content_text(&content))),
+            ])])
+        }
+        "assistant" => {
+            if let Some(s) = as_str(&content) {
+                return Some(vec![obj(vec![
+                    mem("role", str_val("assistant")),
+                    mem("content", str_val(s)),
+                    mem("reasoning_content", str_val("")),
+                ])]);
+            }
+            let blocks = if is_arr(&content) {
+                items(&content)
+            } else {
+                Vec::new()
+            };
+            let text = blocks_to_text(&blocks);
+            let mut reasoning_parts: Vec<String> = Vec::new();
+            let mut tool_calls: Vec<Value> = Vec::new();
+            for b in &blocks {
+                if is_obj(b)
+                    && str_or(&get(b, "type"), "") == "thinking"
+                    && let Some(t) = as_str(&get(b, "thinking"))
+                    && !t.is_empty()
+                {
+                    reasoning_parts.push(t.to_string());
+                }
+                if is_obj(b) && str_or(&get(b, "type"), "") == "tool_use" {
+                    let input = coalesce(get(b, "input"), obj(Vec::new()));
+                    tool_calls.push(obj(vec![
+                        mem("id", get(b, "id")),
+                        mem("type", str_val("function")),
+                        mem(
+                            "function",
+                            obj(vec![
+                                mem("name", get(b, "name")),
+                                mem("arguments", str_val(&js_stringify(&input))),
+                            ]),
+                        ),
+                    ]));
+                }
+            }
+            let reasoning = reasoning_parts.join("\n");
+            if !tool_calls.is_empty() {
+                let c = if text.is_empty() {
+                    Value::Null
+                } else {
+                    str_val(&text)
+                };
+                return Some(vec![obj(vec![
+                    mem("role", str_val("assistant")),
+                    mem("content", c),
+                    mem("reasoning_content", str_val(&reasoning)),
+                    mem("tool_calls", Value::Array(tool_calls)),
+                ])]);
+            }
+            Some(vec![obj(vec![
+                mem("role", str_val("assistant")),
+                mem("content", str_val(&text)),
+                mem("reasoning_content", str_val(&reasoning)),
+            ])])
+        }
+        "user" => {
+            let parts: Vec<Value> = if let Some(s) = as_str(&content) {
+                vec![obj(vec![
+                    mem("type", str_val("text")),
+                    mem("text", str_val(s)),
+                ])]
+            } else if is_arr(&content) {
+                items(&content)
+            } else {
+                Vec::new()
+            };
+            let mut tool_results: Vec<Value> = Vec::new();
+            for b in &parts {
+                if is_obj(b) && str_or(&get(b, "type"), "") == "tool_result" {
+                    let mut out = tool_result_content(&get(b, "content"));
+                    if truthy(&get(b, "is_error")) {
+                        out = format!("Error: {out}");
+                    }
+                    tool_results.push(obj(vec![
+                        mem("role", str_val("tool")),
+                        mem("tool_call_id", get(b, "tool_use_id")),
+                        mem("content", str_val(&out)),
+                    ]));
+                }
+            }
+            let text = blocks_to_text(&parts);
+            let mut images: Vec<Value> = Vec::new();
+            for b in &parts {
+                let img = image_to_open_ai(b);
+                if img != Value::Null {
+                    images.push(img);
+                }
+            }
+            let no_tool_results = tool_results.is_empty();
+            let mut result = tool_results;
+            if !text.is_empty() || !images.is_empty() {
+                let mut c: Vec<Value> = Vec::new();
+                if !text.is_empty() {
+                    c.push(obj(vec![
+                        mem("type", str_val("text")),
+                        mem("text", str_val(&text)),
+                    ]));
+                }
+                c.extend(images);
+                let content_val = if c.len() == 1 && str_or(&get(&c[0], "type"), "") == "text" {
+                    str_val(&text)
+                } else {
+                    Value::Array(c)
+                };
+                result.push(obj(vec![
+                    mem("role", str_val("user")),
+                    mem("content", content_val),
+                ]));
+            }
+            if result.is_empty() && no_tool_results {
+                result.push(obj(vec![
+                    mem("role", str_val("user")),
+                    mem("content", str_val("")),
+                ]));
+            }
+            Some(result)
+        }
+        _ => Some(vec![obj(vec![
+            mem("role", str_val("user")),
+            mem("content", str_val(&content_text(&content))),
+        ])]),
+    }
+}
+
+fn convert_tools(tools: &Value) -> Option<Value> {
+    if !is_arr(tools) {
+        return None;
+    }
+    let out: Vec<Value> = items(tools)
+        .iter()
+        .map(|t| {
+            obj(vec![
+                mem("type", str_val("function")),
+                mem(
+                    "function",
+                    obj(vec![
+                        mem("name", get(t, "name")),
+                        mem("description", coalesce(get(t, "description"), str_val(""))),
+                        mem(
+                            "parameters",
+                            coalesce(get(t, "input_schema"), obj(Vec::new())),
+                        ),
+                    ]),
+                ),
+            ])
+        })
+        .collect();
+    Some(Value::Array(out))
+}
+
+fn convert_tool_choice(tc: &Value) -> Option<Value> {
+    if !is_obj(tc) {
+        return None;
+    }
+    match str_or(&get(tc, "type"), "") {
+        "auto" => Some(str_val("auto")),
+        "any" => Some(str_val("required")),
+        "none" => Some(str_val("none")),
+        "tool" => Some(obj(vec![
+            mem("type", str_val("function")),
+            mem("function", obj(vec![mem("name", get(tc, "name"))])),
+        ])),
+        _ => None,
+    }
+}
+
+/// Parse a `/v1/messages` body into the `{ok, value|error}` envelope;
+/// `value` is `{model, stream, chatBody}` with the chat body lowered
+/// to `OpenAI` shape.
+#[must_use]
+pub fn parse_anthropic_request(body: &Value) -> Value {
+    if !is_obj(body) && !is_arr(body) {
+        return err_result("request body must be a json object");
+    }
+    let model = str_or(&get(body, "model"), "").to_string();
+    if model.is_empty() {
+        return err_result("missing required field: model");
+    }
+    if !is_num(&get(body, "max_tokens")) {
+        return err_result("missing required field: max_tokens");
+    }
+    if !is_arr(&get(body, "messages")) {
+        return err_result("missing required field: messages");
+    }
+    let mut out: Vec<Value> = Vec::new();
+    if let Some(system) = normalize_text(&get(body, "system")) {
+        out.push(obj(vec![
+            mem("role", str_val("system")),
+            mem("content", str_val(&system)),
+        ]));
+    }
+    for m in items(&get(body, "messages")) {
+        let Some(conv) = convert_message(&m) else {
+            return err_result("unsupported message content");
+        };
+        out.extend(conv);
+    }
+    let stream = get(body, "stream").as_bool().unwrap_or(false);
+    let mut chat_body = obj(vec![
+        mem("model", str_val(&model)),
+        mem("messages", Value::Array(out)),
+        mem("max_tokens", get(body, "max_tokens")),
+        mem("stream", Value::Bool(stream)),
+    ]);
+    if is_num(&get(body, "temperature")) {
+        chat_body = with(&chat_body, "temperature", get(body, "temperature"));
+    }
+    if is_num(&get(body, "top_p")) {
+        chat_body = with(&chat_body, "top_p", get(body, "top_p"));
+    }
+    let ss = get(body, "stop_sequences");
+    if is_arr(&ss) && !items(&ss).is_empty() {
+        chat_body = with(&chat_body, "stop", ss);
+    }
+    if let Some(tools) = convert_tools(&get(body, "tools")) {
+        chat_body = with(&chat_body, "tools", tools);
+    }
+    if let Some(tc) = convert_tool_choice(&get(body, "tool_choice")) {
+        chat_body = with(&chat_body, "tool_choice", tc);
+    }
+    if stream {
+        chat_body = with(
+            &chat_body,
+            "stream_options",
+            obj(vec![mem("include_usage", Value::Bool(true))]),
+        );
+    }
+    obj(vec![
+        mem("ok", Value::Bool(true)),
+        mem(
+            "value",
+            obj(vec![
+                mem("model", str_val(&model)),
+                mem("stream", Value::Bool(stream)),
+                mem("chatBody", chat_body),
+            ]),
+        ),
+    ])
+}
+
+/// Chat `finish_reason` -> Anthropic `stop_reason`.
+#[must_use]
+pub fn map_stop(reason: &str) -> &'static str {
+    match reason {
+        "length" => "max_tokens",
+        "tool_calls" | "function_call" => "tool_use",
+        _ => "end_turn",
+    }
+}
+
+/// Reshape a non-streaming chat completion into an Anthropic message
+/// object. The minted `msg_<millis>` id (when the completion carries
+/// no id) is nondeterministic in the original; recording normalized
+/// it.
+#[must_use]
+pub fn openai_completion_to_anthropic_message(resp: &Value, model: &str) -> Value {
+    let choices = get(resp, "choices");
+    let choice = if is_arr(&choices) && !items(&choices).is_empty() {
+        coalesce(items(&choices)[0].clone(), obj(Vec::new()))
+    } else {
+        obj(Vec::new())
+    };
+    let message = coalesce(get(&choice, "message"), obj(Vec::new()));
+    let mut content: Vec<Value> = Vec::new();
+    let mut text = String::new();
+    if let Some(s) = as_str(&get(&message, "content"))
+        && !s.is_empty()
+    {
+        text = s.to_string();
+    }
+    let mut reasoning = String::new();
+    if text.is_empty() {
+        reasoning = extract_reasoning_text(&message);
+    }
+    if !reasoning.is_empty() {
+        content.push(obj(vec![
+            mem("type", str_val("thinking")),
+            mem("thinking", str_val(&reasoning)),
+        ]));
+    }
+    if !text.is_empty() {
+        content.push(obj(vec![
+            mem("type", str_val("text")),
+            mem("text", str_val(&text)),
+        ]));
+    }
+    let tcs = get(&message, "tool_calls");
+    if is_arr(&tcs) {
+        for tc in items(&tcs) {
+            let mut input = obj(Vec::new());
+            let args = coalesce(get(&get(&tc, "function"), "arguments"), str_val("{}"));
+            if let Some(s) = as_str(&args) {
+                if let Some(v) = parse_json(s) {
+                    input = v;
+                }
+            } else if let Some(v) = parse_json(&js_template(&args)) {
+                // JSON.parse(non-string) coerces to string first
+                input = v;
+            }
+            content.push(obj(vec![
+                mem("type", str_val("tool_use")),
+                mem("id", get(&tc, "id")),
+                mem("name", get(&get(&tc, "function"), "name")),
+                mem("input", input),
+            ]));
+        }
+    }
+    let usage = coalesce(get(resp, "usage"), obj(Vec::new()));
+    let id_val = get(resp, "id");
+    let id_str = if nullish(&id_val) {
+        format!("msg_{}", now_milli())
+    } else {
+        format!("msg_{}", js_template(&id_val))
+    };
+    let finish = coalesce(get(&choice, "finish_reason"), str_val("stop"));
+    obj(vec![
+        mem("id", str_val(&id_str)),
+        mem("type", str_val("message")),
+        mem("role", str_val("assistant")),
+        mem("model", str_val(model)),
+        mem("stop_reason", str_val(map_stop(&js_template(&finish)))),
+        mem("stop_sequence", Value::Null),
+        mem("content", Value::Array(content)),
+        mem(
+            "usage",
+            obj(vec![
+                mem(
+                    "input_tokens",
+                    coalesce(get(&usage, "prompt_tokens"), Value::from(0_i64)),
+                ),
+                mem(
+                    "output_tokens",
+                    coalesce(get(&usage, "completion_tokens"), Value::from(0_i64)),
+                ),
+            ]),
+        ),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_and_render_round_trip() {
+        let body = Value::parse(
+            r#"{"model":"m","max_tokens":10,"system":" be terse ","messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .expect("parse");
+        let out = parse_anthropic_request(&body).to_json_string();
+        assert!(out.contains(r#""ok":true"#), "{out}");
+        assert!(out.contains("be terse"), "{out}");
+        let bad = parse_anthropic_request(&Value::parse("{}").expect("parse"));
+        assert_eq!(
+            bad.to_json_string(),
+            r#"{"ok":false,"error":"missing required field: model"}"#
+        );
+        let resp = Value::parse(
+            r#"{"id":"x","choices":[{"message":{"content":"yo"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1}}"#,
+        )
+        .expect("parse");
+        let msg = openai_completion_to_anthropic_message(&resp, "m").to_json_string();
+        assert!(msg.contains(r#""id":"msg_x""#), "{msg}");
+        assert!(msg.contains(r#""stop_reason":"end_turn""#), "{msg}");
+    }
+}

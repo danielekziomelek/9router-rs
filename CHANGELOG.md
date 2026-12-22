@@ -18,6 +18,15 @@
 
 ### Added
 
+- Translator sub-unit B: stream + Anthropic ported from
+  bansos-router-go under rust-anything (3223/3223 exact, gate
+  passed, fuzz 170/170 + 158/158 + 4685/4685), landed as
+  `router-translator::{anthropic, caller_tools, stream}` and wired
+  into the server: responses-wire reply decode, injected-tool-call
+  filter on streamed chat, forced-stream fold for non-stream chat,
+  and `POST /v1/messages` (non-stream + streaming). Sandbox probe:
+  messages/chat 200 both modes.
+
 - Translator sub-unit A: responses encode/decode (non-stream)
   ported from bansos-router-go under rust-anything (1893/1893
   exact, gate passed, fuzz 1454/1454 + 1450/1450 + 2876/2876),
