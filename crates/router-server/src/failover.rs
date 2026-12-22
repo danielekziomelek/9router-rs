@@ -1,4 +1,7 @@
-//! Combo failover + same-model retry decision cores, ported from
+//! Combo failover + same-model retry decision cores. Combo
+//! semantics are 9router-go (F1: lane-prefixed member resolution,
+//! strategy honouring); provider-lane retry/rotation/cooldown
+//! semantics are bansos Zen/Kilo logic. Originally ported from
 //! bansos-router-go `internal/server/chat.go` (findCombo,
 //! pickFailover, selectFailover, capability sniffing, the inline
 //! same-model retry decision, transient classification, 200-error
@@ -51,21 +54,96 @@ pub fn resolve_model<'a>(catalog: &'a [ModelDef], id: &str) -> Option<&'a ModelD
     catalog.iter().find(|m| m.id.ends_with(&suffix))
 }
 
-/// Build the ordered combo queue: members resolved against the
-/// catalog, deduped by resolved id, unresolvable members skipped.
-///
-/// # Errors
-/// The bansos 400 message when the combo has no available models.
-pub fn combo_queue(combo: &Combo, catalog: &[ModelDef]) -> Result<Vec<ModelDef>, String> {
-    let mut seen = BTreeSet::new();
-    let mut queue = Vec::new();
-    for id in &combo.models {
-        if let Some(model) = resolve_model(catalog, id)
-            && seen.insert(model.id.clone())
-        {
-            queue.push(model.clone());
+/// Lane-scoped entry resolution (F1): Go-canonical prefixed
+/// entries (`oc/big-pickle`, `kc/kilo-auto/free`) resolve the
+/// remainder only within that lane; bare ids keep the tolerant
+/// catalog resolve. Mismatched prefixes (`kc/big-pickle`) do
+/// not resolve — no cross-lane misroute.
+#[must_use]
+pub fn resolve_entry<'a>(catalog: &'a [ModelDef], entry: &str) -> Option<&'a ModelDef> {
+    let entry = entry.trim();
+    if let Some((prefix, rest)) = entry.split_once('/') {
+        let source = match prefix {
+            "oc" | "opencode" | "zen" => Some("zen"),
+            "kc" | "kilocode" | "kilo" => Some("kilo"),
+            _ => None,
+        };
+        if let Some(source) = source {
+            if rest.is_empty() {
+                return None;
+            }
+            let lane: Vec<&ModelDef> = catalog.iter().filter(|m| m.source == source).collect();
+            if let Some(model) = lane.iter().find(|m| m.id == rest) {
+                return Some(model);
+            }
+            let suffix = format!("/{rest}");
+            return lane.into_iter().find(|m| m.id.ends_with(&suffix));
         }
     }
+    resolve_model(catalog, entry)
+}
+
+/// Canonical identity key: Go modelbreaker shape
+/// `provider/model` (`opencode/…`, `kilocode/…`), so same bare
+/// id in both lanes never collapses in tried/cooling sets.
+#[must_use]
+pub fn model_key(model: &ModelDef) -> String {
+    let provider = match model.source.as_str() {
+        "zen" => "opencode",
+        "kilo" => "kilocode",
+        other => other,
+    };
+    format!("{provider}/{}", model.id)
+}
+
+/// Build the ordered combo queue: members resolved lane-scoped
+/// against the catalog, nested combos flattened (depth/cycle
+/// guarded like Go), deduped by canonical identity key,
+/// unresolvable members skipped.
+///
+/// # Errors
+/// 400 message when the combo has no available models.
+pub fn combo_queue(
+    combo: &Combo,
+    catalog: &[ModelDef],
+    combos: &[Combo],
+) -> Result<Vec<ModelDef>, String> {
+    fn expand(
+        combo: &Combo,
+        catalog: &[ModelDef],
+        combos: &[Combo],
+        depth: usize,
+        visiting: &mut BTreeSet<String>,
+        seen: &mut BTreeSet<String>,
+        queue: &mut Vec<ModelDef>,
+    ) {
+        if depth > 8 || !visiting.insert(combo.name.to_lowercase()) {
+            return;
+        }
+        for id in &combo.models {
+            if let Some(nested) = find_combo(combos, id.trim(), |entry| {
+                resolve_entry(catalog, entry).is_some()
+            }) {
+                expand(nested, catalog, combos, depth + 1, visiting, seen, queue);
+            } else if let Some(model) = resolve_entry(catalog, id)
+                && seen.insert(model_key(model))
+            {
+                queue.push(model.clone());
+            }
+        }
+        visiting.remove(&combo.name.to_lowercase());
+    }
+    let mut seen = BTreeSet::new();
+    let mut queue = Vec::new();
+    expand(
+        combo,
+        catalog,
+        combos,
+        0,
+        &mut BTreeSet::new(),
+        &mut seen,
+        &mut queue,
+    );
     if queue.is_empty() {
         return Err(format!(
             "combo {:?} has no available models (tried: {})",
@@ -74,6 +152,23 @@ pub fn combo_queue(combo: &Combo, catalog: &[ModelDef]) -> Result<Vec<ModelDef>,
         ));
     }
     Ok(queue)
+}
+
+/// Strategy honouring (F1): `fallback` keeps stored order;
+/// round-robin spellings rotate the start member by
+/// `rotation` (driver increments per request, failover then
+/// walks the rotated order). Other Go strategies
+/// (sticky/fusion/smart/…) are named gaps — stored order,
+/// never silently claimed honoured.
+#[must_use]
+pub fn order_queue(queue: Vec<ModelDef>, strategy: &str, rotation: usize) -> Vec<ModelDef> {
+    if queue.len() < 2 || !matches!(strategy, "round-robin" | "roundrobin" | "round_robin") {
+        return queue;
+    }
+    let start = rotation % queue.len();
+    let mut ordered = queue[start..].to_vec();
+    ordered.extend_from_slice(&queue[..start]);
+    ordered
 }
 
 /// Attempt budget: `max(maxFailoverRetries, len(comboQueue)-1)`,
@@ -121,9 +216,9 @@ pub fn pick_failover(
     let mut best_short = true;
     let mut best_gap = f64::INFINITY;
     for candidate in catalog {
-        if candidate.id == origin.id
+        if (candidate.id == origin.id && candidate.source == origin.source)
             || candidate.paid
-            || tried.contains(&candidate.id)
+            || tried.contains(&model_key(candidate))
             || !allowed(candidate)
         {
             continue;
@@ -191,7 +286,7 @@ pub fn select_failover(
     };
     if !combo_queue.is_empty() {
         for candidate in combo_queue {
-            if tried.contains(&candidate.id) || cooling.contains(&candidate.id) {
+            if tried.contains(&model_key(candidate)) || cooling.contains(&model_key(candidate)) {
                 continue;
             }
             if usable(candidate) {
@@ -201,7 +296,7 @@ pub fn select_failover(
         return None;
     }
     pick_failover(current, catalog, tried, |candidate| {
-        !cooling.contains(&candidate.id) && usable(candidate)
+        !cooling.contains(&model_key(candidate)) && usable(candidate)
     })
 }
 
@@ -619,10 +714,107 @@ mod tests {
         assert!(find_combo(&combos, "fast", |_| true).is_none());
         assert!(find_combo(&combos, "fast", |_| false).is_some());
         let catalog = vec![model("a/x", "zen", 100), model("b", "kilo", 100)];
-        let queue = combo_queue(&combos[0], &catalog).expect("queue");
+        let queue = combo_queue(&combos[0], &catalog, &combos).expect("queue");
         assert_eq!(
             queue.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
             ["b", "a/x"]
+        );
+    }
+
+    #[test]
+    fn combo_prefixed_members_execute() {
+        // F1 acceptance: oc/kc members resolve lane-scoped.
+        let catalog = vec![
+            model("big-pickle", "zen", 100),
+            model("iceman-free", "zen", 100),
+            model("kilo-auto/free", "kilo", 100),
+            model("x", "zen", 100),
+            model("x", "kilo", 100),
+        ];
+        let combo = |models: &[&str]| Combo {
+            name: "fast".to_string(),
+            models: models
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect(),
+        };
+        let keys = |q: &[ModelDef]| q.iter().map(model_key).collect::<Vec<_>>();
+        let q = combo_queue(
+            &combo(&["oc/big-pickle", "kc/kilo-auto/free"]),
+            &catalog,
+            &[],
+        )
+        .expect("queue");
+        assert_eq!(keys(&q), ["opencode/big-pickle", "kilocode/kilo-auto/free"]);
+        // Bare regression + dedupe across spellings.
+        let q = combo_queue(
+            &combo(&[
+                "big-pickle",
+                "oc/big-pickle",
+                "kilo-auto/free",
+                "kc/kilo-auto/free",
+            ]),
+            &catalog,
+            &[],
+        )
+        .expect("queue");
+        assert_eq!(keys(&q), ["opencode/big-pickle", "kilocode/kilo-auto/free"]);
+        // Mismatched prefixes dropped, no misroute.
+        let q = combo_queue(&combo(&["kc/big-pickle", "oc/iceman-free"]), &catalog, &[])
+            .expect("queue");
+        assert_eq!(keys(&q), ["opencode/iceman-free"]);
+        assert!(combo_queue(&combo(&["kc/big-pickle"]), &catalog, &[]).is_err());
+        assert!(resolve_entry(&catalog, "OC/big-pickle").is_none());
+        assert!(resolve_entry(&catalog, "oc/").is_none());
+        // Same bare id both lanes: two entries, failover crosses.
+        let q = combo_queue(&combo(&["oc/x", "kc/x"]), &catalog, &[]).expect("queue");
+        assert_eq!(keys(&q), ["opencode/x", "kilocode/x"]);
+        let tried = BTreeSet::from(["opencode/x".to_string()]);
+        let next = select_failover(
+            &q[0],
+            &catalog,
+            &tried,
+            &router_core::config_store::normalize_security(None),
+            true,
+            &q,
+            &BTreeSet::new(),
+        )
+        .expect("next");
+        assert_eq!(model_key(&next), "kilocode/x");
+        // Nested combo flatten + cycle guard.
+        let inner = Combo {
+            name: "inner".to_string(),
+            models: vec!["oc/big-pickle".to_string(), "combo/fast".to_string()],
+        };
+        let outer = combo(&["combo/inner", "kc/kilo-auto/free"]);
+        let combos = vec![inner, outer.clone()];
+        let q = combo_queue(&outer, &catalog, &combos).expect("queue");
+        assert_eq!(keys(&q), ["opencode/big-pickle", "kilocode/kilo-auto/free"]);
+    }
+
+    #[test]
+    fn combo_strategy_ordering() {
+        let catalog = vec![
+            model("big-pickle", "zen", 100),
+            model("kilo-auto/free", "kilo", 100),
+        ];
+        let combo = Combo {
+            name: "fast".to_string(),
+            models: vec!["oc/big-pickle".to_string(), "kc/kilo-auto/free".to_string()],
+        };
+        let queue = combo_queue(&combo, &catalog, &[]).expect("queue");
+        let ids = |q: &[ModelDef]| q.iter().map(model_key).collect::<Vec<_>>();
+        assert_eq!(
+            ids(&order_queue(queue.clone(), "fallback", 1)),
+            ["opencode/big-pickle", "kilocode/kilo-auto/free"]
+        );
+        assert_eq!(
+            ids(&order_queue(queue.clone(), "round-robin", 1)),
+            ["kilocode/kilo-auto/free", "opencode/big-pickle"]
+        );
+        assert_eq!(
+            ids(&order_queue(queue, "round-robin", 2)),
+            ["opencode/big-pickle", "kilocode/kilo-auto/free"]
         );
     }
 

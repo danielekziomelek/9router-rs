@@ -19,6 +19,12 @@
 
 ### Fixed
 
+- Combos whose members use dashboard lane prefixes
+  (`oc/big-pickle`, `kc/kilo-auto/free`) now execute instead
+  of returning "no available models"; mismatched prefixes are
+  dropped rather than misrouted, nested combos flatten, and
+  round-robin strategy rotates the starting member.
+
 - Kilo replies no longer pass through the Zen injected-tool
   filter/caller-tools bridging (bansos Zen-gate logic, now
   Zen-scoped): Kilo tool calls are preserved untouched.

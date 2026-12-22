@@ -154,6 +154,8 @@ struct AppState {
     /// Cached version-check view + fetch stamp (ms).
     version_cache: Mutex<Option<(i64, Value)>>,
     cooldowns: Mutex<failover::Cooldowns>,
+    /// Round-robin combo rotation counters by combo name.
+    combo_rotation: Mutex<std::collections::BTreeMap<String, usize>>,
     config_invalid: bool,
     config_file: std::path::PathBuf,
     data_dir: std::path::PathBuf,
@@ -200,6 +202,7 @@ fn build_state(config: &Config) -> std::sync::Arc<AppState> {
         catalog_sync: Mutex::new((None, String::new())),
         version_cache: Mutex::new(None),
         cooldowns: Mutex::new(failover::Cooldowns::new()),
+        combo_rotation: Mutex::new(std::collections::BTreeMap::new()),
         config_invalid: config.config_invalid,
         config_file: router_core::config_store::config_file(&config.data_dir),
         data_dir: config.data_dir.clone(),
@@ -1097,9 +1100,8 @@ async fn api_breaker_reset(State(state): State, path: web::Path<(String, String)
     if outcome.status == 200
         && let Ok(mut cooldowns) = state.cooldowns.lock()
     {
-        // Cooldowns key by bare model id; the provider segment
-        // is validated, not keyed (single-lane ids are bare).
-        cooldowns.clear(&model);
+        // Cooldowns key by canonical provider/model (F1).
+        cooldowns.clear(&format!("{provider}/{model}"));
     }
     reply_response(
         outcome.status,
@@ -2957,7 +2959,7 @@ async fn forward_chat(
             .and_then(|v| v.to_str().ok()),
     );
     let source_of = |model: &str| {
-        failover::resolve_model(&catalog_snapshot(state), model)
+        failover::resolve_entry(&catalog_snapshot(state), model)
             .map_or_else(|| "unknown".to_string(), |found| found.source.clone())
     };
     let flight = state.activity.lock().map_or(0, |mut store| {
@@ -3094,18 +3096,48 @@ async fn forward_chat_inner(
         .unwrap_or("big-pickle")
         .to_string();
     let catalog = fetch_catalog(state).await;
-    let combo = failover::find_combo(&stored_snapshot(state).combos, &requested, |id| {
-        failover::resolve_model(&catalog, id).is_some()
+    let combos = stored_snapshot(state).combos;
+    let combo = failover::find_combo(&combos, &requested, |id| {
+        failover::resolve_entry(&catalog, id).is_some()
     })
     .cloned();
     let mut queue: Vec<ModelDef> = Vec::new();
     if let Some(combo) = &combo {
-        queue = failover::combo_queue(combo, &catalog)
+        queue = failover::combo_queue(combo, &catalog, &combos)
             .map_err(|message| forward_error(400, message))?;
+        // Strategy honouring (F1): per-combo raw strategy over
+        // global, round-robin rotates start member per request.
+        let raw = raw_config_map(&stored_snapshot(state));
+        let strategy = raw
+            .get("comboStrategies")
+            .and_then(Value::as_object)
+            .and_then(|all| all.get(&combo.name))
+            .and_then(Value::as_object)
+            .and_then(|entry| {
+                entry
+                    .get("strategy")
+                    .or_else(|| entry.get("fallbackStrategy"))
+            })
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                raw.get("comboStrategy")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+            })
+            .unwrap_or("fallback")
+            .to_string();
+        let rotation = state.combo_rotation.lock().map_or(0, |mut counters| {
+            let counter = counters.entry(combo.name.clone()).or_insert(0);
+            let current = *counter;
+            *counter = counter.wrapping_add(1);
+            current
+        });
+        queue = failover::order_queue(queue, &strategy, rotation);
     }
     let model = if let Some(first) = queue.first() {
         first.clone()
-    } else if let Some(found) = failover::resolve_model(&catalog, &requested) {
+    } else if let Some(found) = failover::resolve_entry(&catalog, &requested) {
         found.clone()
     } else {
         return Err(forward_error(400, format!("unknown model: {requested}")));
@@ -3119,11 +3151,11 @@ async fn forward_chat_inner(
             .and_then(|v| v.to_str().ok()),
         security,
     );
-    let mut tried: BTreeSet<String> = BTreeSet::from([model.id.clone()]);
+    let mut tried: BTreeSet<String> = BTreeSet::from([failover::model_key(&model)]);
     let (needs_tools, needs_vision, _, _) = failover::capability(parsed, &model);
     for candidate in &catalog {
         if failover::capability(parsed, candidate).2 {
-            tried.insert(candidate.id.clone());
+            tried.insert(failover::model_key(candidate));
         }
     }
     let mut current = model.clone();
@@ -3135,7 +3167,7 @@ async fn forward_chat_inner(
             .map_or_else(|_| BTreeSet::new(), |mut c| c.cooling_ids(now_ms()))
     };
     let advance = |next: ModelDef, current: &mut ModelDef, tried: &mut BTreeSet<String>| {
-        tried.insert(next.id.clone());
+        tried.insert(failover::model_key(&next));
         *current = next;
     };
     if allowed && failover::capability(parsed, &current).2 {
@@ -3159,8 +3191,8 @@ async fn forward_chat_inner(
     }
     if allowed && current.id == model.id {
         let remaining = state.cooldowns.lock().map_or(0, |mut c| {
-            if c.is_cooling_down(&current.id, now_ms()) {
-                c.remaining_ms(&current.id, now_ms())
+            if c.is_cooling_down(&failover::model_key(&current), now_ms()) {
+                c.remaining_ms(&failover::model_key(&current), now_ms())
             } else {
                 0
             }
@@ -3323,7 +3355,7 @@ async fn forward_chat_inner(
                 .cooldowns
                 .lock()
                 .map_or(classified.wait_ms.max(0), |mut c| {
-                    c.apply_mark(&current.id, classified, now_ms())
+                    c.apply_mark(&failover::model_key(&current), classified, now_ms())
                 });
             let mut error = forward_error_for(&current, i64::from(reply.status), err_msg);
             error.retry_after_ms = wait_ms;

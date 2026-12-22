@@ -42,7 +42,7 @@ use router_providers::zen_catalog::ModelDef;
 use serde_json::{Map, Value, json};
 
 use crate::dashboard_api::format_rfc3339;
-use crate::failover::{find_combo, resolve_model};
+use crate::failover::{find_combo, resolve_entry, resolve_model};
 
 /// (source, canonical provider, prefix, label) per lane.
 const LANES: [(&str, &str, &str, &str); 2] = [
@@ -346,13 +346,12 @@ fn combo_leaves<'a>(
         if member.is_empty() {
             continue;
         }
-        if let Some(nested) = find_combo(combos, member, |id| resolve_model(catalog, id).is_some())
+        if let Some(nested) = find_combo(combos, member, |id| resolve_entry(catalog, id).is_some())
         {
             combo_leaves(catalog, combos, nested, depth + 1, out);
             continue;
         }
-        let bare = strip_lane_prefix(member, &["oc", "opencode", "kc", "kilocode", "zen", "kilo"]);
-        out.push(resolve_model(catalog, bare));
+        out.push(resolve_entry(catalog, member));
     }
 }
 
@@ -1252,15 +1251,29 @@ pub fn model_breakers_view(
     let mut models: Vec<Value> = cooldowns
         .iter()
         .filter(|(_, until)| *until > now_ms)
-        .map(|(id, until)| {
-            let provider = resolve_model(catalog, id)
-                .and_then(|model| {
-                    LANES
+        .map(|(key, until)| {
+            // Canonical cooldown key `provider/model` (F1);
+            // bare legacy keys resolve via catalog.
+            let (provider, id) = match key.split_once('/') {
+                Some((provider, rest))
+                    if LANES
                         .iter()
-                        .find(|(source, ..)| *source == model.source)
-                        .map(|(_, canonical, _, _)| *canonical)
-                })
-                .unwrap_or("unknown");
+                        .any(|(_, canonical, ..)| *canonical == provider) =>
+                {
+                    (provider, rest)
+                }
+                _ => (
+                    resolve_model(catalog, key)
+                        .and_then(|model| {
+                            LANES
+                                .iter()
+                                .find(|(source, ..)| *source == model.source)
+                                .map(|(_, canonical, _, _)| *canonical)
+                        })
+                        .unwrap_or("unknown"),
+                    key.as_str(),
+                ),
+            };
             json!({
                 "provider": provider,
                 "model": id,
