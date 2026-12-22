@@ -54,4 +54,8 @@ and whether content streamed back.
 - Build failure: bionic/BoringSSL linkage — capture and report.
 
 Stop it with `env ROUTER_DATA_DIR=$HOME/.9router-rs ./target/release/9router-rs stop`
-(log: `$HOME/.9router-rs/9router-rs.log`).
+(log: `$HOME/.9router-rs/9router-rs.log`). `stop`/`status` need the
+same `ROUTER_DATA_DIR` as `start --bg`: without it the pid file is not
+found, the old binary keeps running, and copying a rebuilt binary over
+it fails with `Text file busy` — stop first (same env), then `cp`, then
+start.
