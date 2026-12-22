@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Added
+
+- Stub sweep: the remaining visible dashboard routes now answer
+  Go-shaped instead of 404 — synthetic connection
+  update/reorder/test, provider-node validate/availability
+  (SSRF-guarded), provider header overrides (applied to Kilo
+  only; Zen keeps its exact Bun identity), per-model caps
+  overrides, model/combo test probes, catalog sync and
+  live-refresh, notifications, jailbreak model catalog,
+  proxy-pools empty shape, version check + changelog, database
+  stats/prune/export/import/vacuum, currency refresh, logo
+  upload/serve, and tunnel disabled status. Out-of-scope chains
+  (custom/key providers, proxy pools, tunnel, self-update)
+  refuse explicitly with a named gap instead of faking success.
+
 ### Fixed
 
 - JSON string parser was O(n^2): it revalidated UTF-8 of the whole

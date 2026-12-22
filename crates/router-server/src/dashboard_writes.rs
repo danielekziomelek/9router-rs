@@ -37,7 +37,7 @@ pub struct WriteOutcome {
     pub raw: Option<Map<String, Value>>,
 }
 
-fn ok(body: Value, raw: Map<String, Value>) -> WriteOutcome {
+pub(crate) fn ok(body: Value, raw: Map<String, Value>) -> WriteOutcome {
     WriteOutcome {
         status: 200,
         body,
@@ -45,7 +45,7 @@ fn ok(body: Value, raw: Map<String, Value>) -> WriteOutcome {
     }
 }
 
-fn ok_no_write(body: Value) -> WriteOutcome {
+pub(crate) fn ok_no_write(body: Value) -> WriteOutcome {
     WriteOutcome {
         status: 200,
         body,
@@ -55,7 +55,7 @@ fn ok_no_write(body: Value) -> WriteOutcome {
 
 /// Go `handlerutil.WriteJSONError` envelope; type/code derive
 /// from the status.
-fn error(status: u16, message: &str) -> WriteOutcome {
+pub(crate) fn error(status: u16, message: &str) -> WriteOutcome {
     let (typ, code) = match status {
         400 => ("invalid_request_error", "bad_request"),
         401 => ("authentication_error", "invalid_api_key"),
@@ -89,7 +89,7 @@ fn error(status: u16, message: &str) -> WriteOutcome {
 
 /// Flat `{error, code, details}` body (smart-rule and
 /// name-conflict errors in Go).
-fn flat_error(status: u16, message: &str, code: &str) -> WriteOutcome {
+pub(crate) fn flat_error(status: u16, message: &str, code: &str) -> WriteOutcome {
     WriteOutcome {
         status,
         body: json!({ "error": message, "code": code, "details": message }),
@@ -2171,7 +2171,7 @@ pub fn restart_validate(content_type: Option<&str>, body: &str) -> Option<WriteO
 
 /// Recursively sort object keys (Go map marshaling order),
 /// so recorded cases compare byte-exact.
-fn canonical(value: &Value) -> Value {
+pub(crate) fn canonical(value: &Value) -> Value {
     match value {
         Value::Object(map) => {
             let mut keys: Vec<&String> = map.keys().collect();
@@ -2271,11 +2271,21 @@ pub fn apply_write_json(input: &str) -> String {
         },
         "restart" => restart_validate(query("contentType"), body)
             .unwrap_or_else(|| ok_no_write(json!({ "success": true, "restarting": true }))),
-        _ => WriteOutcome {
+        _ => crate::dashboard_stub::apply_stub_op(
+            op,
+            &raw,
+            body,
+            id,
+            provider,
+            key,
+            &|name: &str| query(name).map(str::to_string),
+            parsed.get("nowMs").and_then(Value::as_i64).unwrap_or(0),
+        )
+        .unwrap_or(WriteOutcome {
             status: 400,
             body: json!({ "error": "bad input" }),
             raw: Some(Map::new()),
-        },
+        }),
     };
     let mut final_raw = outcome.raw.unwrap_or(raw);
     if op.starts_with("combo_")

@@ -859,8 +859,101 @@ pub fn synthetic_connections(zen_ids: &[String], kilo_ids: &[String]) -> Vec<Con
 
 /// `GET /api/connections`: bare array of sanitized rows.
 pub fn connections_view(zen_ids: &[String], kilo_ids: &[String], now_ms: i64) -> Value {
+    connections_view_state(&Map::new(), zen_ids, kilo_ids, now_ms)
+}
+
+/// Synthetic connections with persisted operator state
+/// (raw `connectionState`, stub sweep) applied: isActive,
+/// priority (list order follows it), name, note, expiry
+/// registry, and the safe data fields a probe/update wrote.
+pub fn synthetic_connections_state(
+    raw: &Map<String, Value>,
+    zen_ids: &[String],
+    kilo_ids: &[String],
+) -> Vec<ConnectionInput> {
+    let mut connections = synthetic_connections(zen_ids, kilo_ids);
+    for conn in &mut connections {
+        let Some(state) = raw
+            .get("connectionState")
+            .and_then(Value::as_object)
+            .and_then(|all| all.get(&conn.id))
+            .and_then(Value::as_object)
+        else {
+            continue;
+        };
+        if let Some(active) = state.get("isActive").and_then(Value::as_bool) {
+            conn.is_active = i64::from(active);
+        }
+        if let Some(priority) = state.get("priority").and_then(Value::as_i64) {
+            conn.priority = Some(priority);
+        }
+        if let Some(name) = state
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|n| !n.is_empty())
+        {
+            conn.name = Some(name.to_string());
+        }
+        if let Some(note) = state.get("note").and_then(Value::as_str) {
+            conn.note = Some(note.to_string());
+        }
+        if let Some(kind) = state.get("expiryType").and_then(Value::as_str) {
+            conn.expiry_type = kind.to_string();
+        }
+        if let Some(stamp) = state.get("expiresAt").and_then(Value::as_str) {
+            conn.expires_at = Some(stamp.to_string());
+        }
+        if let Some(days) = state.get("alertDays").and_then(Value::as_i64) {
+            conn.alert_days = Some(days);
+        }
+        if let Some(stamp) = state.get("lastChecked").and_then(Value::as_str) {
+            conn.last_checked = Some(stamp.to_string());
+        }
+        if let Some(data) = conn.data.as_object_mut() {
+            for field in [
+                "displayName",
+                "defaultModel",
+                "testStatus",
+                "lastError",
+                "lastErrorAt",
+                "assignedModel",
+                "ignoreRateLimit",
+                "allowPrivateNetworking",
+            ] {
+                if let Some(value) = state.get(field) {
+                    data.insert(field.to_string(), value.clone());
+                }
+            }
+            let psd = data
+                .entry("providerSpecificData".to_string())
+                .or_insert_with(|| json!({}));
+            if let Some(psd) = psd.as_object_mut() {
+                for field in ["mediaEnabled", "isMediaActive", "disabledKinds"] {
+                    if let Some(value) = state.get(field) {
+                        psd.insert(field.to_string(), value.clone());
+                    }
+                }
+            }
+            for field in ["mediaEnabled", "isMediaActive", "disabledKinds"] {
+                if let Some(value) = state.get(field) {
+                    data.insert(field.to_string(), value.clone());
+                }
+            }
+        }
+    }
+    connections.sort_by_key(|conn| conn.priority.unwrap_or(i64::MAX));
+    connections
+}
+
+/// `GET /api/connections` with operator state applied.
+pub fn connections_view_state(
+    raw: &Map<String, Value>,
+    zen_ids: &[String],
+    kilo_ids: &[String],
+    now_ms: i64,
+) -> Value {
     Value::Array(
-        synthetic_connections(zen_ids, kilo_ids)
+        synthetic_connections_state(raw, zen_ids, kilo_ids)
             .iter()
             .map(|conn| sanitize_connection(conn, now_ms))
             .collect(),
@@ -1024,6 +1117,17 @@ pub fn providers_client_view(
     query: &ClientQuery<'_>,
     now_ms: i64,
 ) -> Value {
+    providers_client_view_state(&Map::new(), zen_ids, kilo_ids, query, now_ms)
+}
+
+/// [`providers_client_view`] with operator state applied.
+pub fn providers_client_view_state(
+    raw: &Map<String, Value>,
+    zen_ids: &[String],
+    kilo_ids: &[String],
+    query: &ClientQuery<'_>,
+    now_ms: i64,
+) -> Value {
     let provider_filter = if query.provider.is_empty() {
         "all"
     } else {
@@ -1037,7 +1141,7 @@ pub fn providers_client_view(
     let page = parse_positive_int_query(query.page, 1);
     let page_size = parse_positive_int_query(query.page_size, 20).min(500);
 
-    let eligible = synthetic_connections(zen_ids, kilo_ids);
+    let eligible = synthetic_connections_state(raw, zen_ids, kilo_ids);
     let mut provider_options: Vec<String> = eligible.iter().map(|c| c.provider.clone()).collect();
     provider_options.sort();
     provider_options.dedup();
@@ -1416,6 +1520,12 @@ pub fn parse_rfc3339_ms(text: &str) -> Option<i64> {
             + frac_ms
             - offset_ms,
     )
+}
+
+/// Whether a candidate node prefix is reserved (canonical
+/// id or resolution alias, case-insensitive).
+pub fn is_reserved_prefix(prefix: &str) -> bool {
+    RESERVED_PREFIXES.contains(&prefix.trim().to_ascii_lowercase().as_str())
 }
 
 /// Reserved provider prefixes (`ReservedProviderPrefixes`):

@@ -881,6 +881,80 @@ impl ActivityStore {
         count
     }
 
+    /// `(count, oldest_ms, newest_ms)` over every persisted
+    /// event (database stats).
+    #[must_use]
+    pub fn inventory(&self) -> (usize, Option<i64>, Option<i64>) {
+        let events = self.get_all_events();
+        (
+            events.len(),
+            events.iter().map(|event| event.timestamp).min(),
+            events.iter().map(|event| event.timestamp).max(),
+        )
+    }
+
+    /// Prune events older than `cutoff_ms` (database
+    /// prune/prune-usage): rewrites the month files, rebuilds
+    /// rollups and the recent ring. `dry_run` only counts.
+    /// Returns `(pruned, carried_tokens)` where carried is
+    /// the pruned input+output token total.
+    pub fn prune_before(&mut self, cutoff_ms: i64, dry_run: bool) -> (usize, i64) {
+        let events = self.get_all_events();
+        let (kept, pruned): (Vec<Event>, Vec<Event>) = events
+            .into_iter()
+            .partition(|event| event.timestamp >= cutoff_ms);
+        let carried: i64 = pruned
+            .iter()
+            .map(|event| event.input_tokens.saturating_add(event.output_tokens))
+            .sum();
+        if dry_run || pruned.is_empty() {
+            return (pruned.len(), carried);
+        }
+        // Rewrite month files from the kept set.
+        for file in self.list_files("events-", ".jsonl") {
+            let _ = std::fs::remove_file(file);
+        }
+        for file in self.list_files("usage-", ".json") {
+            let _ = std::fs::remove_file(file);
+        }
+        self.days.clear();
+        self.dirty_months.clear();
+        let mut by_month: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for event in &kept {
+            self.add_to_rollup(event);
+            if let Some(line) = go_marshal(event) {
+                by_month
+                    .entry(month_key_of(&self.tz, event.timestamp))
+                    .or_default()
+                    .push(line);
+            }
+        }
+        for (month, lines) in by_month {
+            if std::fs::create_dir_all(&self.activity_dir).is_err() {
+                continue;
+            }
+            let mut options = std::fs::OpenOptions::new();
+            options.create(true).write(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.mode(0o600);
+            }
+            if let Ok(mut handle) = options.open(self.events_file(&month)) {
+                use std::io::Write as _;
+                for line in lines {
+                    let _ = writeln!(handle, "{line}");
+                }
+            }
+        }
+        self.recent = kept;
+        if self.recent.len() > RECENT_CAP {
+            self.recent = self.recent.split_off(self.recent.len() - RECENT_CAP);
+        }
+        self.save_rollups();
+        (pruned.len(), carried)
+    }
+
     /// Rollup totals for `window` (`getUsage`).
     #[must_use]
     pub fn stats(&self, window: &str, now_ms: i64) -> UsageStats {

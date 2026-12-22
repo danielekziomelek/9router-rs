@@ -25,6 +25,7 @@ pub mod activity;
 pub mod dashboard;
 pub mod dashboard_api;
 pub mod dashboard_models;
+pub mod dashboard_stub;
 pub mod dashboard_usage;
 pub mod dashboard_writes;
 pub mod failover;
@@ -147,6 +148,10 @@ struct AppState {
     /// Console clear epoch: bumped on clear so SSE streams
     /// emit Go's `{"type":"clear"}` frame.
     console_clear_epoch: Mutex<u64>,
+    /// Last catalog sync stamp/error for `catalogState`.
+    catalog_sync: Mutex<(Option<String>, String)>,
+    /// Cached version-check view + fetch stamp (ms).
+    version_cache: Mutex<Option<(i64, Value)>>,
     cooldowns: Mutex<failover::Cooldowns>,
     config_invalid: bool,
     config_file: std::path::PathBuf,
@@ -192,6 +197,8 @@ fn build_state(config: &Config) -> std::sync::Arc<AppState> {
         stored: Mutex::new(config.stored.clone()),
         console_level: Mutex::new(None),
         console_clear_epoch: Mutex::new(0),
+        catalog_sync: Mutex::new((None, String::new())),
+        version_cache: Mutex::new(None),
         cooldowns: Mutex::new(failover::Cooldowns::new()),
         config_invalid: config.config_invalid,
         config_file: router_core::config_store::config_file(&config.data_dir),
@@ -229,8 +236,9 @@ macro_rules! route {
 #[allow(clippy::too_many_lines)] // route table
 fn routes(cfg: &mut web::ServiceConfig) {
     // Body cap parity with the axum `String` extractor default
-    // (2MiB); actix's own default is 256KiB.
-    cfg.app_data(web::PayloadConfig::new(2 * 1024 * 1024));
+    // (2MiB) plus multipart overhead for the 2MiB logo cap;
+    // actix's own default is 256KiB.
+    cfg.app_data(web::PayloadConfig::new(2 * 1024 * 1024 + 256 * 1024));
     route!(cfg, "/healthz", get healthz);
     route!(cfg, "/api/providers", get providers);
     for path in ["/health", "/health/"] {
@@ -238,7 +246,7 @@ fn routes(cfg: &mut web::ServiceConfig) {
     }
     route!(cfg, "/api/settings", get api_settings, put api_settings_write, patch api_settings_write);
     route!(cfg, "/api/settings/", get api_settings, put api_settings_write, patch api_settings_write);
-    route!(cfg, "/api/connections", get api_connections);
+    route!(cfg, "/api/connections", get api_connections, post api_gap_custom);
     route!(cfg, "/api/connections/", get api_connections);
     route!(cfg, "/api/providers/catalog", get api_providers_catalog);
     route!(cfg, "/api/providers/catalog/", get api_providers_catalog);
@@ -254,11 +262,11 @@ fn routes(cfg: &mut web::ServiceConfig) {
     route!(cfg, "/api/combos/{id}/smart/load", post api_combo_load);
     route!(cfg, "/api/playground/chat", post api_playground_chat);
     route!(cfg, "/api/system/restart", post api_system_restart);
-    route!(cfg, "/api/provider-nodes", get api_provider_nodes);
+    route!(cfg, "/api/provider-nodes", get api_provider_nodes, post api_gap_custom);
     route!(cfg, "/api/provider-nodes/", get api_provider_nodes);
     route!(cfg, "/api/keys", get api_keys);
     route!(cfg, "/api/keys/", get api_keys);
-    route!(cfg, "/api/notifications", get api_notifications);
+    route!(cfg, "/api/notifications", get api_notifications, post api_notifications_post);
     route!(cfg, "/api/notifications/", get api_notifications);
     route!(cfg, "/api/version", get api_version);
     route!(cfg, "/api/version/", get api_version);
@@ -300,7 +308,7 @@ fn routes(cfg: &mut web::ServiceConfig) {
     route!(cfg, "/api/models/custom", get api_models_custom, post api_models_custom_write);
     route!(cfg, "/api/models/custom/", get api_models_custom, post api_models_custom_write);
     route!(cfg, "/api/models/custom/{key}", delete api_models_custom_delete);
-    route!(cfg, "/api/providers/{provider}/models", delete api_provider_models_delete);
+    route!(cfg, "/api/providers/{provider}/models", get api_provider_models, delete api_provider_models_delete);
     route!(cfg, "/api/models/deprecations", get api_models_deprecations);
     route!(cfg, "/api/models/deprecations/", get api_models_deprecations);
     route!(cfg, "/api/models/health", get api_models_health, put api_models_health_write);
@@ -319,6 +327,52 @@ fn routes(cfg: &mut web::ServiceConfig) {
     route!(cfg, "/api/model-breakers/{provider}/{model}/reset", post api_breaker_reset);
     route!(cfg, "/api/settings/require-login", get require_login);
     route!(cfg, "/api/auth/status", get auth_status);
+    // Stub sweep routes.
+    route!(cfg, "/api/connections/{id}", put api_connection_update, delete api_gap_custom);
+    route!(cfg, "/api/connections/{id}/test", post api_connection_test);
+    route!(cfg, "/api/connections/{id}/reorder", post api_connection_reorder);
+    route!(cfg, "/api/providers/validate", post api_provider_validate);
+    route!(cfg, "/api/providers/{id}", put api_connection_update, delete api_gap_custom);
+    route!(cfg, "/api/providers/{id}/test", post api_connection_test);
+    route!(cfg, "/api/providers/{id}/reorder", post api_connection_reorder);
+    route!(cfg, "/api/providers/{id}/overrides", get api_overrides_get, put api_overrides_put);
+    route!(cfg, "/api/providers/{id}/models/{model}/caps", get api_caps_get, put api_caps_put);
+    route!(cfg, "/api/combos/{id}/test-models", post api_combo_test_models);
+    route!(cfg, "/api/provider-nodes/validate", post api_node_validate);
+    route!(cfg, "/api/provider-nodes/availability", post api_node_availability);
+    route!(cfg, "/api/provider-nodes/{id}", put api_gap_custom, delete api_gap_custom);
+    route!(cfg, "/api/provider-nodes/{id}/limits", put api_gap_custom);
+    route!(cfg, "/api/provider-nodes/{id}/quota/reset", post api_gap_custom);
+    route!(cfg, "/api/models/test", post api_model_test);
+    route!(cfg, "/api/models/sync", post api_models_sync);
+    route!(cfg, "/api/models/live-catalog/refresh", post api_live_catalog_refresh);
+    route!(cfg, "/api/version/check", get api_version_check);
+    route!(cfg, "/api/changelog", get api_changelog);
+    route!(cfg, "/changelog", get api_changelog);
+    route!(cfg, "/api/version/update", post api_gap_version);
+    route!(cfg, "/api/version/shutdown", post api_gap_version);
+    route!(cfg, "/api/settings/database", get api_database_export, post api_database_import);
+    route!(cfg, "/api/settings/database/stats", get api_database_stats);
+    route!(cfg, "/api/settings/database/prune", post api_database_prune);
+    route!(cfg, "/api/settings/database/prune-usage", post api_database_prune_usage);
+    route!(cfg, "/api/settings/database/vacuum", post api_database_vacuum);
+    route!(cfg, "/api/settings/currency/refresh", post api_currency_refresh);
+    route!(cfg, "/api/settings/logo", post api_logo_upload);
+    route!(cfg, "/uploads/{name}", get api_logo_serve);
+    route!(cfg, "/api/proxy-pools", get api_proxy_pools, post api_gap_proxy);
+    route!(cfg, "/api/proxy-pools/", get api_proxy_pools);
+    route!(cfg, "/api/proxy-pools/test-all", get api_gap_proxy, post api_gap_proxy);
+    route!(cfg, "/api/proxy-pools/{id}", put api_gap_proxy, delete api_gap_proxy);
+    route!(cfg, "/api/proxy-pools/{id}/test", post api_gap_proxy);
+    route!(cfg, "/api/proxy-pools/{id}/deploy", post api_gap_proxy);
+    route!(cfg, "/api/jailbreak/models/catalog", get api_jailbreak_catalog);
+    route!(cfg, "/api/tunnel/status", get api_tunnel_status);
+    route!(cfg, "/api/tunnel/enable", post api_gap_tunnel);
+    route!(cfg, "/api/tunnel/disable", post api_gap_tunnel);
+    route!(cfg, "/api/tunnel/repair-origin", post api_gap_tunnel);
+    route!(cfg, "/api/tunnel/tailscale-check", get api_tailscale_check);
+    route!(cfg, "/api/tunnel/tailscale-enable", post api_gap_tunnel);
+    route!(cfg, "/api/tunnel/tailscale-disable", post api_gap_tunnel);
     route!(cfg, "/v1/models", get models);
     route!(cfg, "/v1/chat/completions", post chat_completions);
     route!(cfg, "/v1/messages", post messages);
@@ -540,7 +594,8 @@ async fn api_settings(State(state): State) -> Json<Value> {
 
 async fn api_connections(State(state): State) -> Json<Value> {
     let (zen_ids, kilo_ids) = lane_model_ids(&state);
-    Json(dashboard_api::connections_view(
+    Json(dashboard_api::connections_view_state(
+        &fresh_raw(&state),
         &zen_ids,
         &kilo_ids,
         now_ms(),
@@ -562,7 +617,8 @@ async fn api_providers_client(State(state): State, uri: Uri) -> Json<Value> {
         get("pageSize"),
     );
     let (zen_ids, kilo_ids) = lane_model_ids(&state);
-    Json(dashboard_api::providers_client_view(
+    Json(dashboard_api::providers_client_view_state(
+        &fresh_raw(&state),
         &zen_ids,
         &kilo_ids,
         &dashboard_api::ClientQuery {
@@ -669,9 +725,13 @@ async fn api_keys() -> Json<Value> {
     Json(json!([]))
 }
 
-async fn api_notifications() -> Json<Value> {
-    // `?unread=1` answers the same empty shape.
-    Json(json!({ "events": [], "unread": 0 }))
+async fn api_notifications(State(state): State, uri: Uri) -> Response {
+    let unread_only = matches!(
+        dashboard::query_get(uri.query(), "unread").as_str(),
+        "1" | "true"
+    );
+    let body = dashboard_stub::notifications_view(&fresh_raw(&state), unread_only);
+    reply_response(200, Some("application/json"), body.to_string().into_bytes())
 }
 
 async fn api_version() -> Json<Value> {
@@ -758,7 +818,28 @@ fn fresh_raw(state: &AppState) -> serde_json::Map<String, Value> {
 }
 
 async fn api_settings_write(State(state): State, body: String) -> Response {
+    let previous_logo = fresh_raw(&state)
+        .get("appLogoUrl")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let clears_logo = serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("appLogoUrl")
+                .and_then(Value::as_str)
+                .map(str::is_empty)
+        })
+        .unwrap_or(false);
     let outcome = dashboard_writes::settings_write(&fresh_raw(&state), &body);
+    if clears_logo
+        && outcome.status == 200
+        && let Some(previous) = previous_logo
+        && let Some(name) = previous.strip_prefix("/uploads/")
+        && name.starts_with("logo.")
+    {
+        let _ = std::fs::remove_file(state.data_dir.join("uploads").join(name));
+    }
     if outcome.status != 200 {
         return run_write(&state, outcome);
     }
@@ -1059,6 +1140,1057 @@ async fn api_console_clear(State(state): State) -> Response {
         *epoch += 1;
     }
     Json(json!({ "success": true })).into_response()
+}
+
+// ---------- stub sweep (dashboard_stub) ----------
+
+fn gap_response(message: &str) -> Response {
+    run_write_no_state(dashboard_stub::gap(message))
+}
+
+#[allow(clippy::needless_pass_by_value)] // outcome consumed by caller convention
+fn run_write_no_state(outcome: dashboard_writes::WriteOutcome) -> Response {
+    reply_response(
+        outcome.status,
+        Some("application/json"),
+        outcome.body.to_string().into_bytes(),
+    )
+}
+
+async fn api_gap_custom() -> Response {
+    gap_response(dashboard_stub::CUSTOM_GAP)
+}
+
+async fn api_gap_proxy() -> Response {
+    gap_response(dashboard_stub::PROXY_GAP)
+}
+
+async fn api_gap_tunnel() -> Response {
+    gap_response(dashboard_stub::TUNNEL_GAP)
+}
+
+async fn api_gap_version() -> Response {
+    gap_response(dashboard_stub::VERSION_GAP)
+}
+
+async fn api_connection_update(
+    State(state): State,
+    path: web::Path<String>,
+    body: String,
+) -> Response {
+    let id = dashboard_stub::unescape_segment(&path.into_inner());
+    run_write(
+        &state,
+        dashboard_stub::connection_update(&fresh_raw(&state), &id, &body),
+    )
+}
+
+async fn api_connection_reorder(
+    State(state): State,
+    path: web::Path<String>,
+    body: String,
+) -> Response {
+    let id = dashboard_stub::unescape_segment(&path.into_inner());
+    let outcome = dashboard_stub::connection_reorder(&fresh_raw(&state), &id, &body);
+    if outcome.status != 200 {
+        return run_write(&state, outcome);
+    }
+    // Go answers sanitized connection rows in the new order.
+    let raw = outcome.raw.clone().unwrap_or_else(|| fresh_raw(&state));
+    if let Err(response) = persist_raw(&state, &raw) {
+        return *response;
+    }
+    let (zen_ids, kilo_ids) = lane_model_ids(&state);
+    let connections = dashboard_api::connections_view_state(&raw, &zen_ids, &kilo_ids, now_ms());
+    Json(json!({
+        "status": "ok",
+        "id": id,
+        "connections": connections,
+    }))
+    .into_response()
+}
+
+async fn api_provider_validate(body: String) -> Response {
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    let provider = parsed
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if provider.is_empty() {
+        return run_write_no_state(dashboard_writes::error(
+            400,
+            "Provider and API key required",
+        ));
+    }
+    // Go/UI shape for an unsupported provider: a clear
+    // named-gap refusal, never a fake valid.
+    Json(json!({
+        "valid": false,
+        "supported": false,
+        "error": dashboard_stub::CUSTOM_GAP,
+    }))
+    .into_response()
+}
+
+async fn api_provider_models(State(state): State, path: web::Path<String>) -> Response {
+    let id = dashboard_stub::unescape_segment(&path.into_inner());
+    let canonical = dashboard_stub::canonical_provider(&id);
+    let source = match canonical.as_str() {
+        "opencode" => "zen",
+        "kilocode" => "kilo",
+        _ => return gap_response(dashboard_stub::CUSTOM_GAP),
+    };
+    let models: Vec<Value> = catalog_snapshot(&state)
+        .iter()
+        .filter(|model| model.source == source)
+        .map(|model| json!({ "id": model.id }))
+        .collect();
+    Json(json!({
+        "provider": canonical,
+        "connectionId": id,
+        "models": models,
+    }))
+    .into_response()
+}
+
+/// Probe one model through the chat machinery with a tiny
+/// prompt; Go's `{ok, latencyMs, status?, error?}` verdict.
+async fn probe_model(state: &std::sync::Arc<AppState>, model: &str) -> Value {
+    let started = std::time::Instant::now();
+    let target = dashboard_stub::strip_lane_prefix(model);
+    let parsed = router_translator::value::Value::parse(
+        &json!({
+            "model": target,
+            "messages": [{ "role": "user", "content": "hi" }],
+            "max_tokens": 1024,
+            "stream": false,
+        })
+        .to_string(),
+    )
+    .unwrap_or(router_translator::value::Value::Null);
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(45),
+        forward_chat(
+            state,
+            &CallerHeaders(HeaderMap::new()),
+            &parsed,
+            "probe",
+            started,
+        ),
+    )
+    .await;
+    let latency = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+    match result {
+        Ok(Ok(reply)) => {
+            let body: Value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
+            let has_choices = body
+                .get("choices")
+                .and_then(Value::as_array)
+                .is_some_and(|choices| !choices.is_empty());
+            if reply.status == 200 && has_choices {
+                json!({ "ok": true, "latencyMs": latency, "status": 200 })
+            } else {
+                let message = body
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("empty reply");
+                json!({
+                    "ok": false,
+                    "latencyMs": latency,
+                    "status": reply.status,
+                    "error": format!("HTTP {}: {message}", reply.status),
+                })
+            }
+        }
+        Ok(Err(err)) => json!({
+            "ok": false,
+            "latencyMs": latency,
+            "status": err.status,
+            "error": format!("HTTP {}: {}", err.status, err.message),
+        }),
+        Err(_) => json!({
+            "ok": false,
+            "latencyMs": latency,
+            "error": "probe timed out",
+        }),
+    }
+}
+
+async fn api_connection_test(State(state): State, path: web::Path<String>) -> Response {
+    let id = dashboard_stub::unescape_segment(&path.into_inner());
+    let canonical = dashboard_stub::canonical_provider(&id);
+    let source = match canonical.as_str() {
+        "opencode" => "zen",
+        "kilocode" => "kilo",
+        _ => {
+            return reply_response(
+                404,
+                Some("application/json"),
+                json!({ "valid": false, "error": "Connection not found" })
+                    .to_string()
+                    .into_bytes(),
+            );
+        }
+    };
+    let catalog = fetch_catalog(&state).await;
+    let Some(model) = catalog.iter().find(|model| model.source == source) else {
+        return Json(json!({
+            "valid": false,
+            "error": "no models available on this lane to probe",
+            "refreshed": false,
+        }))
+        .into_response();
+    };
+    let verdict = probe_model(&state, &model.id).await;
+    let valid = verdict["ok"].as_bool().unwrap_or(false);
+    let error = verdict["error"].as_str().map(str::to_string);
+    let raw = dashboard_stub::connection_probe_record(
+        &fresh_raw(&state),
+        &canonical,
+        valid,
+        error.as_deref().unwrap_or(""),
+        now_ms(),
+    );
+    let _ = persist_raw(&state, &raw);
+    Json(json!({
+        "valid": valid,
+        "error": error,
+        "refreshed": false,
+    }))
+    .into_response()
+}
+
+async fn api_model_test(State(state): State, body: String) -> Response {
+    match dashboard_stub::model_test_validate(&body) {
+        Ok(model) => Json(probe_model(&state, &model).await).into_response(),
+        Err(outcome) => run_write_no_state(outcome),
+    }
+}
+
+async fn api_combo_test_models(
+    State(state): State,
+    path: web::Path<String>,
+    body: String,
+) -> Response {
+    let id = dashboard_stub::unescape_segment(&path.into_inner());
+    let models = match dashboard_stub::combo_test_models(&fresh_raw(&state), &id, &body) {
+        Ok(models) => models,
+        Err(outcome) => return run_write_no_state(outcome),
+    };
+    let mut results = Vec::new();
+    let mut alive = 0;
+    for model in &models {
+        let verdict = probe_model(&state, model).await;
+        let ok = verdict["ok"].as_bool().unwrap_or(false);
+        if ok {
+            alive += 1;
+        }
+        let mut row = json!({
+            "model": model,
+            "ok": ok,
+            "latencyMs": verdict["latencyMs"],
+        });
+        if let Some(status) = verdict.get("status") {
+            row["status"] = status.clone();
+        }
+        if let Some(error) = verdict.get("error") {
+            row["error"] = error.clone();
+        }
+        results.push(row);
+    }
+    Json(json!({
+        "comboId": id,
+        "summary": {
+            "total": models.len(),
+            "alive": alive,
+            "dead": models.len() - alive,
+        },
+        "results": results,
+    }))
+    .into_response()
+}
+
+async fn api_node_availability(body: String) -> Response {
+    run_write_no_state(dashboard_stub::node_availability(&body))
+}
+
+async fn api_node_validate(body: String) -> Response {
+    let (base_url, api_key) = match dashboard_stub::node_validate(&body) {
+        dashboard_stub::NodeValidate::Done(outcome) => return run_write_no_state(outcome),
+        dashboard_stub::NodeValidate::Probe { base_url, api_key } => (base_url, api_key),
+    };
+    // DNS-rebinding guard: every resolved address must be
+    // public. (TOCTOU between resolve and dial remains; the
+    // static guard plus this check is the documented bound.)
+    if let Some(host) = dashboard_stub::http_url_host(&base_url)
+        && host.parse::<std::net::IpAddr>().is_err()
+    {
+        match tokio::net::lookup_host((host.as_str(), 443)).await {
+            Ok(addresses) => {
+                for address in addresses {
+                    if dashboard_stub::is_private_host(&address.ip().to_string()) {
+                        return Json(json!({
+                            "valid": false,
+                            "error": "URL not allowed",
+                            "method": "models",
+                        }))
+                        .into_response();
+                    }
+                }
+            }
+            Err(_) => {
+                return Json(json!({
+                    "valid": false,
+                    "error": "DNS lookup failed - check the URL",
+                    "method": "models",
+                }))
+                .into_response();
+            }
+        }
+    }
+    let node_type = serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("type")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    let mut headers = std::collections::HashMap::new();
+    if node_type == "anthropic-compatible" {
+        headers.insert("x-api-key".to_string(), api_key);
+        headers.insert("anthropic-version".to_string(), "2023-06-01".to_string());
+    } else {
+        headers.insert("authorization".to_string(), format!("Bearer {api_key}"));
+    }
+    let url = format!("{}/models", base_url.trim_end_matches('/'));
+    let client = match wreq::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+    {
+        Ok(client) => client,
+        Err(err) => {
+            return Json(json!({
+                "valid": false,
+                "error": err.to_string(),
+                "method": "models",
+            }))
+            .into_response();
+        }
+    };
+    let mut request = client.get(&url);
+    for (name, value) in headers {
+        request = request.header(name, value);
+    }
+    match request.send().await {
+        Ok(response) => Json(dashboard_stub::node_validate_verdict(
+            response.status().as_u16(),
+        ))
+        .into_response(),
+        Err(err) => {
+            let text = err.to_string().to_ascii_lowercase();
+            let message = if text.contains("timed out") || text.contains("timeout") {
+                "Request timeout - provider node not responding"
+            } else if text.contains("connect") {
+                "Connection refused - provider node offline or unreachable"
+            } else {
+                "Request failed"
+            };
+            Json(json!({
+                "valid": false,
+                "error": message,
+                "method": "models",
+            }))
+            .into_response()
+        }
+    }
+}
+
+async fn api_overrides_get(State(state): State, path: web::Path<String>) -> Response {
+    let id = dashboard_stub::unescape_segment(&path.into_inner());
+    run_write_no_state(dashboard_stub::overrides_get(&fresh_raw(&state), &id))
+}
+
+async fn api_overrides_put(State(state): State, path: web::Path<String>, body: String) -> Response {
+    let id = dashboard_stub::unescape_segment(&path.into_inner());
+    run_write(
+        &state,
+        dashboard_stub::overrides_put(&fresh_raw(&state), &id, &body),
+    )
+}
+
+fn detected_caps_for(state: &AppState, provider: &str, model: &str) -> Value {
+    let canonical = dashboard_stub::canonical_provider(provider);
+    let source = match canonical.as_str() {
+        "opencode" => Some("zen"),
+        "kilocode" => Some("kilo"),
+        _ => None,
+    };
+    let catalog = catalog_snapshot(state);
+    let found = source.and_then(|source| {
+        catalog
+            .iter()
+            .find(|entry| entry.source == source && entry.id == model)
+            .or_else(|| {
+                catalog.iter().find(|entry| {
+                    entry.source == source && entry.id.ends_with(&format!("/{model}"))
+                })
+            })
+    });
+    dashboard_stub::detected_caps(found)
+}
+
+async fn api_caps_get(State(state): State, path: web::Path<(String, String)>) -> Response {
+    let (provider, model) = path.into_inner();
+    let provider = dashboard_stub::unescape_segment(&provider);
+    let model = dashboard_stub::unescape_segment(&model);
+    let detected = detected_caps_for(&state, &provider, &model);
+    run_write_no_state(dashboard_stub::caps_get(
+        &fresh_raw(&state),
+        &provider,
+        &model,
+        detected,
+    ))
+}
+
+async fn api_caps_put(
+    State(state): State,
+    path: web::Path<(String, String)>,
+    body: String,
+) -> Response {
+    let (provider, model) = path.into_inner();
+    let provider = dashboard_stub::unescape_segment(&provider);
+    let model = dashboard_stub::unescape_segment(&model);
+    let detected = detected_caps_for(&state, &provider, &model);
+    run_write(
+        &state,
+        dashboard_stub::caps_put(&fresh_raw(&state), &provider, &model, &body, detected),
+    )
+}
+
+async fn api_notifications_post(State(state): State, body: String) -> Response {
+    run_write(
+        &state,
+        dashboard_stub::notifications_action(&fresh_raw(&state), &body, now_ms()),
+    )
+}
+
+async fn api_proxy_pools() -> Json<Value> {
+    Json(dashboard_stub::proxy_pools_view())
+}
+
+async fn api_jailbreak_catalog(State(state): State) -> Json<Value> {
+    let mut ids: Vec<String> = catalog_snapshot(&state)
+        .iter()
+        .map(|model| model.id.clone())
+        .collect();
+    for combo in &fresh_stored(&state).combos {
+        ids.push(format!("combo/{}", combo.name));
+    }
+    Json(dashboard_stub::jailbreak_catalog_view(ids))
+}
+
+async fn api_tunnel_status() -> Json<Value> {
+    Json(dashboard_stub::tunnel_status_view())
+}
+
+async fn api_tailscale_check() -> Json<Value> {
+    Json(dashboard_stub::tailscale_check_view(std::env::consts::OS))
+}
+
+/// Force-refresh the named lanes, bypassing the warm cache
+/// and swapping only those lanes. Single-flight-ish: waits
+/// for an in-flight catalog refresh to settle first.
+/// Returns `(refreshed lanes, failed lanes, last error,
+/// revived deprecations)`.
+async fn refresh_lanes(
+    state: &std::sync::Arc<AppState>,
+    lanes: &[&str],
+) -> (Vec<String>, Vec<String>, String, usize) {
+    for _ in 0..300 {
+        if !state
+            .catalog_refreshing
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let mut refreshed = Vec::new();
+    let mut failed = Vec::new();
+    let mut last_error = String::new();
+    let mut revived = 0;
+    let mut catalog = catalog_snapshot(state);
+    let mut raw = fresh_raw(state);
+    for lane in lanes {
+        let source = if *lane == "opencode" { "zen" } else { "kilo" };
+        let fetched = if *lane == "opencode" {
+            fetch_catalog_live(state).await
+        } else {
+            fetch_kilo_catalog_live(state).await
+        };
+        match fetched {
+            Some(models) if !models.is_empty() => {
+                let ids: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
+                let (next, count) = dashboard_stub::clear_live_deprecations(&raw, lane, &ids);
+                if let Some(next) = next {
+                    raw = next;
+                    revived += count;
+                }
+                catalog.retain(|model| model.source != source);
+                catalog.extend(models);
+                refreshed.push((*lane).to_string());
+            }
+            _ => {
+                failed.push((*lane).to_string());
+                last_error = format!("{lane} catalog fetch failed");
+            }
+        }
+    }
+    if !refreshed.is_empty() {
+        if let Ok(mut cache) = state.catalog.lock() {
+            *cache = Some(catalog);
+        }
+        state
+            .catalog_ready
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if revived > 0 {
+            let _ = persist_raw(state, &raw);
+        }
+    }
+    if let Ok(mut sync) = state.catalog_sync.lock() {
+        *sync = (
+            Some(dashboard_api::format_rfc3339(now_ms())),
+            last_error.clone(),
+        );
+    }
+    state
+        .catalog_refreshing
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    (refreshed, failed, last_error, revived)
+}
+
+fn catalog_state_view(state: &AppState) -> Value {
+    let (last_sync, last_error) = state
+        .catalog_sync
+        .lock()
+        .map_or((None, String::new()), |guard| guard.clone());
+    let mut view = json!({
+        "running": state
+            .catalog_refreshing
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "modelCount": catalog_snapshot(state).len(),
+    });
+    if let Some(stamp) = last_sync {
+        view["lastSync"] = json!(stamp);
+    }
+    if !last_error.is_empty() {
+        view["lastError"] = json!(last_error);
+    }
+    view
+}
+
+async fn api_models_sync(State(state): State, uri: Uri) -> Response {
+    let provider = dashboard::query_get(uri.query(), "provider");
+    let Some(lanes) = dashboard_stub::sync_lanes(&provider) else {
+        return run_write_no_state(dashboard_writes::error(
+            404,
+            "no active connections to sync",
+        ));
+    };
+    let raw = fresh_raw(&state);
+    let active: Vec<&str> = lanes
+        .into_iter()
+        .filter(|lane| dashboard_stub::connection_flags(&raw, lane).0)
+        .collect();
+    if active.is_empty() {
+        return run_write_no_state(dashboard_writes::error(
+            404,
+            "no active connections to sync",
+        ));
+    }
+    let (refreshed, failed, last_error, revived) = refresh_lanes(&state, &active).await;
+    if refreshed.is_empty() && !failed.is_empty() {
+        return run_write_no_state(dashboard_writes::error(
+            502,
+            &format!("model sync failed: {last_error}"),
+        ));
+    }
+    Json(json!({
+        "success": true,
+        "provider": provider,
+        "synced": refreshed.len(),
+        "failed": failed.len(),
+        "skipped": 0,
+        "revived": revived,
+        "lastError": last_error,
+        "catalogState": catalog_state_view(&state),
+    }))
+    .into_response()
+}
+
+async fn api_live_catalog_refresh(State(state): State, uri: Uri) -> Response {
+    let provider = dashboard::query_get(uri.query(), "provider");
+    let Some(lanes) = dashboard_stub::sync_lanes(&provider) else {
+        return run_write_no_state(dashboard_writes::error(
+            404,
+            &format!("unknown provider: {provider}"),
+        ));
+    };
+    let (refreshed, failed, _last_error, _revived) = refresh_lanes(&state, &lanes).await;
+    if refreshed.is_empty() && !failed.is_empty() {
+        return run_write_no_state(dashboard_writes::error(502, "live catalog refresh failed"));
+    }
+    Json(json!({
+        "success": true,
+        "refreshed": refreshed.len(),
+        "failed": failed.len(),
+        "skipped": 0,
+    }))
+    .into_response()
+}
+
+async fn api_version_check(State(state): State) -> Json<Value> {
+    let now = now_ms();
+    if let Ok(cache) = state.version_cache.lock()
+        && let Some((stamp, view)) = cache.as_ref()
+        && now - stamp < 3_600_000
+    {
+        return Json(view.clone());
+    }
+    // Allowlisted outbound check: this repo's GitHub latest
+    // release only. Any failure is hasUpdate:false + note,
+    // never a faked update.
+    let current = env!("CARGO_PKG_VERSION");
+    let fetched = async {
+        let client = wreq::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .ok()?;
+        let response = client
+            .get("https://api.github.com/repos/jamesandrs/9router-rs/releases/latest")
+            .header("user-agent", "9router-rs")
+            .header("accept", "application/vnd.github+json")
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let body = response.text().await.ok()?;
+        let parsed: Value = serde_json::from_str(&body).ok()?;
+        let tag = parsed.get("tag_name")?.as_str()?.to_string();
+        let url = parsed
+            .get("html_url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        Some((tag, url))
+    }
+    .await;
+    let view = match fetched {
+        Some((tag, url)) => dashboard_stub::version_check_view(
+            current,
+            Some(&tag),
+            &url,
+            "",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            now,
+        ),
+        None => dashboard_stub::version_check_view(
+            current,
+            None,
+            "",
+            "update check unavailable (no release feed answered); self-update is not supported",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            now,
+        ),
+    };
+    if let Ok(mut cache) = state.version_cache.lock() {
+        *cache = Some((now, view.clone()));
+    }
+    Json(view)
+}
+
+async fn api_changelog() -> Response {
+    reply_response(
+        200,
+        Some("text/markdown; charset=utf-8"),
+        include_str!("../../../CHANGELOG.md").as_bytes().to_vec(),
+    )
+}
+
+fn dir_size_bytes(path: &std::path::Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                dir_size_bytes(&path)
+            } else {
+                entry.metadata().map_or(0, |meta| meta.len())
+            }
+        })
+        .sum()
+}
+
+fn database_sizes(state: &AppState) -> (u64, usize, Option<i64>, Option<i64>) {
+    let config = std::fs::metadata(&state.config_file).map_or(0, |meta| meta.len());
+    let activity = dir_size_bytes(&state.data_dir.join("activity"));
+    let (count, oldest, newest) = state
+        .activity
+        .lock()
+        .map_or((0, None, None), |store| store.inventory());
+    (config + activity, count, oldest, newest)
+}
+
+async fn api_database_stats(State(state): State) -> Json<Value> {
+    let (size, count, oldest, newest) = database_sizes(&state);
+    let mut view = json!({
+        "databaseSizeBytes": size,
+        "reclaimableBytes": 0,
+        "requestDetailsCount": count,
+        "usageHistoryCount": count,
+    });
+    if let Some(stamp) = oldest {
+        view["usageHistoryOldestTimestamp"] = json!(dashboard_api::format_rfc3339(stamp));
+    }
+    if let Some(stamp) = newest {
+        view["usageHistoryNewestTimestamp"] = json!(dashboard_api::format_rfc3339(stamp));
+    }
+    Json(view)
+}
+
+async fn api_database_prune(State(state): State, uri: Uri) -> Response {
+    let raw = fresh_raw(&state);
+    let days = raw
+        .get("retentionDays")
+        .and_then(Value::as_i64)
+        .filter(|days| *days > 0)
+        .unwrap_or(7);
+    let dry_run = matches!(
+        dashboard::query_get(uri.query(), "dryRun").as_str(),
+        "1" | "true" | "yes"
+    );
+    let cutoff = now_ms() - days * 86_400_000;
+    let (pruned, _carried) = state
+        .activity
+        .lock()
+        .map_or((0, 0), |mut store| store.prune_before(cutoff, dry_run));
+    let mut view = json!({
+        "success": true,
+        "pruned": pruned,
+        "byAge": pruned,
+        "bySize": 0,
+    });
+    if dry_run {
+        view["dryRun"] = json!(true);
+    }
+    Json(view).into_response()
+}
+
+#[allow(clippy::too_many_lines)] // Go validation ladder
+async fn api_database_prune_usage(State(state): State, uri: Uri, body: String) -> Response {
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    let dry_run = matches!(
+        dashboard::query_get(uri.query(), "dryRun").as_str(),
+        "1" | "true" | "yes"
+    );
+    let days_query = dashboard::query_get(uri.query(), "days");
+    let before_query = dashboard::query_get(uri.query(), "before");
+    let days = if days_query.is_empty() {
+        parsed.get("days").and_then(Value::as_i64)
+    } else {
+        match days_query.parse::<i64>() {
+            Ok(days) if days > 0 => Some(days),
+            _ => {
+                return run_write_no_state(dashboard_writes::flat_error(
+                    400,
+                    "days must be a positive integer",
+                    "invalid_request",
+                ));
+            }
+        }
+    };
+    if let Some(days) = days
+        && days > 36_525
+    {
+        return run_write_no_state(dashboard_writes::flat_error(
+            400,
+            "days exceeds the 100-year ceiling",
+            "invalid_request",
+        ));
+    }
+    let before = if before_query.is_empty() {
+        parsed
+            .get("before")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    } else {
+        before_query
+    };
+    let now = now_ms();
+    let cutoff = if !before.is_empty() {
+        let parsed_before = dashboard_api::parse_rfc3339_ms(&before)
+            .or_else(|| dashboard_api::parse_rfc3339_ms(&format!("{before}T00:00:00Z")));
+        match parsed_before {
+            Some(stamp) if stamp < now => stamp,
+            Some(_) => {
+                return run_write_no_state(dashboard_writes::flat_error(
+                    400,
+                    "before must be an instant in the past",
+                    "invalid_request",
+                ));
+            }
+            None => {
+                return run_write_no_state(dashboard_writes::flat_error(
+                    400,
+                    "before must be an RFC3339 timestamp or YYYY-MM-DD date",
+                    "invalid_request",
+                ));
+            }
+        }
+    } else if let Some(days) = days.filter(|days| *days > 0) {
+        now - days * 86_400_000
+    } else {
+        let setting = fresh_raw(&state)
+            .get("usageHistoryRetentionDays")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        if setting <= 0 {
+            return run_write_no_state(dashboard_writes::flat_error(
+                400,
+                "give?days (or {\"days\":N}) greater than zero: to keep the ledger forever, set retention to Off instead of pruning",
+                "invalid_request",
+            ));
+        }
+        now - setting * 86_400_000
+    };
+    let (pruned, carried) = state
+        .activity
+        .lock()
+        .map_or((0, 0), |mut store| store.prune_before(cutoff, dry_run));
+    let cutoff_text = dashboard_api::format_rfc3339(cutoff);
+    if dry_run {
+        Json(json!({
+            "success": true,
+            "dryRun": true,
+            "wouldDelete": pruned,
+            "cutoff": cutoff_text,
+        }))
+        .into_response()
+    } else {
+        Json(json!({
+            "success": true,
+            "dryRun": false,
+            "pruned": pruned,
+            "carriedTokens": carried,
+            "cutoff": cutoff_text,
+        }))
+        .into_response()
+    }
+}
+
+async fn api_database_vacuum(State(state): State) -> Json<Value> {
+    // Honest no-op: there is no SQLite database to vacuum;
+    // state is config.json plus append-only activity files.
+    let (size, _count, _oldest, _newest) = database_sizes(&state);
+    Json(json!({
+        "success": true,
+        "databaseSizeBytes": size,
+        "reclaimableBytes": 0,
+    }))
+}
+
+async fn api_database_export(State(state): State) -> Response {
+    let exported = dashboard_stub::database_export(&fresh_raw(&state));
+    let date = dashboard_api::format_rfc3339(now_ms());
+    let filename = format!("9router-backup-{}.json", &date[..10.min(date.len())]);
+    let mut response = reply_response(
+        200,
+        Some("application/json"),
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&exported).unwrap_or_else(|_| "{}".to_string())
+        )
+        .into_bytes(),
+    );
+    if let Ok(value) = actix_web::http::header::HeaderValue::from_str(&format!(
+        "attachment; filename=\"{filename}\""
+    )) {
+        response
+            .headers_mut()
+            .insert(actix_web::http::header::CONTENT_DISPOSITION, value);
+    }
+    response
+}
+
+async fn api_database_import(State(state): State, uri: Uri, body: web::Bytes) -> Response {
+    let dry_run = matches!(
+        dashboard::query_get(uri.query(), "dryRun").as_str(),
+        "1" | "true" | "yes"
+    );
+    let text = String::from_utf8_lossy(&body);
+    run_write(
+        &state,
+        dashboard_stub::database_import(&fresh_raw(&state), &text, dry_run),
+    )
+}
+
+async fn api_currency_refresh(State(state): State, body: String) -> Response {
+    let (code, codes, show_both) = match dashboard_stub::currency_refresh_validate(&body) {
+        Ok(validated) => validated,
+        Err(outcome) => return run_write_no_state(outcome),
+    };
+    let client = match wreq::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+    {
+        Ok(client) => client,
+        Err(err) => {
+            return run_write_no_state(dashboard_writes::flat_error(
+                502,
+                &format!("no rate provider answered ({err})"),
+                "upstream_error",
+            ));
+        }
+    };
+    let mut attempts = Vec::new();
+    for source in dashboard_stub::CURRENCY_SOURCES {
+        let fetched = async {
+            let response = client
+                .get(source)
+                .header("user-agent", "9Router")
+                .header("accept", "application/json")
+                .send()
+                .await
+                .map_err(|err| err.to_string())?;
+            if !response.status().is_success() {
+                return Err(format!("HTTP {}", response.status().as_u16()));
+            }
+            let text = response.text().await.map_err(|err| err.to_string())?;
+            if text.len() > 1024 * 1024 {
+                return Err("response too large".to_string());
+            }
+            let parsed: Value = serde_json::from_str(&text).map_err(|err| err.to_string())?;
+            let rates = parsed
+                .get("rates")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            Ok::<serde_json::Map<String, Value>, String>(rates)
+        }
+        .await;
+        match fetched {
+            Ok(rates) if codes.iter().any(|wanted| rates.contains_key(wanted)) => {
+                return run_write(
+                    &state,
+                    dashboard_stub::currency_refresh_apply(
+                        &fresh_raw(&state),
+                        &code,
+                        &codes,
+                        show_both,
+                        &rates,
+                        source,
+                        now_ms(),
+                    ),
+                );
+            }
+            Ok(_) => attempts.push(format!("{source}: no requested rates")),
+            Err(err) => attempts.push(format!("{source}: {err}")),
+        }
+    }
+    run_write_no_state(dashboard_writes::flat_error(
+        502,
+        &format!("no rate provider answered ({})", attempts.join("; ")),
+        "upstream_error",
+    ))
+}
+
+async fn api_logo_upload(
+    State(state): State,
+    headers: CallerHeaders,
+    body: web::Bytes,
+) -> Response {
+    let content_type = headers
+        .0
+        .get(actix_web::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    let upload = match dashboard_stub::parse_logo_multipart(content_type, &body) {
+        Ok(upload) => upload,
+        Err(outcome) => return run_write_no_state(outcome),
+    };
+    let uploads = state.data_dir.join("uploads");
+    let target = uploads.join(format!("logo{}", upload.ext));
+    let write = (|| -> std::io::Result<()> {
+        std::fs::create_dir_all(&uploads)?;
+        let tmp = uploads.join("logo.tmp");
+        std::fs::write(&tmp, &upload.bytes)?;
+        std::fs::rename(&tmp, &target)?;
+        for (ext, _media) in dashboard_stub::LOGO_EXTENSIONS {
+            if ext != upload.ext {
+                let _ = std::fs::remove_file(uploads.join(format!("logo{ext}")));
+            }
+        }
+        Ok(())
+    })();
+    if let Err(err) = write {
+        return run_write_no_state(dashboard_writes::error(500, &err.to_string()));
+    }
+    let app_logo_url = format!("/uploads/logo{}", upload.ext);
+    let mut raw = fresh_raw(&state);
+    raw.insert("appLogoUrl".to_string(), json!(app_logo_url));
+    if let Err(response) = persist_raw(&state, &raw) {
+        return *response;
+    }
+    Json(json!({
+        "status": "ok",
+        "appLogoUrl": app_logo_url,
+        "mediaType": dashboard_stub::logo_media_type(&upload.ext),
+        "bytes": upload.bytes.len(),
+    }))
+    .into_response()
+}
+
+async fn api_logo_serve(State(state): State, path: web::Path<String>) -> Response {
+    let name = dashboard_stub::unescape_segment(&path.into_inner());
+    let found = dashboard_stub::LOGO_EXTENSIONS
+        .iter()
+        .find(|(ext, _media)| name == format!("logo{ext}"));
+    let Some((ext, media)) = found else {
+        return run_write_no_state(dashboard_writes::error(404, "not found"));
+    };
+    let Ok(bytes) = std::fs::read(state.data_dir.join("uploads").join(&name)) else {
+        return run_write_no_state(dashboard_writes::error(404, "not found"));
+    };
+    let mut response = reply_response(200, Some(media), bytes);
+    let headers = response.headers_mut();
+    headers.insert(
+        actix_web::http::header::CACHE_CONTROL,
+        actix_web::http::header::HeaderValue::from_static("public, max-age=0, must-revalidate"),
+    );
+    headers.insert(
+        actix_web::http::header::X_CONTENT_TYPE_OPTIONS,
+        actix_web::http::header::HeaderValue::from_static("nosniff"),
+    );
+    if *ext == ".svg" {
+        headers.insert(
+            actix_web::http::header::CONTENT_SECURITY_POLICY,
+            actix_web::http::header::HeaderValue::from_static(
+                "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+            ),
+        );
+    }
+    response
 }
 
 // ---------- dashboard usage/models /api reads ----------
@@ -2347,6 +3479,14 @@ async fn kilo_chat(
     let mut headers = state.kilo_config.headers();
     headers.insert("content-type".to_string(), "application/json".to_string());
     headers.insert("accept".to_string(), "*/*".to_string());
+    // Operator header overrides apply to the Kilo lane only.
+    // The Zen lane must NOT apply them: its exact Bun
+    // identity/fingerprint is the lane's whole mechanism.
+    for (name, value) in dashboard_stub::override_headers(&fresh_raw(state), "kilocode") {
+        if let Some(value) = value.as_str() {
+            headers.insert(name.to_ascii_lowercase(), value.to_string());
+        }
+    }
     let client = match wreq::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
         .build()
@@ -3457,6 +4597,228 @@ mod tests {
         assert_eq!(view["config"]["localUpstreams"][0]["name"], json!("lab"));
         assert!(view["config"]["localUpstreams"][0].get("apiKey").is_none());
         assert!(!view.to_string().contains("local-secret"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one write->read sweep
+    async fn stub_sweep_write_read_and_gaps() {
+        let dir = std::env::temp_dir().join(format!("stub-sweep-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"theme":"dark","kiloApiKey":"synthetic-secret","combos":[{"name":"fast","models":["big-pickle"]}]}"#,
+        )
+        .expect("seed config");
+        let config = Config {
+            data_dir: dir.clone(),
+            ..Config::default()
+        };
+        let parse = |text: &str| serde_json::from_str::<Value>(text).expect("json body");
+
+        // Connection toggle + reorder persist and read back.
+        let (status, text) = call(
+            &config,
+            "PUT",
+            "/api/connections/kilocode",
+            Some(r#"{"isActive":false}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let (status, text) = call(
+            &config,
+            "POST",
+            "/api/connections/kilocode/reorder",
+            Some(r#"{"direction":"up"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(parse(&text)["connections"][0]["id"], json!("kilocode"));
+        let (status, text) = call(&config, "GET", "/api/connections", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let rows = parse(&text);
+        assert_eq!(rows[0]["id"], json!("kilocode"));
+        assert_eq!(rows[0]["isActive"], json!(0));
+        assert_eq!(rows[0]["priority"], json!(1));
+
+        // Overrides + caps round-trip; caps merge into the view.
+        let (status, _) = call(
+            &config,
+            "PUT",
+            "/api/providers/kilocode/overrides",
+            Some(r#"{"headers":{"X-Custom":"1"}}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, text) = call(&config, "GET", "/api/providers/kc/overrides", None).await;
+        assert_eq!(parse(&text)["headers"]["X-Custom"], json!("1"));
+        let (status, text) = call(
+            &config,
+            "PUT",
+            "/api/providers/opencode/models/big-pickle/caps",
+            Some(r#"{"capsOverride":{"vision":true}}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(parse(&text)["detected"]["tools"], json!(true));
+        let (_, text) = call(&config, "GET", "/api/models/caps?provider=opencode", None).await;
+        assert_eq!(parse(&text)["caps"]["big-pickle"]["vision"], json!(true));
+
+        // Notifications event -> read -> clear.
+        let (status, text) = call(
+            &config,
+            "POST",
+            "/api/notifications",
+            Some(r#"{"action":"event","kind":"job","subject":"sync","title":"Done"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let (_, text) = call(&config, "GET", "/api/notifications?unread=1", None).await;
+        assert_eq!(parse(&text)["unread"], json!(1));
+        let (status, _) = call(
+            &config,
+            "POST",
+            "/api/notifications",
+            Some(r#"{"action":"read-all"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, text) = call(&config, "GET", "/api/notifications", None).await;
+        assert_eq!(parse(&text)["unread"], json!(0));
+
+        // Export carries no secret; import ignores key sections.
+        let (status, text) = call(&config, "GET", "/api/settings/database", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!text.contains("synthetic-secret"), "{text}");
+        assert_eq!(parse(&text)["settings"]["theme"], json!("dark"));
+        let (status, text) = call(
+            &config,
+            "POST",
+            "/api/settings/database?dryRun=1",
+            Some(r#"{"settings":{"theme":"light"},"apiKeys":[{"key":"k"}]}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(parse(&text)["ignored"], json!(["apiKeys"]));
+        let (_, text) = call(&config, "GET", "/api/settings", None).await;
+        assert_eq!(
+            parse(&text)["theme"],
+            json!("dark"),
+            "dry run must not persist"
+        );
+
+        // Database stats/prune-usage validation (no network).
+        let (status, text) = call(&config, "GET", "/api/settings/database/stats", None).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(parse(&text)["reclaimableBytes"], json!(0));
+        let (status, text) = call(
+            &config,
+            "POST",
+            "/api/settings/database/prune-usage?dryRun=1",
+            Some(r#"{"days":30}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(parse(&text)["wouldDelete"], json!(0));
+        let (status, _) = call(&config, "POST", "/api/settings/database/vacuum", Some("")).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Logo upload -> serve -> settings reflects it.
+        let app = actix_web::test::init_service(
+            App::new()
+                .app_data(web::Data::new(build_state(&config)))
+                .configure(routes),
+        )
+        .await;
+        let request = actix_web::test::TestRequest::post()
+            .uri("/api/settings/logo")
+            .insert_header(("content-type", "multipart/form-data; boundary=abc"))
+            .set_payload(
+                "--abc\r\nContent-Disposition: form-data; name=\"file\"; filename=\"logo.png\"\r\n\r\nPNGDATA\r\n--abc--\r\n",
+            )
+            .to_request();
+        let response = actix_web::test::call_service(&app, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let (status, text) = call(&config, "GET", "/uploads/logo.png", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(text, "PNGDATA");
+        let (_, text) = call(&config, "GET", "/api/settings", None).await;
+        assert_eq!(parse(&text)["appLogoUrl"], json!("/uploads/logo.png"));
+
+        // Shapes + named-gap refusals (no network).
+        for (method, uri, body, want) in [
+            ("GET", "/api/proxy-pools", None, StatusCode::OK),
+            ("GET", "/api/tunnel/status", None, StatusCode::OK),
+            ("GET", "/api/tunnel/tailscale-check", None, StatusCode::OK),
+            ("GET", "/api/jailbreak/models/catalog", None, StatusCode::OK),
+            ("GET", "/api/changelog", None, StatusCode::OK),
+            (
+                "POST",
+                "/api/connections",
+                Some("{}"),
+                StatusCode::NOT_IMPLEMENTED,
+            ),
+            (
+                "DELETE",
+                "/api/connections/opencode",
+                None,
+                StatusCode::NOT_IMPLEMENTED,
+            ),
+            (
+                "POST",
+                "/api/provider-nodes",
+                Some("{}"),
+                StatusCode::NOT_IMPLEMENTED,
+            ),
+            (
+                "POST",
+                "/api/tunnel/enable",
+                Some("{}"),
+                StatusCode::NOT_IMPLEMENTED,
+            ),
+            (
+                "POST",
+                "/api/version/update",
+                Some("{}"),
+                StatusCode::NOT_IMPLEMENTED,
+            ),
+            (
+                "POST",
+                "/api/models/test",
+                Some(r#"{"model":"x","kind":"image"}"#),
+                StatusCode::OK,
+            ),
+            (
+                "POST",
+                "/api/models/sync?provider=openai",
+                Some(""),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "POST",
+                "/api/settings/currency/refresh",
+                Some(r#"{"code":"ID","codes":["IDR"]}"#),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "POST",
+                "/api/provider-nodes/validate",
+                Some(r#"{"baseUrl":"http://169.254.169.254/","apiKey":"k"}"#),
+                StatusCode::OK,
+            ),
+        ] {
+            let (status, text) = call(&config, method, uri, body).await;
+            assert_eq!(status, want, "{method} {uri}: {text}");
+            assert!(!text.contains("synthetic-secret"), "{method} {uri}");
+        }
+        let (_, text) = call(&config, "GET", "/api/jailbreak/models/catalog", None).await;
+        assert!(
+            parse(&text)["models"]
+                .as_array()
+                .is_some_and(|models| models.iter().any(|m| m == "combo/fast")),
+            "{text}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

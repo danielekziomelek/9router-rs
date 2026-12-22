@@ -797,6 +797,7 @@ fn caps_entry(flags: &CapsFlags, context_window: i64, max_output: i64) -> Value 
 /// when their alias matches the queried spelling or the
 /// canonical id (recorded rule): declared flags OR in,
 /// catalog limits win on collision.
+#[allow(clippy::too_many_lines)] // lane resolution + override merge
 pub fn caps_view(catalog: &[ModelDef], raw: &Map<String, Value>, provider: &str) -> (u16, Value) {
     let provider = provider.trim();
     if provider.is_empty() {
@@ -886,6 +887,37 @@ pub fn caps_view(catalog: &[ModelDef], raw: &Map<String, Value>, provider: &str)
                             .unwrap_or_default(),
                     ),
                 );
+            }
+        }
+    }
+    // Per-model caps overrides (stub sweep) merge over the
+    // detected block: pinned fields win, Auto fields keep
+    // the detected value.
+    if let Some(all) = raw_object(raw, "modelCapsOverrides") {
+        for spelling in [canonical, provider] {
+            let Some(models) = all.get(spelling).and_then(Value::as_object) else {
+                continue;
+            };
+            for (model, override_caps) in models {
+                let Some(override_caps) = override_caps.as_object() else {
+                    continue;
+                };
+                let entry = caps
+                    .entry(model.clone())
+                    .or_insert_with(|| caps_entry(&CapsFlags::default(), 0, 0));
+                for (field, value) in override_caps {
+                    entry[field] = value.clone();
+                }
+                if entry["reasoning"].as_bool() == Some(true)
+                    && entry["thinkingLevels"]
+                        .as_array()
+                        .is_some_and(Vec::is_empty)
+                {
+                    entry["thinkingLevels"] = json!(REASONING_LEVELS);
+                }
+                if entry["reasoning"].as_bool() == Some(false) {
+                    entry["thinkingLevels"] = json!([]);
+                }
             }
         }
     }
