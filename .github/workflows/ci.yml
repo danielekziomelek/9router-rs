@@ -16,6 +16,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+      - name: Build dashboard (Bun + vite-plus; dist is never committed)
+        working-directory: web
+        run: |
+          bun install --frozen-lockfile
+          bun run build
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy (pedantic, warnings are errors)
