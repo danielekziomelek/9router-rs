@@ -72,6 +72,42 @@ Configuration is environment-only and optional: `ROUTER_HOST`,
 Or with Docker: `docker compose up --build` (port 20128, named volume for
 data).
 
+## Dashboard
+
+The dashboard is the [9router-go](https://github.com/luqman-v1/9router-go)
+Svelte UI vendored under [`web/`](web/README.md), served at `/dashboard`
+by the same binary. `web/dist/` is never committed: CI and release
+builds compile it with Bun + Vite+ (`vp`) before `cargo build`.
+
+### CI / release build
+
+Automatic — workflows run `bun install --frozen-lockfile && bun run
+build` in `web/` before building Rust, so release binaries always
+bundle the real dashboard.
+
+### Local build (Bun + vite-plus)
+
+```bash
+cd web
+bun install --frozen-lockfile
+bun run build
+cd ..
+cargo build --release
+./target/release/9router-rs serve   # http://127.0.0.1:20128/dashboard
+```
+
+### No dashboard build (placeholder)
+
+```bash
+cargo build --release
+./target/release/9router-rs serve   # /dashboard serves a placeholder
+```
+
+A plain Rust build embeds no bundle and `/dashboard` explains how to
+build it; the API is unaffected. See [`web/README.md`](web/README.md)
+for dev mode, the pruned/hidden tabs (Zen/Kilo-only scope) and how to
+re-sync the UI from upstream.
+
 ## Development
 
 ```bash
@@ -92,7 +128,9 @@ Architecture, porting rules, roadmap and decision records live in
   project this rewrites.
 - [9router-go](https://github.com/luqman-v1/9router-go) by
   [Luqmanul Hakim](https://github.com/luqman-v1) — the Go implementation
-  this port records behavior from.
+  this port records behavior from; its Svelte dashboard (`web/`) is
+  vendored here under MIT with attribution in
+  [`web/README.md`](web/README.md).
 - [bansos-router-go](https://github.com/jamesandrs/bansos-router-go) —
   the device-verified Zen/Kilo free-lane implementation this port records
   those lanes from.

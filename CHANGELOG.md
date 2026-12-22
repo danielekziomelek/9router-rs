@@ -18,6 +18,18 @@
 
 ### Added
 
+- Dashboard UI vendored from 9router-go `web/` (Svelte 5, MIT,
+  attribution in `web/README.md`), pruned to Zen/Kilo scope
+  (unsupported tabs forced hidden, provider artwork pruned),
+  built with Bun + Vite+ (`vp`) and embedded into the binary at
+  compile time. `web/dist/` is never committed: CI/release build
+  it on demand, a plain `cargo build` serves a placeholder at
+  `/dashboard`. Serving mirrors upstream `web/embed.go` (SPA
+  fallback, immutable hashed assets, precompressed variants);
+  dashboard auth is off (`/api/settings/require-login`,
+  `/api/auth/status`). The `/api/*` surface behind the pages
+  lands in following units.
+
 - Dashboard READ APIs + activity recording, ported from
   bansos-router-go under rust-anything (3713/3713 exact, gate
   passed, fuzz 204/204 + 201/201 + 4054/4054 + 4057/4057),

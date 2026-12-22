@@ -13,12 +13,16 @@
 //! Dashboard reads (`/health`, `/bansos-go/status|usage|events|
 //! config|logs|doctor|relay`) are [`dashboard`] over the
 //! [`activity`] store; completed forwards record activity there.
+//! The dashboard SPA itself is the vendored 9router-go `web/`
+//! bundle served by [`web_ui`] (embedded when `web/dist` exists
+//! at compile time, placeholder otherwise).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 pub mod activity;
 pub mod dashboard;
 pub mod failover;
+pub mod web_ui;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -112,7 +116,7 @@ pub fn app(config: &Config) -> Router {
     for path in ["/bansos-go/status", "/bansos-go/status/"] {
         router = router.route(path, get(status).post(status).put(status));
     }
-    router
+    router = router
         .route("/bansos-go/usage", get(usage))
         .route("/bansos-go/usage/", get(usage))
         .route("/bansos-go/events", get(events))
@@ -125,13 +129,53 @@ pub fn app(config: &Config) -> Router {
         .route("/bansos-go/doctor/", get(dashboard_doctor))
         .route("/bansos-go/relay", get(dashboard_relay))
         .route("/bansos-go/relay/", get(dashboard_relay))
+        // Dashboard boot contract: auth is off (requireLogin
+        // false), so the SPA opens straight in. Full /api reads
+        // land in the next dashboard unit.
+        .route("/api/settings/require-login", get(require_login))
+        .route("/api/auth/status", get(auth_status))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(messages))
         .route("/v1/responses", post(responses))
-        .route("/responses", post(responses))
-        .layer(TraceLayer::new_for_http())
-        .with_state(state)
+        .route("/responses", post(responses));
+    // Dashboard SPA pages + assets (9router-go router.go route
+    // set; auth off, so /dashboard is not login-gated here).
+    for path in [
+        "/",
+        "/login",
+        "/callback",
+        "/dashboard",
+        "/media",
+        "/connections",
+        "/add",
+        "/combos",
+        "/analytics",
+        "/terminal",
+        "/keys",
+        "/settings",
+        "/providers",
+        "/usage",
+        "/quota",
+        "/favicon.ico",
+        "/favicon.svg",
+        "/icons.svg",
+        "/sw.js",
+        "/manifest.webmanifest",
+        "/manifest.json",
+    ] {
+        router = router.route(path, get(web_ui::serve));
+    }
+    for path in [
+        "/dashboard/{*rest}",
+        "/media-providers/{*rest}",
+        "/assets/{*rest}",
+        "/providers/{*rest}",
+        "/icons/{*rest}",
+    ] {
+        router = router.route(path, get(web_ui::serve));
+    }
+    router.layer(TraceLayer::new_for_http()).with_state(state)
 }
 
 async fn healthz() -> Json<Value> {
@@ -139,6 +183,22 @@ async fn healthz() -> Json<Value> {
         "status": "ok",
         "name": "9router-rs",
         "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+async fn require_login() -> Json<Value> {
+    Json(json!({
+        "requireLogin": false,
+        "authenticated": true,
+        "tunnelDashboardAccess": false,
+    }))
+}
+
+async fn auth_status() -> Json<Value> {
+    Json(json!({
+        "requireLogin": false,
+        "hasPassword": false,
+        "authenticated": true,
     }))
 }
 

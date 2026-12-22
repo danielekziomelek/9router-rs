@@ -1,0 +1,44 @@
+{
+  "name": "9router-rs-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "9router-rs dashboard (Svelte), vendored from luqman-v1/9router-go web/, built with Vite+ (vp) under the Bun runtime, Bun as package manager, embedded into 9router-rs at compile time. dist/ is never committed; CI builds it.",
+  "scripts": {
+    "dev": "bunx --bun vp dev",
+    "build": "bun scripts/vendor-fonts.ts && tsc -b && bunx --bun vp build && bun scripts/precompress.ts",
+    "lint": "oxlint",
+    "preview": "bunx --bun vp preview",
+    "check:svelte": "svelte-check --tsconfig tsconfig.app.json --output machine",
+    "ratchet:svelte": "bun scripts/svelte-check-ratchet.ts",
+    "vendor:fonts": "bun scripts/vendor-fonts.ts",
+    "precompress": "bun scripts/precompress.ts"
+  },
+  "dependencies": {
+    "clsx": "^2.1.1",
+    "lucide-react": "^1.94.0",
+    "marked": "^18.4.2",
+    "tailwind-merge": "^3.7.3"
+  },
+  "devDependencies": {
+    "@fontsource-variable/inter": "^5.3.2",
+    "@fontsource-variable/jetbrains-mono": "^5.3.1",
+    "@sveltejs/vite-plugin-svelte": "^7.4.0",
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/node": "^26.6.12",
+    "autoprefixer": "^10.7.1",
+    "lucide-svelte": "^1.0.1",
+    "material-symbols": "^0.51.0",
+    "oxlint": "^1.99.0",
+    "postcss": "^8.5.35",
+    "subset-font": "^2.10.0",
+    "svelte": "^5.63.0",
+    "svelte-check": "^4.8.2",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^7.1.2",
+    "vite-plus": "^1.11.1"
+  },
+  "overrides": {
+    "vite": "npm:@voidzero-dev/vite-plus-core@8.4.4001"
+  }
+}

@@ -6,3 +6,7 @@
 *.db-wal
 data/
 .DS_Store
+
+# Dashboard build output: never committed, CI builds it (Bun + vite-plus)
+web/dist/
+web/node_modules/
