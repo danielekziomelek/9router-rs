@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 router-core.workspace = true
 router-providers.workspace = true
+router-translator.workspace = true
 axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true

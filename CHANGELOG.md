@@ -18,6 +18,14 @@
 
 ### Added
 
+- Kilo free lane: catalog classification (`:free` twin dedupe,
+  extra-id gating), config/headers/pace ported from
+  bansos-router-go under rust-anything (1581/1581 exact, gate
+  passed, fuzz 236/236 + 236/236 + 2395/2395), landed as
+  `router-providers::kilo` and wired into the server (merged
+  `/v1/models`, paced Kilo chat). Sandbox probe: 15 Kilo models
+  live, chat 200.
+
 - Zen live gate device-verified on Termux 2026-12-22: catalog live,
   chat 200 streaming with zero rotations.
 

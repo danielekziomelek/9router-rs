@@ -8,6 +8,7 @@
 //! recorded parity check (see `docs/PORTING.md`).
 
 pub mod fingerprint;
+pub mod kilo;
 pub mod zen_catalog;
 pub mod zen_executor;
 pub mod zen_identity;

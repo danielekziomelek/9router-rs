@@ -95,7 +95,7 @@ fn go_int_from_float(f: f64) -> i64 {
     }
 }
 
-fn member(key: &str, value: Value) -> (String, Value) {
+pub(crate) fn member(key: &str, value: Value) -> (String, Value) {
     (key.to_string(), value)
 }
 
@@ -195,7 +195,7 @@ impl ModelDef {
 }
 
 /// `modelDef(partial)`: zero cost spread under the partial's members.
-fn make_model_def(partial: &Value) -> Value {
+pub(crate) fn make_model_def(partial: &Value) -> Value {
     match partial {
         Value::Object(members) => {
             let mut out = Value::Object(vec![member("cost", zero_cost())]);
@@ -358,7 +358,7 @@ pub fn zen_seed_models() -> Vec<ModelDef> {
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::float_cmp)] // Go numValue, exact
-fn num_value(f: f64) -> Value {
+pub(crate) fn num_value(f: f64) -> Value {
     if f == f.trunc() && f.is_finite() && f.abs() < 9e15 {
         Value::from(f as i64)
     } else {
