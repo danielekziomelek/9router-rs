@@ -8,9 +8,11 @@ One-time GitHub settings that cannot live in the repo tree:
 - [ ] Social preview image: `assets/logo.png`
 - [ ] Private vulnerability reporting: on (SECURITY.md depends on it)
 - [ ] Dependabot alerts + security updates: on
-- [ ] Branch protection on `main`: require PR, require conversation
-      resolution; CI is manual-dispatch, so no required status checks
-      until a lane ships
+- [ ] Branch protection on `main` **without** a PR requirement — the
+      workflow is direct-to-main (Muse snapshot pushes + maintainer
+      workflow commits), so requiring PRs would break it. Protect
+      against force-pushes and branch deletion only; CI is
+      manual-dispatch, so no required status checks until a lane ships
 - [ ] Actions: workflow permissions read-only by default (workflows
       declare their own), no cache storage
 

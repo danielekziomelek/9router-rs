@@ -477,6 +477,17 @@ impl Cooldowns {
         }
     }
 
+    /// Snapshot of (model id, cool-until ms) pairs in id
+    /// order, for dashboard reads; expired entries are
+    /// included, the caller filters against its clock.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<(String, i64)> {
+        self.cool_until
+            .iter()
+            .map(|(id, until)| (id.clone(), *until))
+            .collect()
+    }
+
     /// Ids currently parked (expired dropped), for failover picks.
     pub fn cooling_ids(&mut self, now_ms: i64) -> BTreeSet<String> {
         self.cool_until.retain(|_, until| *until > now_ms);

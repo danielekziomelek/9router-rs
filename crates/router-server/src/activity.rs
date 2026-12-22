@@ -229,7 +229,7 @@ impl Tz {
         }
     }
 
-    fn day_start_ms(&self, year: i64, month: u32, day: u32) -> i64 {
+    pub(crate) fn day_start_ms(&self, year: i64, month: u32, day: u32) -> i64 {
         let civil = days_from_civil(year, month, day) * 86_400_000;
         // Local midnight: refine once so a DST transition near
         // midnight uses the offset in effect at midnight.
@@ -348,7 +348,7 @@ fn parse_tzif(data: &[u8]) -> Option<Tz> {
 
 /// Days since 1970-01-01 for a civil date (Howard Hinnant's
 /// algorithm), and its inverse.
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+pub(crate) fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let y = if month <= 2 { year - 1 } else { year };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
@@ -358,7 +358,7 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
+pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = z - era * 146_097;
@@ -375,7 +375,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     )
 }
 
-fn local_civil(tz: &Tz, ts_ms: i64) -> (i64, u32, u32) {
+pub(crate) fn local_civil(tz: &Tz, ts_ms: i64) -> (i64, u32, u32) {
     let local_ms = ts_ms.wrapping_add(tz.offset_at(ts_ms) * 1000);
     civil_from_days(local_ms.div_euclid(86_400_000))
 }
@@ -390,7 +390,7 @@ fn day_key_of(tz: &Tz, ts_ms: i64) -> String {
     format!("{year}-{month:02}-{day:02}")
 }
 
-fn day_start_of(tz: &Tz, ts_ms: i64) -> i64 {
+pub(crate) fn day_start_of(tz: &Tz, ts_ms: i64) -> i64 {
     let (year, month, day) = local_civil(tz, ts_ms);
     tz.day_start_ms(year, month, day)
 }

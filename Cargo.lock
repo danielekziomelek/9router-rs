@@ -924,6 +924,7 @@ name = "router-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "futures-core",
  "router-core",
  "router-providers",
  "router-translator",

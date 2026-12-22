@@ -28,6 +28,15 @@
 
 ### Added
 
+- Dashboard usage/models `/api` reads from 9router-go handlers:
+  usage stats/chart/dashboard/request-details/stream, models
+  inventory/routable/meta/disabled/alias/health/caps/route-check,
+  console logs (+stream), model breakers, cache/compression
+  empty states. Recorded 2498 cases exact under rust-anything;
+  cost stays 0 on the free lanes.
+- `.gitattributes`: vendored `web/` and generated `porting/`
+  evidence no longer skew GitHub language stats.
+
 - Dashboard UI vendored from 9router-go `web/` (Svelte 5, MIT,
   attribution in `web/README.md`), pruned to Zen/Kilo scope
   (unsupported tabs forced hidden, provider artwork pruned),

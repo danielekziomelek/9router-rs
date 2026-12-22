@@ -22,6 +22,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub mod activity;
 pub mod dashboard;
 pub mod dashboard_api;
+pub mod dashboard_models;
+pub mod dashboard_usage;
 pub mod failover;
 pub mod web_ui;
 use std::sync::Mutex;
@@ -209,6 +211,56 @@ fn dashboard_api_routes(
         .route("/api/version/", get(api_version))
         .route("/api/health", get(api_health))
         .route("/api/health/", get(api_health))
+        .route("/api/usage/stats", get(api_usage_stats))
+        .route("/api/usage/stats/", get(api_usage_stats))
+        .route("/api/usage/chart", get(api_usage_chart))
+        .route("/api/usage/chart/", get(api_usage_chart))
+        .route("/api/usage/dashboard", get(api_usage_dashboard))
+        .route("/api/usage/dashboard/", get(api_usage_dashboard))
+        .route("/api/usage/api-keys", get(api_usage_api_keys))
+        .route("/api/usage/api-keys/", get(api_usage_api_keys))
+        .route("/api/usage/request-details", get(api_request_details))
+        .route("/api/usage/request-details/", get(api_request_details))
+        .route("/api/usage/request-details/{id}", get(api_request_detail))
+        .route("/api/usage/stream", get(api_usage_stream))
+        .route("/api/usage/{connection_id}", get(api_connection_usage))
+        .route("/api/cache", get(api_cache))
+        .route("/api/cache/", get(api_cache))
+        .route("/api/cache/entries", get(api_cache_entries))
+        .route("/api/cache/entries/", get(api_cache_entries))
+        .route("/api/analytics/compression", get(api_compression))
+        .route("/api/analytics/compression/", get(api_compression))
+        .route("/api/models", get(api_models_list))
+        .route("/api/models/", get(api_models_list))
+        .route("/api/models/inventory", get(api_models_inventory))
+        .route("/api/models/inventory/", get(api_models_inventory))
+        .route("/api/models/routable", get(api_models_routable))
+        .route("/api/models/routable/", get(api_models_routable))
+        .route("/api/models/meta", get(api_models_meta))
+        .route("/api/models/meta/", get(api_models_meta))
+        .route("/api/models/disabled", get(api_models_disabled))
+        .route("/api/models/disabled/", get(api_models_disabled))
+        .route("/api/models/alias", get(api_models_alias))
+        .route("/api/models/alias/", get(api_models_alias))
+        .route("/api/models/custom", get(api_models_custom))
+        .route("/api/models/custom/", get(api_models_custom))
+        .route("/api/models/deprecations", get(api_models_deprecations))
+        .route("/api/models/deprecations/", get(api_models_deprecations))
+        .route("/api/models/health", get(api_models_health))
+        .route("/api/models/health/", get(api_models_health))
+        .route("/api/models/caps", get(api_models_caps))
+        .route("/api/models/caps/", get(api_models_caps))
+        .route("/api/models/route-check", get(api_models_route_check))
+        .route("/api/models/route-check/", get(api_models_route_check))
+        .route("/api/translator/console-logs", get(api_console_logs))
+        .route("/api/translator/console-logs/", get(api_console_logs))
+        .route("/api/translator/console-logs/level", get(api_console_level))
+        .route(
+            "/api/translator/console-logs/stream",
+            get(api_console_stream),
+        )
+        .route("/api/model-breakers", get(api_model_breakers))
+        .route("/api/model-breakers/", get(api_model_breakers))
     // Dashboard boot contract: auth is off (requireLogin
     // false), so the SPA opens straight in.
 }
@@ -673,6 +725,416 @@ async fn api_version() -> Json<Value> {
 
 async fn api_health() -> Json<Value> {
     Json(dashboard_api::api_health_view())
+}
+
+// ---------- dashboard usage/models /api reads ----------
+
+/// Query value with presence (`None` when the key is absent,
+/// unlike `dashboard::query_get` which answers `""`).
+fn query_opt(query: Option<&str>, key: &str) -> Option<String> {
+    let query = query?;
+    query
+        .split('&')
+        .any(|pair| {
+            !dashboard::query_get(Some(pair), key).is_empty()
+                || pair == key
+                || pair.starts_with(&format!("{key}="))
+        })
+        .then(|| dashboard::query_get(Some(query), key))
+}
+
+fn activity_snapshot(
+    state: &AppState,
+    now: i64,
+) -> (Vec<activity::Event>, Vec<activity::InFlight>) {
+    state.activity.lock().map_or_else(
+        |_| (Vec::new(), Vec::new()),
+        |mut store| (store.get_all_events(), store.get_in_flight(now)),
+    )
+}
+
+async fn api_usage_stats(
+    State(state): State<std::sync::Arc<AppState>>,
+    uri: axum::http::Uri,
+) -> Json<Value> {
+    let now = now_ms();
+    let (events, in_flight) = activity_snapshot(&state, now);
+    let period = dashboard::query_get(uri.query(), "period");
+    let views = query_opt(uri.query(), "views");
+    Json(dashboard_usage::usage_stats_view(
+        &events,
+        &in_flight,
+        &period,
+        views.as_deref(),
+        now,
+        &activity::Tz::local(),
+    ))
+}
+
+async fn api_usage_chart(
+    State(state): State<std::sync::Arc<AppState>>,
+    uri: axum::http::Uri,
+) -> Json<Value> {
+    let now = now_ms();
+    let (events, _) = activity_snapshot(&state, now);
+    let period = dashboard::query_get(uri.query(), "period");
+    Json(dashboard_usage::usage_chart_view(
+        &events,
+        &period,
+        now,
+        &activity::Tz::local(),
+    ))
+}
+
+async fn api_usage_dashboard(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
+    let now = now_ms();
+    let (events, _) = activity_snapshot(&state, now);
+    Json(dashboard_usage::usage_dashboard_view(
+        &events,
+        now,
+        &activity::Tz::local(),
+    ))
+}
+
+async fn api_usage_api_keys(uri: axum::http::Uri) -> Json<Value> {
+    let period = dashboard::query_get(uri.query(), "period");
+    Json(dashboard_usage::usage_api_keys_view(
+        &period,
+        now_ms(),
+        &activity::Tz::local(),
+    ))
+}
+
+async fn api_request_details(
+    State(state): State<std::sync::Arc<AppState>>,
+    uri: axum::http::Uri,
+) -> Json<Value> {
+    let now = now_ms();
+    let (events, _) = activity_snapshot(&state, now);
+    let limit = query_opt(uri.query(), "limit");
+    let offset = query_opt(uri.query(), "offset");
+    let period = dashboard::query_get(uri.query(), "period");
+    Json(dashboard_usage::request_details_view(
+        &events,
+        limit.as_deref(),
+        offset.as_deref(),
+        &period,
+        now,
+        &activity::Tz::local(),
+    ))
+}
+
+async fn api_request_detail(
+    State(state): State<std::sync::Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    let (events, _) = activity_snapshot(&state, now_ms());
+    let (status, view) = dashboard_usage::request_detail_view(&events, &id);
+    reply_response(
+        status,
+        Some("application/json"),
+        view.to_string().into_bytes(),
+    )
+}
+
+async fn api_connection_usage(
+    axum::extract::Path(connection_id): axum::extract::Path<String>,
+) -> Response {
+    let (status, view) = dashboard_usage::connection_usage_view(&connection_id);
+    reply_response(
+        status,
+        Some("application/json"),
+        view.to_string().into_bytes(),
+    )
+}
+
+async fn api_cache(uri: axum::http::Uri) -> Json<Value> {
+    let period = query_opt(uri.query(), "period");
+    let since = query_opt(uri.query(), "since");
+    let trend = query_opt(uri.query(), "trendHours");
+    Json(dashboard_usage::cache_stats_view(
+        period.as_deref(),
+        since.as_deref(),
+        trend.as_deref(),
+        now_ms(),
+        &activity::Tz::local(),
+    ))
+}
+
+async fn api_cache_entries(uri: axum::http::Uri) -> Json<Value> {
+    let page = query_opt(uri.query(), "page");
+    let limit = query_opt(uri.query(), "limit");
+    Json(dashboard_usage::cache_entries_view(
+        page.as_deref(),
+        limit.as_deref(),
+    ))
+}
+
+async fn api_compression(uri: axum::http::Uri) -> Json<Value> {
+    let period = query_opt(uri.query(), "period");
+    let since = query_opt(uri.query(), "since");
+    Json(dashboard_usage::compression_analytics_view(
+        period.as_deref(),
+        since.as_deref(),
+        now_ms(),
+        &activity::Tz::local(),
+    ))
+}
+
+/// Minimal SSE body stream over an mpsc channel (no extra
+/// stream combinator dependency beyond futures-core traits).
+struct SseStream {
+    rx: tokio::sync::mpsc::Receiver<Result<axum::body::Bytes, std::convert::Infallible>>,
+}
+
+impl futures_core::Stream for SseStream {
+    type Item = Result<axum::body::Bytes, std::convert::Infallible>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+fn sse_response(
+    rx: tokio::sync::mpsc::Receiver<Result<axum::body::Bytes, std::convert::Infallible>>,
+) -> Response {
+    let mut response = Response::new(Body::from_stream(SseStream { rx }));
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("text/event-stream"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-cache, no-transform"),
+    );
+    headers.insert(
+        header::CONNECTION,
+        header::HeaderValue::from_static("keep-alive"),
+    );
+    headers.insert("x-accel-buffering", header::HeaderValue::from_static("no"));
+    response
+}
+
+async fn api_usage_stream(State(state): State<std::sync::Arc<AppState>>) -> Response {
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    tokio::spawn(async move {
+        let mut last = String::new();
+        let mut ticks: u64 = 0;
+        loop {
+            let now = now_ms();
+            let (events, in_flight) = activity_snapshot(&state, now);
+            let payload =
+                dashboard_usage::usage_stream_payload(&events, &in_flight, now).to_string();
+            let frame = if payload != last {
+                last = payload.clone();
+                Some(format!("data: {payload}\n\n"))
+            } else if ticks.is_multiple_of(25) && ticks > 0 {
+                Some(": ping\n\n".to_string())
+            } else {
+                None
+            };
+            if let Some(frame) = frame
+                && tx.send(Ok(axum::body::Bytes::from(frame))).await.is_err()
+            {
+                return;
+            }
+            ticks += 1;
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    });
+    sse_response(rx)
+}
+
+fn models_inputs(
+    state: &AppState,
+) -> (
+    Vec<ModelDef>,
+    Vec<router_core::config_store::Combo>,
+    serde_json::Map<String, Value>,
+) {
+    let stored = fresh_stored(state);
+    (
+        catalog_snapshot(state),
+        stored.combos.clone(),
+        raw_config_map(&stored),
+    )
+}
+
+async fn api_models_inventory(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
+    let (catalog, combos, raw) = models_inputs(&state);
+    Json(dashboard_models::inventory_view(&catalog, &combos, &raw))
+}
+
+async fn api_models_routable(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
+    let (catalog, combos, raw) = models_inputs(&state);
+    Json(dashboard_models::routable_view(&catalog, &combos, &raw))
+}
+
+async fn api_models_list(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
+    let (catalog, combos, raw) = models_inputs(&state);
+    Json(dashboard_models::models_list_view(&catalog, &combos, &raw))
+}
+
+async fn api_models_meta(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
+    let (catalog, _, raw) = models_inputs(&state);
+    Json(dashboard_models::meta_view(&catalog, &raw))
+}
+
+async fn api_models_disabled(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
+    let (_, _, raw) = models_inputs(&state);
+    Json(dashboard_models::disabled_view(&raw))
+}
+
+async fn api_models_alias(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
+    let (_, _, raw) = models_inputs(&state);
+    Json(dashboard_models::alias_view(&raw))
+}
+
+async fn api_models_custom(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
+    let (_, _, raw) = models_inputs(&state);
+    Json(dashboard_models::custom_view(&raw))
+}
+
+async fn api_models_deprecations(
+    State(state): State<std::sync::Arc<AppState>>,
+    uri: axum::http::Uri,
+) -> Json<Value> {
+    let (_, _, raw) = models_inputs(&state);
+    let provider = dashboard::query_get(uri.query(), "provider");
+    Json(dashboard_models::deprecations_view(&raw, &provider))
+}
+
+async fn api_models_health(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
+    let (_, _, raw) = models_inputs(&state);
+    Json(dashboard_models::health_view(&raw))
+}
+
+async fn api_models_caps(
+    State(state): State<std::sync::Arc<AppState>>,
+    uri: axum::http::Uri,
+) -> Response {
+    let (catalog, _, raw) = models_inputs(&state);
+    let provider = dashboard::query_get(uri.query(), "provider");
+    let (status, view) = dashboard_models::caps_view(&catalog, &raw, &provider);
+    reply_response(
+        status,
+        Some("application/json"),
+        view.to_string().into_bytes(),
+    )
+}
+
+async fn api_models_route_check(
+    State(state): State<std::sync::Arc<AppState>>,
+    uri: axum::http::Uri,
+) -> Response {
+    let (catalog, combos, raw) = models_inputs(&state);
+    let id = dashboard::query_get(uri.query(), "id");
+    let (status, view) = dashboard_models::route_check_view(&catalog, &combos, &raw, &id);
+    reply_response(
+        status,
+        Some("application/json"),
+        view.to_string().into_bytes(),
+    )
+}
+
+fn console_log_path(state: &AppState) -> std::path::PathBuf {
+    state.data_dir.join("9router-rs.log")
+}
+
+async fn api_console_logs(
+    State(state): State<std::sync::Arc<AppState>>,
+    uri: axum::http::Uri,
+) -> Json<Value> {
+    let limit = dashboard::query_get(uri.query(), "limit")
+        .parse::<usize>()
+        .unwrap_or(0);
+    Json(dashboard_models::console_logs_view(
+        &console_log_path(&state),
+        limit,
+        now_ms(),
+    ))
+}
+
+async fn api_console_level() -> Json<Value> {
+    // Configured filter level: first RUST_LOG directive's level
+    // (or the bare level), default info like the CLI.
+    let raw = std::env::var("RUST_LOG").unwrap_or_default();
+    let level = raw
+        .split(',')
+        .next()
+        .and_then(|directive| directive.rsplit('=').next())
+        .unwrap_or("info");
+    Json(dashboard_models::console_level_view(level))
+}
+
+async fn api_console_stream(State(state): State<std::sync::Arc<AppState>>) -> Response {
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    tokio::spawn(async move {
+        let path = console_log_path(&state);
+        let mut seen: Vec<String> = Vec::new();
+        let mut ticks: u64 = 0;
+        loop {
+            let tail = dashboard_models::console_log_tail(&path, 200);
+            let fresh: Vec<String> = if tail.len() >= seen.len() && tail[..seen.len()] == seen[..] {
+                tail[seen.len()..].to_vec()
+            } else {
+                tail.clone()
+            };
+            if ticks == 0 {
+                let entries = dashboard_models::console_entries_from_lines(
+                    &tail,
+                    &dashboard_api::format_rfc3339(now_ms()),
+                );
+                if let Some(frame) = dashboard_models::console_stream_init_frame(&entries)
+                    && tx.send(Ok(axum::body::Bytes::from(frame))).await.is_err()
+                {
+                    return;
+                }
+            } else {
+                for line in &fresh {
+                    let entries = dashboard_models::console_entries_from_lines(
+                        std::slice::from_ref(line),
+                        &dashboard_api::format_rfc3339(now_ms()),
+                    );
+                    for entry in &entries {
+                        let frame = dashboard_models::console_stream_line_frame(entry);
+                        if tx.send(Ok(axum::body::Bytes::from(frame))).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                if fresh.is_empty()
+                    && ticks.is_multiple_of(25)
+                    && tx
+                        .send(Ok(axum::body::Bytes::from(": ping\n\n")))
+                        .await
+                        .is_err()
+                {
+                    return;
+                }
+            }
+            seen = tail;
+            ticks += 1;
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    });
+    sse_response(rx)
+}
+
+async fn api_model_breakers(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
+    let cooldowns = state
+        .cooldowns
+        .lock()
+        .map_or_default(|guard| guard.snapshot());
+    Json(dashboard_models::model_breakers_view(
+        &cooldowns,
+        &catalog_snapshot(&state),
+        now_ms(),
+    ))
 }
 
 async fn fetch_catalog(state: &AppState) -> Vec<ModelDef> {
