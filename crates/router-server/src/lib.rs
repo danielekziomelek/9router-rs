@@ -74,11 +74,26 @@ async fn fetch_catalog(state: &AppState) -> Vec<ModelDef> {
 }
 
 async fn fetch_catalog_live(state: &AppState) -> Option<Vec<ModelDef>> {
+    // Hard outer bound: per-request timeouts do not cover every stage
+    // (DNS/connect on some platforms), and a hung catalog fetch must
+    // degrade to the seed catalog, never wedge the handler.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(25),
+        fetch_catalog_live_inner(state),
+    )
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn fetch_catalog_live_inner(state: &AppState) -> Option<Vec<ModelDef>> {
+    tracing::info!("catalog fetch: building client");
     let client = router_providers::fingerprint::bun_client().ok()?;
     let headers = {
         let mut store = state.store.lock().await;
         store.opencode_headers(None, true, now_ms()).ok()?
     };
+    tracing::info!("catalog fetch: listing");
     let listing = client
         .get(format!("{ZEN_MODELS_URL}/models"))
         .timeout(std::time::Duration::from_secs(6))
@@ -88,6 +103,7 @@ async fn fetch_catalog_live(state: &AppState) -> Option<Vec<ModelDef>> {
         .ok()?;
     let listing_status = i64::from(listing.status().as_u16());
     let listing_body = listing.text().await.ok()?;
+    tracing::info!(status = listing_status, "catalog fetch: index");
     let index = client
         .get(MODELS_DEV_URL)
         .timeout(std::time::Duration::from_secs(10))
@@ -96,6 +112,7 @@ async fn fetch_catalog_live(state: &AppState) -> Option<Vec<ModelDef>> {
         .ok()?;
     let index_status = i64::from(index.status().as_u16());
     let index_body = index.text().await.ok()?;
+    tracing::info!(status = index_status, "catalog fetch: classify");
     classify_catalog_fetch(listing_status, &listing_body, index_status, &index_body)
 }
 
@@ -218,6 +235,7 @@ async fn chat_completions(
         async move {
             let response = client
                 .post(&url)
+                .timeout(std::time::Duration::from_secs(120))
                 .headers(to_header_map(&headers))
                 .body(payload)
                 .send()

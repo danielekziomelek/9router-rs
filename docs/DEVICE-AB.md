@@ -8,16 +8,27 @@ counts on device. This is the A/B: same prompt through
 
 ## Build on Termux (fish)
 
+Prerequisites: an Android NDK with `ANDROID_NDK_HOME` set
+(`btls-sys` needs it for the bindgen sysroot even on native Termux)
+and Termux `clang` for `libclang`. BoringSSL compiles against the
+NDK libc++ (`std::__ndk1`), so the final link needs the NDK's
+static libc++ — scoped to the target via cargo config, because
+`RUSTFLAGS` would also poison build scripts:
+
 ```fish
-pkg install rust git
+pkg install rust git clang
 git clone https://github.com/jamesandrs/9router-rs
 cd 9router-rs
-cargo build --release -p router-cli
+mkdir -p ~/ndk-cxx .cargo
+cp $ANDROID_NDK_TOOLCHAINS/sysroot/usr/lib/aarch64-linux-android/libc++_static.a $ANDROID_NDK_TOOLCHAINS/sysroot/usr/lib/aarch64-linux-android/libc++abi.a ~/ndk-cxx/
+printf '[target.aarch64-linux-android]\nrustflags = ["-L", "%s/ndk-cxx", "-l", "static=c++_static", "-l", "static=c++abi"]\n' $HOME > .cargo/config.toml
+env LIBCLANG_PATH=$PREFIX/lib cargo build --release -p router-cli
 ```
 
-BoringSSL (`btls`) builds C++ — first build is slow and needs
-storage headroom. A build failure here is itself the Termux bionic
-verdict; capture the first error block.
+(`ANDROID_NDK_TOOLCHAINS` = `$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-arm64`
+for the bionic NDK.) BoringSSL (`btls`) builds C++ — first build is
+slow and needs storage headroom. Verified building + serving on
+Termux 2026-12-22.
 
 ## Probe (fish)
 
