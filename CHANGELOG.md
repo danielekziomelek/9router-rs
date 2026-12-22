@@ -18,6 +18,13 @@
 
 ### Added
 
+- Translator sub-unit A: responses encode/decode (non-stream)
+  ported from bansos-router-go under rust-anything (1893/1893
+  exact, gate passed, fuzz 1454/1454 + 1450/1450 + 2876/2876),
+  landed as `router-translator::responses` and wired into the Zen
+  executor's responses-wire outbound (zen-executor re-recorded
+  912/912). Stream translation and Anthropic are next.
+
 - Kilo free lane: catalog classification (`:free` twin dedupe,
   extra-id gating), config/headers/pace ported from
   bansos-router-go under rust-anything (1581/1581 exact, gate

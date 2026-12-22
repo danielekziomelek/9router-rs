@@ -7,7 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"regexp"
+	"strconv"
 
+	"github.com/jamesandrs/bansos-router-go/internal/jsonv"
+	"github.com/jamesandrs/bansos-router-go/internal/protocols"
 	"github.com/jamesandrs/bansos-router-go/internal/upstreams"
 )
 
@@ -71,10 +75,73 @@ func ZenClientErrorJSON(status int64, typ string, message string, retryAfter int
 	return string(data)
 }
 
+var zenMintedRE = regexp.MustCompile(`^(call|chatcmpl|msg|fc|resp)_[0-9a-z]+$`)
+
+// zenNormalizeMinted replaces freshly minted ids (not present in the
+// input) with per-kind placeholders preserving distinctness, as in
+// the translator-responses unit.
+func zenNormalizeMinted(out jsonv.Value, known map[string]bool) jsonv.Value {
+	placeholders := map[string]string{}
+	counts := map[string]int{}
+	var walk func(v jsonv.Value) jsonv.Value
+	walk = func(v jsonv.Value) jsonv.Value {
+		switch v.Kind() {
+		case jsonv.KindString:
+			str, _ := v.AsString()
+			if known[str] {
+				return v
+			}
+			m := zenMintedRE.FindStringSubmatch(str)
+			if m == nil {
+				return v
+			}
+			if p, ok := placeholders[str]; ok {
+				return jsonv.Str(p)
+			}
+			counts[m[1]]++
+			p := m[1] + "_<minted" + strconv.Itoa(counts[m[1]]) + ">"
+			placeholders[str] = p
+			return jsonv.Str(p)
+		case jsonv.KindArray:
+			items := make([]jsonv.Value, 0, len(v.Items()))
+			for _, item := range v.Items() {
+				items = append(items, walk(item))
+			}
+			return jsonv.Array(items...)
+		case jsonv.KindObject:
+			members := make([]jsonv.Member, 0, len(v.Members()))
+			for _, m := range v.Members() {
+				members = append(members, jsonv.Member{Key: m.Key, Value: walk(m.Value)})
+			}
+			return jsonv.Object(members...)
+		}
+		return v
+	}
+	return walk(out)
+}
+
+func zenKnownStrings(v jsonv.Value, known map[string]bool) {
+	switch v.Kind() {
+	case jsonv.KindString:
+		if str, ok := v.AsString(); ok {
+			known[str] = true
+		}
+	case jsonv.KindArray:
+		for _, item := range v.Items() {
+			zenKnownStrings(item, known)
+		}
+	case jsonv.KindObject:
+		for _, m := range v.Members() {
+			known[m.Key] = true
+			zenKnownStrings(m.Value, known)
+		}
+	}
+}
+
 // ZenAttemptPlanJSON replicates the Zen attempt build in forward():
 // model set, clamp, transform, prompt_cache_key on responses wire,
-// ordered encode on chat wire (responses encode goes through the
-// translator unit, so the transformed body is returned there).
+// then the encode closure (responses wire: ordered bytes parsed and
+// encoded through ChatToResponsesBody; chat wire: ordered marshal).
 func ZenAttemptPlanJSON(bodyJSON string, modelID string, wireAPI string, maxTokens int64, reasoning bool, session string) (string, error) {
 	body, err := parseBody(bodyJSON)
 	if err != nil {
@@ -98,10 +165,21 @@ func ZenAttemptPlanJSON(bodyJSON string, modelID string, wireAPI string, maxToke
 	if responsesWire && session != "" {
 		transformed["prompt_cache_key"] = session
 	}
+	ordered := orderedMarshalWithOrder(transformed, nil, 0)
 	if responsesWire {
-		return marshalBody(transformed)
+		if parsed, perr := jsonv.Parse(ordered); perr == nil {
+			if v, err := protocols.ChatToResponsesBody(parsed, current.ID); err == nil {
+				known := map[string]bool{}
+				if input, ierr := jsonv.Parse([]byte(bodyJSON)); ierr == nil {
+					zenKnownStrings(input, known)
+				}
+				known[modelID] = true
+				known[session] = true
+				return zenNormalizeMinted(v, known).String(), nil
+			}
+		}
 	}
-	return string(orderedMarshalWithOrder(transformed, nil, 0)), nil
+	return string(ordered), nil
 }
 
 // ZenCatalogFetchJSON records FetchCatalog via the upstreams helper.

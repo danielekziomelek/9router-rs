@@ -14,6 +14,7 @@
 use std::collections::BTreeMap;
 
 use router_translator::ordered::ordered_marshal_with_order;
+use router_translator::responses::chat_to_responses_body;
 use router_translator::value::Value;
 
 use crate::zen_catalog::{ModelDef, zen_classify_catalog};
@@ -236,11 +237,30 @@ pub fn retry_headers(error: &ClientError) -> BTreeMap<String, String> {
 #[derive(Debug, Clone)]
 pub struct AttemptPlan {
     pub transformed: Value,
-    /// Ordered wire bytes on the chat wire; on the responses wire
-    /// the translator unit encodes, so this is the ordered form of
-    /// the transformed body as a placeholder-free fallback.
+    /// Wire bytes: ordered marshal on the chat wire; on the
+    /// responses wire the ordered bytes parsed back and encoded
+    /// through `chat_to_responses_body`, exactly as the original's
+    /// `encode` closure does (translator sub-unit A).
     pub outbound: Vec<u8>,
     pub responses_wire: bool,
+    pub model_id: String,
+}
+
+/// Encode a transformed body for the wire, as the original's
+/// `encode` closure: responses wire goes ordered-bytes -> parse ->
+/// `ChatToResponsesBody` -> `String()`; anything else (or a parse
+/// failure) is the ordered marshal.
+fn encode_outbound(transformed: &Value, responses_wire: bool, model_id: &str) -> Vec<u8> {
+    let ordered = match transformed {
+        Value::Object(members) => ordered_marshal_with_order(members, &[]),
+        _ => Vec::new(),
+    };
+    if responses_wire && let Ok(parsed) = Value::parse_bytes(&ordered) {
+        return chat_to_responses_body(&parsed, model_id)
+            .to_json_string()
+            .into_bytes();
+    }
+    ordered
 }
 
 /// Build a Zen attempt: model set, clamp, transform,
@@ -262,14 +282,12 @@ pub fn attempt_plan(
     if responses_wire && !session.is_empty() {
         obj_set(&mut transformed, "prompt_cache_key", Value::from(session));
     }
-    let outbound = match &transformed {
-        Value::Object(members) => ordered_marshal_with_order(members, &[]),
-        _ => Vec::new(),
-    };
+    let outbound = encode_outbound(&transformed, responses_wire, model_id);
     AttemptPlan {
         transformed,
         outbound,
         responses_wire,
+        model_id: model_id.to_string(),
     }
 }
 
@@ -390,10 +408,7 @@ where
                 Value::from(session.as_str()),
             );
         }
-        let outbound = match &payload {
-            Value::Object(members) => ordered_marshal_with_order(members, &[]),
-            _ => Vec::new(),
-        };
+        let outbound = encode_outbound(&payload, plan.responses_wire, &plan.model_id);
         match send(url.to_string(), headers.clone(), outbound).await {
             Ok((s, h, b)) => {
                 status = s;
@@ -445,6 +460,26 @@ mod tests {
         assert_eq!(error.status, 503);
         assert!(error.retryable);
         assert_eq!(error.retry_after_sec, 30);
+    }
+
+    #[test]
+    fn responses_wire_outbound_is_encoded() {
+        let body = parse_request_body(
+            r#"{"model":"x","messages":[{"role":"system","content":"be terse"},{"role":"user","content":"hi"}]}"#,
+        )
+        .expect("parse");
+        let plan = attempt_plan(&body, "m1", "responses", 0, false, "ses_1");
+        let outbound = String::from_utf8(plan.outbound).expect("utf8");
+        assert!(
+            outbound.contains(r#""input":[{"role":"user""#),
+            "{outbound}"
+        );
+        assert!(outbound.contains(r#""instructions":"#), "{outbound}");
+        assert!(
+            outbound.contains(r#""prompt_cache_key":"ses_1""#),
+            "{outbound}"
+        );
+        assert!(!outbound.contains(r#""messages""#), "{outbound}");
     }
 
     #[test]
