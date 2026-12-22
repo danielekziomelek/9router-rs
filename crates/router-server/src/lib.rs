@@ -1283,25 +1283,23 @@ async fn probe_model(state: &std::sync::Arc<AppState>, model: &str) -> Value {
     let latency = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
     match result {
         Ok(Ok(reply)) => {
-            let body: Value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
-            let has_choices = body
-                .get("choices")
-                .and_then(Value::as_array)
-                .is_some_and(|choices| !choices.is_empty());
-            if reply.status == 200 && has_choices {
-                json!({ "ok": true, "latencyMs": latency, "status": 200 })
-            } else {
-                let message = body
-                    .pointer("/error/message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("empty reply");
-                json!({
-                    "ok": false,
-                    "latencyMs": latency,
-                    "status": reply.status,
-                    "error": format!("HTTP {}: {message}", reply.status),
-                })
-            }
+            // The probe verdict reads the reply a chat client
+            // would see (Go dispatchProbe -> HandleChatCompletions):
+            // Zen forces upstream SSE even for stream:false, so
+            // the raw body is an event stream, not completion
+            // JSON. Fold/translate first, then judge.
+            let request = parsed.clone();
+            let (status, _content_type, body) =
+                tokio::task::spawn_blocking(move || transform_chat_reply(reply, &request))
+                    .await
+                    .unwrap_or_else(|_| {
+                        (
+                            502,
+                            Some("application/json".to_string()),
+                            br#"{"error":{"message":"translation failed"}}"#.to_vec(),
+                        )
+                    });
+            probe_verdict(status, &body, latency)
         }
         Ok(Err(err)) => json!({
             "ok": false,
@@ -1315,6 +1313,115 @@ async fn probe_model(state: &std::sync::Arc<AppState>, model: &str) -> Value {
             "error": "probe timed out",
         }),
     }
+}
+
+/// Go `chatVerdict` over the folded chat reply: an error
+/// envelope under HTTP 200, a provider-reported non-success
+/// status, then no completion at all. A length-limited
+/// reasoning-only reply is a pass with a note.
+#[allow(clippy::too_many_lines)] // verdict sequence mirrors Go chatVerdict order
+fn probe_verdict(status: u16, body: &[u8], latency: i64) -> Value {
+    let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let error_message = match parsed.get("error") {
+        Some(Value::String(text)) if !text.is_empty() => Some(text.clone()),
+        Some(error) => error
+            .get("message")
+            .and_then(Value::as_str)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string),
+        None => None,
+    };
+    if status != 200 {
+        let detail = error_message
+            .or_else(|| {
+                ["msg", "message", "detail"]
+                    .iter()
+                    .find_map(|key| parsed.get(key).and_then(Value::as_str))
+                    .filter(|m| !m.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        let error = if detail.is_empty() {
+            format!("HTTP {status}")
+        } else {
+            format!("HTTP {status}: {detail}")
+        };
+        return json!({
+            "ok": false,
+            "latencyMs": latency,
+            "status": status,
+            "error": error,
+        });
+    }
+    if let Some(message) = error_message {
+        return json!({
+            "ok": false,
+            "latencyMs": latency,
+            "status": status,
+            "error": message,
+        });
+    }
+    if let Some(provider_status) = parsed.get("status").and_then(Value::as_str)
+        && !matches!(provider_status, "" | "200" | "0")
+        && let Some(text) = ["msg", "message"]
+            .iter()
+            .find_map(|key| parsed.get(key).and_then(Value::as_str))
+            .filter(|m| !m.is_empty())
+    {
+        return json!({
+            "ok": false,
+            "latencyMs": latency,
+            "status": status,
+            "error": format!("Provider status {provider_status}: {text}"),
+        });
+    }
+    let choice = parsed
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first());
+    let Some(choice) = choice else {
+        return json!({
+            "ok": false,
+            "latencyMs": latency,
+            "status": status,
+            "error": "Provider returned no completion choices for this model",
+        });
+    };
+    let message = choice.get("message");
+    let content = message
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let reasoning = [
+        "reasoning",
+        "reasoning_content",
+        "thinking",
+        "thinking_content",
+    ]
+    .iter()
+    .find_map(|key| {
+        message
+            .and_then(|m| m.get(key))
+            .and_then(Value::as_str)
+            .filter(|r| !r.is_empty())
+    });
+    let has_tool_calls = message
+        .and_then(|m| m.get("tool_calls"))
+        .and_then(Value::as_array)
+        .is_some_and(|calls| !calls.is_empty());
+    if choice.get("finish_reason").and_then(Value::as_str) == Some("length")
+        && reasoning.is_some()
+        && content.trim().is_empty()
+        && !has_tool_calls
+    {
+        return json!({
+            "ok": true,
+            "latencyMs": latency,
+            "status": status,
+            "note": "reasoning-only response (length-limited)",
+        });
+    }
+    json!({ "ok": true, "latencyMs": latency, "status": status })
 }
 
 async fn api_connection_test(State(state): State, path: web::Path<String>) -> Response {
@@ -4378,6 +4485,51 @@ mod tests {
         let text = String::from_utf8(body).expect("utf8");
         assert!(text.contains(r#""content":"hi""#), "{text}");
         assert!(text.contains(r#""prompt_tokens":3"#), "{text}");
+    }
+
+    #[test]
+    fn probe_verdict_reads_folded_sse_reply() {
+        // Device probe 2026-12-22: Zen forces SSE upstream
+        // for stream:false; judging the raw body read a
+        // healthy model as "HTTP 200: empty reply".
+        let request = TtValue::parse(r#"{"model":"big-pickle","stream":false}"#).expect("parse");
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let (status, _, body) =
+            transform_chat_reply(reply(200, "text/event-stream", sse, false), &request);
+        let verdict = probe_verdict(status, &body, 12);
+        assert_eq!(verdict["ok"], json!(true), "{verdict}");
+        assert_eq!(verdict["status"], json!(200));
+        // Reasoning-only length-limited fold passes with note.
+        let sse = "data: {\"choices\":[{\"delta\":{\"reasoning\":\"thinking\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n";
+        let (status, _, body) =
+            transform_chat_reply(reply(200, "text/event-stream", sse, false), &request);
+        let verdict = probe_verdict(status, &body, 12);
+        assert_eq!(verdict["ok"], json!(true), "{verdict}");
+        assert_eq!(
+            verdict["note"],
+            json!("reasoning-only response (length-limited)")
+        );
+    }
+
+    #[test]
+    fn probe_verdict_failure_shapes() {
+        let empty = probe_verdict(200, b"", 5);
+        assert_eq!(empty["ok"], json!(false));
+        assert_eq!(
+            empty["error"],
+            json!("Provider returned no completion choices for this model")
+        );
+        let envelope = probe_verdict(200, br#"{"error":{"message":"quota exhausted"}}"#, 5);
+        assert_eq!(envelope["error"], json!("quota exhausted"));
+        let http = probe_verdict(429, br#"{"error":{"message":"slow down"}}"#, 5);
+        assert_eq!(http["error"], json!("HTTP 429: slow down"));
+        assert_eq!(http["status"], json!(429));
+        let content = probe_verdict(
+            200,
+            br#"{"choices":[{"message":{"content":"hi"},"finish_reason":"stop"}]}"#,
+            5,
+        );
+        assert_eq!(content["ok"], json!(true));
     }
 
     #[test]

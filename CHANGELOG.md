@@ -19,6 +19,16 @@
 
 ### Fixed
 
+- Connection toggle from the dashboard now lands: the UI sends
+  numeric `isActive: 1/0`, which the update handler ignored
+  (bool-only parsing), answering `isActive: true` either way.
+  Flag fields accept bool, number, and string spellings.
+- Model test no longer reports a healthy Zen model as
+  `HTTP 200: empty reply`: the probe judged the raw forced-SSE
+  upstream body instead of the folded chat completion. It now
+  folds first and applies the Go verdict (error envelope,
+  provider status, no-choices, reasoning-only note).
+
 - JSON string parser was O(n^2): it revalidated UTF-8 of the whole
   remaining input per character, wedging `/v1/models` for minutes
   on device while classifying the multi-MB models.dev index.

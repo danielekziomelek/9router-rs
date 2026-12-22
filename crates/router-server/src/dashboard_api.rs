@@ -640,7 +640,7 @@ fn is_connection_media_active(data: &Map<String, Value>) -> bool {
         .is_some_and(flag_off)
 }
 
-fn parse_media_bool(value: &Value) -> Option<bool> {
+pub(crate) fn parse_media_bool(value: &Value) -> Option<bool> {
     match value {
         Value::Bool(b) => Some(*b),
         Value::Number(n) => n.as_f64().map(|f| f != 0.0),
@@ -881,7 +881,7 @@ pub fn synthetic_connections_state(
         else {
             continue;
         };
-        if let Some(active) = state.get("isActive").and_then(Value::as_bool) {
+        if let Some(active) = state.get("isActive").and_then(parse_media_bool) {
             conn.is_active = i64::from(active);
         }
         if let Some(priority) = state.get("priority").and_then(Value::as_i64) {

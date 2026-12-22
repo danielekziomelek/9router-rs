@@ -35,7 +35,7 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::dashboard_api::{format_rfc3339, parse_rfc3339_ms};
+use crate::dashboard_api::{format_rfc3339, parse_media_bool, parse_rfc3339_ms};
 use crate::dashboard_writes::{WriteOutcome, error, ok, ok_no_write};
 
 /// Named-gap refusal message for custom/key provider work.
@@ -153,7 +153,7 @@ pub fn connection_flags(raw: &Map<String, Value>, id: &str) -> (bool, i64) {
     let state = connection_state(raw, id);
     let is_active = state
         .and_then(|s| s.get("isActive"))
-        .and_then(Value::as_bool)
+        .and_then(parse_media_bool)
         .unwrap_or(true);
     let priority = state
         .and_then(|s| s.get("priority"))
@@ -244,13 +244,19 @@ pub fn connection_update(raw: &Map<String, Value>, id: &str, body: &str) -> Writ
     }
 
     let (was_active, _) = connection_flags(raw, id);
+    // The vendored UI toggles with numeric 1/0 (list emits
+    // isActive as 1/0) while Go's handler parses bool only;
+    // accept bool, number and "true"/"1"/"false"/"0" alike
+    // (Go parseMediaBool shapes) so the UI toggle lands.
     let is_active = payload
         .get("isActive")
-        .and_then(Value::as_bool)
+        .and_then(parse_media_bool)
         .unwrap_or(was_active);
-    // Go fast path: a bool isActive with no other recognized
-    // field answers the short shape (unknown fields ride along).
-    let only_active = payload.get("isActive").is_some_and(Value::is_boolean)
+    // Go fast path: an isActive-only update answers the
+    // short shape (unknown fields ride along).
+    let only_active = payload
+        .get("isActive")
+        .is_some_and(|v| parse_media_bool(v).is_some())
         && [
             "name",
             "priority",
@@ -268,7 +274,11 @@ pub fn connection_update(raw: &Map<String, Value>, id: &str, body: &str) -> Writ
         .all(|field| !payload.contains_key(*field))
         && ["ignoreRateLimit", "mediaEnabled", "isMediaActive"]
             .iter()
-            .all(|field| !payload.get(*field).is_some_and(Value::is_boolean))
+            .all(|field| {
+                payload
+                    .get(*field)
+                    .is_none_or(|v| parse_media_bool(v).is_none())
+            })
         && !payload.get("disabledKinds").is_some_and(Value::is_array)
         && payload
             .get("apiKey")
@@ -284,7 +294,7 @@ pub fn connection_update(raw: &Map<String, Value>, id: &str, body: &str) -> Writ
             *entry = Value::Object(Map::new());
         }
         let entry = entry.as_object_mut().expect("object entry");
-        if let Some(active) = payload.get("isActive").and_then(Value::as_bool) {
+        if let Some(active) = payload.get("isActive").and_then(parse_media_bool) {
             entry.insert("isActive".to_string(), json!(active));
         }
         if let Some(name) = payload
@@ -313,11 +323,11 @@ pub fn connection_update(raw: &Map<String, Value>, id: &str, body: &str) -> Writ
         // Go stores media flags as given but deletes a false
         // ignoreRateLimit / non-true allowPrivateNetworking.
         for field in ["mediaEnabled", "isMediaActive"] {
-            if let Some(flag) = payload.get(field).and_then(Value::as_bool) {
+            if let Some(flag) = payload.get(field).and_then(parse_media_bool) {
                 entry.insert(field.to_string(), json!(flag));
             }
         }
-        if let Some(flag) = payload.get("ignoreRateLimit").and_then(Value::as_bool) {
+        if let Some(flag) = payload.get("ignoreRateLimit").and_then(parse_media_bool) {
             if flag {
                 entry.insert("ignoreRateLimit".to_string(), json!(true));
             } else {
@@ -327,7 +337,7 @@ pub fn connection_update(raw: &Map<String, Value>, id: &str, body: &str) -> Writ
         if payload.contains_key("allowPrivateNetworking") {
             if payload
                 .get("allowPrivateNetworking")
-                .and_then(Value::as_bool)
+                .and_then(parse_media_bool)
                 == Some(true)
             {
                 entry.insert("allowPrivateNetworking".to_string(), json!(true));
@@ -411,16 +421,7 @@ pub fn connection_media_active(raw: &Map<String, Value>, id: &str) -> bool {
         return true;
     };
     // Go parseMediaBool: bool, number, "false"/"0"/"true"/"1".
-    let media_flag = |field: &str| match state.get(field) {
-        Some(Value::Bool(flag)) => Some(*flag),
-        Some(Value::Number(number)) => number.as_f64().map(|n| n != 0.0),
-        Some(Value::String(text)) => match text.trim().to_ascii_lowercase().as_str() {
-            "false" | "0" => Some(false),
-            "true" | "1" => Some(true),
-            _ => None,
-        },
-        _ => None,
-    };
+    let media_flag = |field: &str| state.get(field).and_then(parse_media_bool);
     if ["mediaEnabled", "isMediaActive"]
         .iter()
         .any(|field| media_flag(field) == Some(false))
@@ -2578,6 +2579,32 @@ mod tests {
         );
         let state = out.raw.expect("persisted");
         assert_eq!(connection_flags(&state, "kilocode"), (false, 2));
+        // Device probe 2026-12-22: the UI toggles numeric
+        // 1/0 (list emits isActive as 1/0); 0 must land.
+        let off = connection_update(&base, "kilocode", r#"{"isActive":0}"#);
+        assert_eq!(
+            off.body,
+            json!({ "status": "ok", "id": "kilocode", "isActive": false })
+        );
+        let off_state = off.raw.expect("persisted");
+        assert_eq!(connection_flags(&off_state, "kilocode"), (false, 2));
+        let on = connection_update(&off_state, "kilocode", r#"{"isActive":1}"#);
+        assert_eq!(on.body["isActive"], json!(true));
+        assert_eq!(
+            connection_flags(&on.raw.expect("persisted"), "kilocode"),
+            (true, 2)
+        );
+        // String spellings + media flags, same falsy class.
+        let media = connection_update(
+            &base,
+            "opencode",
+            r#"{"isActive":"0","mediaEnabled":0,"isMediaActive":"false"}"#,
+        );
+        assert_eq!(media.body["isActive"], json!(false));
+        assert_eq!(media.body["mediaEnabled"], json!(false));
+        let media_state = media.raw.expect("persisted");
+        assert!(!connection_flags(&media_state, "opencode").0);
+        assert!(!connection_media_active(&media_state, "opencode"));
         let renamed = connection_update(
             &state,
             "opencode",
