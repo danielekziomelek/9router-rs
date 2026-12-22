@@ -24,16 +24,18 @@ pub mod dashboard;
 pub mod dashboard_api;
 pub mod dashboard_models;
 pub mod dashboard_usage;
+pub mod dashboard_writes;
 pub mod failover;
 pub mod web_ui;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::body::Body;
+use axum::extract::Path;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use router_core::Config;
 use router_providers::kilo::{
@@ -58,7 +60,16 @@ struct AppState {
     catalog_refreshing: AtomicBool,
     kilo_config: KiloConfig,
     kilo_pacer: tokio::sync::Mutex<KiloPacer>,
-    stored: router_core::config_store::StoredConfig,
+    /// Live stored config; dashboard writes replace it and
+    /// persist `config.json`, so combo/settings changes apply
+    /// without a restart.
+    stored: Mutex<router_core::config_store::StoredConfig>,
+    /// Console log filter level set from the dashboard
+    /// (`None` = derive from `RUST_LOG`).
+    console_level: Mutex<Option<String>>,
+    /// Console clear epoch: bumped on clear so SSE streams
+    /// emit Go's `{"type":"clear"}` frame.
+    console_clear_epoch: Mutex<u64>,
     cooldowns: Mutex<failover::Cooldowns>,
     config_invalid: bool,
     config_file: std::path::PathBuf,
@@ -70,7 +81,17 @@ struct AppState {
     activity: Mutex<activity::ActivityStore>,
 }
 
+/// Clone of the live stored config (dashboard writes swap
+/// it under the lock; readers take a snapshot).
+fn stored_snapshot(state: &AppState) -> router_core::config_store::StoredConfig {
+    state.stored.lock().map_or_else(
+        |_| router_core::config_store::default_config(),
+        |g| g.clone(),
+    )
+}
+
 /// Build the application router.
+#[allow(clippy::too_many_lines)] // route table
 pub fn app(config: &Config) -> Router {
     // Kilo key/models: env wins, stored config file is the
     // fallback (same precedence as bind/port).
@@ -93,7 +114,9 @@ pub fn app(config: &Config) -> Router {
         catalog: Mutex::new(None),
         kilo_pacer: tokio::sync::Mutex::new(KiloPacer::new(kilo_config.pace_ms)),
         kilo_config,
-        stored: config.stored.clone(),
+        stored: Mutex::new(config.stored.clone()),
+        console_level: Mutex::new(None),
+        console_clear_epoch: Mutex::new(0),
         cooldowns: Mutex::new(failover::Cooldowns::new()),
         config_invalid: config.config_invalid,
         config_file: router_core::config_store::config_file(&config.data_dir),
@@ -183,12 +206,23 @@ pub fn app(config: &Config) -> Router {
 
 /// Dashboard core `/api` read routes, trailing-slash
 /// variants included like the bansos reads.
+#[allow(clippy::too_many_lines)] // route table
 fn dashboard_api_routes(
     router: Router<std::sync::Arc<AppState>>,
 ) -> Router<std::sync::Arc<AppState>> {
     router
-        .route("/api/settings", get(api_settings))
-        .route("/api/settings/", get(api_settings))
+        .route(
+            "/api/settings",
+            get(api_settings)
+                .put(api_settings_write)
+                .patch(api_settings_write),
+        )
+        .route(
+            "/api/settings/",
+            get(api_settings)
+                .put(api_settings_write)
+                .patch(api_settings_write),
+        )
         .route("/api/connections", get(api_connections))
         .route("/api/connections/", get(api_connections))
         .route("/api/providers/catalog", get(api_providers_catalog))
@@ -200,8 +234,17 @@ fn dashboard_api_routes(
             "/api/providers/suggested-models/",
             get(api_suggested_models),
         )
-        .route("/api/combos", get(api_combos))
-        .route("/api/combos/", get(api_combos))
+        .route("/api/combos", get(api_combos).post(api_combo_create))
+        .route("/api/combos/", get(api_combos).post(api_combo_create))
+        .route("/api/combos/reconcile", post(api_combo_reconcile))
+        .route(
+            "/api/combos/{id}",
+            put(api_combo_update).delete(api_combo_delete),
+        )
+        .route("/api/combos/{id}/smart/preview", post(api_combo_preview))
+        .route("/api/combos/{id}/smart/load", post(api_combo_load))
+        .route("/api/playground/chat", post(api_playground_chat))
+        .route("/api/system/restart", post(api_system_restart))
         .route("/api/provider-nodes", get(api_provider_nodes))
         .route("/api/provider-nodes/", get(api_provider_nodes))
         .route("/api/keys", get(api_keys))
@@ -225,10 +268,16 @@ fn dashboard_api_routes(
         .route("/api/usage/request-details/{id}", get(api_request_detail))
         .route("/api/usage/stream", get(api_usage_stream))
         .route("/api/usage/{connection_id}", get(api_connection_usage))
-        .route("/api/cache", get(api_cache))
-        .route("/api/cache/", get(api_cache))
-        .route("/api/cache/entries", get(api_cache_entries))
-        .route("/api/cache/entries/", get(api_cache_entries))
+        .route("/api/cache", get(api_cache).delete(api_cache_delete))
+        .route("/api/cache/", get(api_cache).delete(api_cache_delete))
+        .route(
+            "/api/cache/entries",
+            get(api_cache_entries).delete(api_cache_entry_delete),
+        )
+        .route(
+            "/api/cache/entries/",
+            get(api_cache_entries).delete(api_cache_entry_delete),
+        )
         .route("/api/analytics/compression", get(api_compression))
         .route("/api/analytics/compression/", get(api_compression))
         .route("/api/models", get(api_models_list))
@@ -241,27 +290,73 @@ fn dashboard_api_routes(
         .route("/api/models/meta/", get(api_models_meta))
         .route("/api/models/disabled", get(api_models_disabled))
         .route("/api/models/disabled/", get(api_models_disabled))
-        .route("/api/models/alias", get(api_models_alias))
-        .route("/api/models/alias/", get(api_models_alias))
-        .route("/api/models/custom", get(api_models_custom))
-        .route("/api/models/custom/", get(api_models_custom))
+        .route(
+            "/api/models/disabled/{provider}",
+            put(api_models_disabled_write),
+        )
+        .route("/api/models/auto-disable", post(api_models_auto_disable))
+        .route(
+            "/api/models/alias",
+            get(api_models_alias)
+                .put(api_models_alias_write)
+                .delete(api_models_alias_delete),
+        )
+        .route(
+            "/api/models/alias/",
+            get(api_models_alias)
+                .put(api_models_alias_write)
+                .delete(api_models_alias_delete),
+        )
+        .route(
+            "/api/models/custom",
+            get(api_models_custom).post(api_models_custom_write),
+        )
+        .route(
+            "/api/models/custom/",
+            get(api_models_custom).post(api_models_custom_write),
+        )
+        .route("/api/models/custom/{key}", delete(api_models_custom_delete))
+        .route(
+            "/api/providers/{provider}/models",
+            delete(api_provider_models_delete),
+        )
         .route("/api/models/deprecations", get(api_models_deprecations))
         .route("/api/models/deprecations/", get(api_models_deprecations))
-        .route("/api/models/health", get(api_models_health))
-        .route("/api/models/health/", get(api_models_health))
+        .route(
+            "/api/models/health",
+            get(api_models_health).put(api_models_health_write),
+        )
+        .route(
+            "/api/models/health/",
+            get(api_models_health).put(api_models_health_write),
+        )
         .route("/api/models/caps", get(api_models_caps))
         .route("/api/models/caps/", get(api_models_caps))
         .route("/api/models/route-check", get(api_models_route_check))
         .route("/api/models/route-check/", get(api_models_route_check))
-        .route("/api/translator/console-logs", get(api_console_logs))
-        .route("/api/translator/console-logs/", get(api_console_logs))
-        .route("/api/translator/console-logs/level", get(api_console_level))
+        .route(
+            "/api/translator/console-logs",
+            get(api_console_logs).delete(api_console_clear),
+        )
+        .route(
+            "/api/translator/console-logs/",
+            get(api_console_logs).delete(api_console_clear),
+        )
+        .route(
+            "/api/translator/console-logs/level",
+            get(api_console_level).put(api_console_level_write),
+        )
         .route(
             "/api/translator/console-logs/stream",
             get(api_console_stream),
         )
         .route("/api/model-breakers", get(api_model_breakers))
         .route("/api/model-breakers/", get(api_model_breakers))
+        .route("/api/model-breakers/reset", post(api_breakers_reset_all))
+        .route(
+            "/api/model-breakers/{provider}/{model}/reset",
+            post(api_breaker_reset),
+        )
     // Dashboard boot contract: auth is off (requireLogin
     // false), so the SPA opens straight in.
 }
@@ -293,7 +388,7 @@ async fn auth_status() -> Json<Value> {
 async fn providers(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
     // Stored config summary; the Kilo API key itself never leaves
     // the process, only whether one is set.
-    let mut config = serde_json::to_value(&state.stored).unwrap_or_else(|_| json!({}));
+    let mut config = serde_json::to_value(stored_snapshot(&state)).unwrap_or_else(|_| json!({}));
     if let Some(object) = config.as_object_mut() {
         object.remove("kiloApiKey");
         // Local upstream entries carry their own keys; strip
@@ -308,7 +403,7 @@ async fn providers(State(state): State<std::sync::Arc<AppState>>) -> Json<Value>
         }
         object.insert(
             "kiloApiKeySet".to_string(),
-            json!(!state.stored.kilo_api_key.is_empty()),
+            json!(!stored_snapshot(&state).kilo_api_key.is_empty()),
         );
         object.insert("invalid".to_string(), json!(state.config_invalid));
         object.insert(
@@ -344,7 +439,7 @@ fn relay_visible(state: &AppState) -> dashboard::RelayState {
     let content = std::fs::read(state.data_dir.join("relay-state.json")).ok();
     dashboard::visible_relay(
         dashboard::parse_relay_state(content.as_deref()),
-        &state.stored.security,
+        &stored_snapshot(state).security,
     )
 }
 
@@ -355,7 +450,7 @@ async fn health(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
         state.catalog_ready.load(Ordering::Relaxed),
         state.catalog_refreshing.load(Ordering::Relaxed),
         &relay_visible(&state),
-        &state.stored.security,
+        &stored_snapshot(&state).security,
     ))
 }
 
@@ -366,7 +461,7 @@ async fn status(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
         i64::from(state.bind.port()),
         &catalog_snapshot(&state),
         &relay_visible(&state),
-        &state.stored.security,
+        &stored_snapshot(&state).security,
     ))
 }
 
@@ -445,7 +540,7 @@ async fn dashboard_config(
     let warnings = router_core::config_store::load_config_warnings(&path, content.as_deref());
     // Running settings: stored config with the effective
     // bind/port this process actually serves.
-    let mut running = state.stored.clone();
+    let mut running = stored_snapshot(&state);
     running.port = i64::from(state.bind.port());
     running.bind = state.bind.ip().to_string();
     let view = dashboard::config_view(&dashboard::ConfigViewInput {
@@ -510,7 +605,11 @@ async fn dashboard_doctor(
         &state.config_file.display().to_string(),
         content.as_deref(),
     );
-    let view = dashboard::doctor_view(env!("CARGO_PKG_VERSION"), &warnings, &state.stored.security);
+    let view = dashboard::doctor_view(
+        env!("CARGO_PKG_VERSION"),
+        &warnings,
+        &stored_snapshot(&state).security,
+    );
     reply_response(200, Some("application/json"), view.to_string().into_bytes())
 }
 
@@ -518,7 +617,7 @@ async fn dashboard_relay(State(state): State<std::sync::Arc<AppState>>) -> Json<
     let content = std::fs::read(state.data_dir.join("relay-state.json")).ok();
     Json(dashboard::relay_view(
         content.as_deref(),
-        &state.stored.security,
+        &stored_snapshot(&state).security,
     ))
 }
 
@@ -530,7 +629,7 @@ async fn dashboard_relay(State(state): State<std::sync::Arc<AppState>>) -> Json<
 fn fresh_stored(state: &AppState) -> router_core::config_store::StoredConfig {
     match std::fs::read(&state.config_file) {
         Ok(content) => router_core::config_store::load_from_bytes(Some(&content)).0,
-        Err(_) => state.stored.clone(),
+        Err(_) => stored_snapshot(state),
     }
 }
 
@@ -726,6 +825,417 @@ async fn api_version() -> Json<Value> {
 
 async fn api_health() -> Json<Value> {
     Json(dashboard_api::api_health_view())
+}
+
+// ---------- dashboard writes (dashboard_writes) ----------
+
+/// Persist the raw config map to `config.json` atomically
+/// (tmp + rename, 0600 like the recorded atomic write) and
+/// swap the live stored config so writes apply without a
+/// restart. Returns Go's 500 shape on failure.
+fn persist_raw(state: &AppState, raw: &serde_json::Map<String, Value>) -> Result<(), Response> {
+    let body = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&Value::Object(raw.clone()))
+            .unwrap_or_else(|_| "{}".to_string())
+    );
+    let tmp = state.config_file.with_extension("json.tmp");
+    let write = (|| -> std::io::Result<()> {
+        if let Some(parent) = state.config_file.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&tmp, body.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        }
+        std::fs::rename(&tmp, &state.config_file)
+    })();
+    if let Err(err) = write {
+        return Err(reply_response(
+            500,
+            Some("application/json"),
+            json!({
+                "error": {
+                    "message": err.to_string(),
+                    "type": "server_error",
+                    "code": "internal_server_error",
+                }
+            })
+            .to_string()
+            .into_bytes(),
+        ));
+    }
+    let (stored, _) = router_core::config_store::load_from_bytes(Some(body.as_bytes()));
+    if let Ok(mut guard) = state.stored.lock() {
+        *guard = stored;
+    }
+    Ok(())
+}
+
+/// Run one pure write core against the fresh raw map,
+/// persist when it changed, answer its status/body.
+#[allow(clippy::needless_pass_by_value)] // outcome consumed by caller convention
+fn run_write(state: &AppState, outcome: dashboard_writes::WriteOutcome) -> Response {
+    if let Some(raw) = &outcome.raw
+        && let Err(response) = persist_raw(state, raw)
+    {
+        return response;
+    }
+    reply_response(
+        outcome.status,
+        Some("application/json"),
+        outcome.body.to_string().into_bytes(),
+    )
+}
+
+fn fresh_raw(state: &AppState) -> serde_json::Map<String, Value> {
+    raw_config_map(&fresh_stored(state))
+}
+
+async fn api_settings_write(
+    State(state): State<std::sync::Arc<AppState>>,
+    body: String,
+) -> Response {
+    let outcome = dashboard_writes::settings_write(&fresh_raw(&state), &body);
+    if outcome.status != 200 {
+        return run_write(&state, outcome);
+    }
+    // Go answers the full sanitized settings (GET shape).
+    if let Some(raw) = &outcome.raw
+        && let Err(response) = persist_raw(&state, raw)
+    {
+        return response;
+    }
+    let stored = fresh_stored(&state);
+    Json(dashboard_api::settings_view(
+        &raw_config_map(&stored),
+        &stored.plugins,
+    ))
+    .into_response()
+}
+
+async fn api_combo_create(State(state): State<std::sync::Arc<AppState>>, body: String) -> Response {
+    run_write(
+        &state,
+        dashboard_writes::combo_create(&fresh_raw(&state), &body),
+    )
+}
+
+async fn api_combo_update(
+    State(state): State<std::sync::Arc<AppState>>,
+    Path(id): Path<String>,
+    body: String,
+) -> Response {
+    run_write(
+        &state,
+        dashboard_writes::combo_update(&fresh_raw(&state), &id, &body),
+    )
+}
+
+async fn api_combo_delete(
+    State(state): State<std::sync::Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    run_write(
+        &state,
+        dashboard_writes::combo_delete(&fresh_raw(&state), &id),
+    )
+}
+
+/// Catalog ids smart rules can claim: bare published ids.
+fn candidate_ids(state: &AppState) -> Vec<String> {
+    let mut ids: Vec<String> = catalog_snapshot(state)
+        .iter()
+        .map(|model| model.id.clone())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+async fn api_combo_preview(
+    State(state): State<std::sync::Arc<AppState>>,
+    Path(id): Path<String>,
+    body: String,
+) -> Response {
+    run_write(
+        &state,
+        dashboard_writes::combo_smart(
+            &fresh_raw(&state),
+            &id,
+            &body,
+            &candidate_ids(&state),
+            false,
+        ),
+    )
+}
+
+async fn api_combo_load(
+    State(state): State<std::sync::Arc<AppState>>,
+    Path(id): Path<String>,
+    body: String,
+) -> Response {
+    run_write(
+        &state,
+        dashboard_writes::combo_smart(&fresh_raw(&state), &id, &body, &candidate_ids(&state), true),
+    )
+}
+
+async fn api_combo_reconcile(
+    State(state): State<std::sync::Arc<AppState>>,
+    uri: axum::http::Uri,
+) -> Response {
+    let id = query_opt(uri.query(), "id");
+    run_write(
+        &state,
+        dashboard_writes::combo_reconcile(
+            &fresh_raw(&state),
+            id.as_deref(),
+            &candidate_ids(&state),
+        ),
+    )
+}
+
+/// Playground: validate + rebuild, then forward through the
+/// same chat machinery (combo/failover/activity included);
+/// the reply is the chat lane's verbatim, SSE when streamed.
+async fn api_playground_chat(
+    State(state): State<std::sync::Arc<AppState>>,
+    caller_headers: HeaderMap,
+    body: String,
+) -> Response {
+    let chat = match dashboard_writes::playground_body(&body) {
+        Ok(chat) => chat,
+        Err(outcome) => return run_write(&state, outcome),
+    };
+    let text = chat.to_string();
+    let Some(parsed) = parse_request_body(&text) else {
+        return error_response(400, "", "invalid request body", 0);
+    };
+    let started = std::time::Instant::now();
+    match forward_chat(&state, &caller_headers, &parsed, "playground", started).await {
+        Ok(reply) => {
+            let request = parsed.clone();
+            let (status, content_type, body) =
+                tokio::task::spawn_blocking(move || transform_chat_reply(reply, &request))
+                    .await
+                    .unwrap_or_else(|_| {
+                        (
+                            502,
+                            Some("application/json".to_string()),
+                            br#"{"error":{"message":"translation failed","type":"api_error"}}"#
+                                .to_vec(),
+                        )
+                    });
+            reply_response(status, content_type.as_deref(), body)
+        }
+        Err(e) => error_response(e.status, &e.typ, &e.message, e.retry_after_ms),
+    }
+}
+
+/// System restart: validate like Go, answer, then re-exec
+/// this binary with its original arguments after a short
+/// delay so the response flushes first. The listener fd is
+/// close-on-exec, so the new image rebinds the same port.
+async fn api_system_restart(headers: HeaderMap, body: String) -> Response {
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok());
+    if let Some(outcome) = dashboard_writes::restart_validate(content_type, &body) {
+        return reply_response(
+            outcome.status,
+            Some("application/json"),
+            outcome.body.to_string().into_bytes(),
+        );
+    }
+    tokio::spawn(async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        restart_process();
+    });
+    Json(json!({ "success": true, "restarting": true })).into_response()
+}
+
+#[cfg(unix)]
+fn restart_process() {
+    use std::os::unix::process::CommandExt as _;
+    let Ok(exe) = std::env::current_exe() else {
+        tracing::error!("restart: current_exe unavailable");
+        return;
+    };
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let err = std::process::Command::new(exe).args(&args).exec(); // SPAWNS: system restart re-execs this binary, as the original restart handler does
+    tracing::error!(%err, "restart: re-exec failed");
+}
+
+#[cfg(not(unix))]
+fn restart_process() {
+    tracing::error!("restart: re-exec unsupported on this platform");
+}
+
+async fn api_models_custom_write(
+    State(state): State<std::sync::Arc<AppState>>,
+    body: String,
+) -> Response {
+    run_write(
+        &state,
+        dashboard_writes::custom_model_write(&fresh_raw(&state), &body),
+    )
+}
+
+async fn api_models_custom_delete(
+    State(state): State<std::sync::Arc<AppState>>,
+    Path(key): Path<String>,
+) -> Response {
+    run_write(
+        &state,
+        dashboard_writes::custom_model_delete(&fresh_raw(&state), &key),
+    )
+}
+
+async fn api_provider_models_delete(
+    State(state): State<std::sync::Arc<AppState>>,
+    Path(provider): Path<String>,
+) -> Response {
+    run_write(
+        &state,
+        dashboard_writes::provider_models_delete(&fresh_raw(&state), &provider),
+    )
+}
+
+async fn api_models_disabled_write(
+    State(state): State<std::sync::Arc<AppState>>,
+    Path(provider): Path<String>,
+    body: String,
+) -> Response {
+    run_write(
+        &state,
+        dashboard_writes::disabled_write(&fresh_raw(&state), &provider, &body),
+    )
+}
+
+async fn api_models_auto_disable(
+    State(state): State<std::sync::Arc<AppState>>,
+    body: String,
+) -> Response {
+    run_write(
+        &state,
+        dashboard_writes::auto_disable_write(&fresh_raw(&state), &body),
+    )
+}
+
+async fn api_models_health_write(
+    State(state): State<std::sync::Arc<AppState>>,
+    body: String,
+) -> Response {
+    run_write(
+        &state,
+        dashboard_writes::health_write(&fresh_raw(&state), &body),
+    )
+}
+
+async fn api_models_alias_write(
+    State(state): State<std::sync::Arc<AppState>>,
+    body: String,
+) -> Response {
+    run_write(
+        &state,
+        dashboard_writes::alias_write(&fresh_raw(&state), &body),
+    )
+}
+
+async fn api_models_alias_delete(
+    State(state): State<std::sync::Arc<AppState>>,
+    uri: axum::http::Uri,
+) -> Response {
+    let alias = query_opt(uri.query(), "alias");
+    run_write(
+        &state,
+        dashboard_writes::alias_delete(&fresh_raw(&state), alias.as_deref()),
+    )
+}
+
+async fn api_cache_delete(uri: axum::http::Uri) -> Response {
+    let model = query_opt(uri.query(), "model");
+    let signature = query_opt(uri.query(), "signature");
+    let stale = query_opt(uri.query(), "staleMs");
+    let outcome =
+        dashboard_writes::cache_delete(model.as_deref(), signature.as_deref(), stale.as_deref());
+    reply_response(
+        outcome.status,
+        Some("application/json"),
+        outcome.body.to_string().into_bytes(),
+    )
+}
+
+async fn api_cache_entry_delete(uri: axum::http::Uri) -> Response {
+    let id = query_opt(uri.query(), "id");
+    let signature = query_opt(uri.query(), "signature");
+    let outcome = dashboard_writes::cache_entry_delete(id.as_deref(), signature.as_deref());
+    reply_response(
+        outcome.status,
+        Some("application/json"),
+        outcome.body.to_string().into_bytes(),
+    )
+}
+
+async fn api_breakers_reset_all(State(state): State<std::sync::Arc<AppState>>) -> Response {
+    if let Ok(mut cooldowns) = state.cooldowns.lock() {
+        cooldowns.clear_all();
+    }
+    Json(json!({ "status": "ok" })).into_response()
+}
+
+async fn api_breaker_reset(
+    State(state): State<std::sync::Arc<AppState>>,
+    Path((provider, model)): Path<(String, String)>,
+) -> Response {
+    let outcome = dashboard_writes::breaker_reset(&provider, &model);
+    if outcome.status == 200
+        && let Ok(mut cooldowns) = state.cooldowns.lock()
+    {
+        // Cooldowns key by bare model id; the provider segment
+        // is validated, not keyed (single-lane ids are bare).
+        cooldowns.clear(&model);
+    }
+    reply_response(
+        outcome.status,
+        Some("application/json"),
+        outcome.body.to_string().into_bytes(),
+    )
+}
+
+async fn api_console_level_write(
+    State(state): State<std::sync::Arc<AppState>>,
+    body: String,
+) -> Response {
+    let outcome = dashboard_writes::console_level_write(&body);
+    if outcome.status == 200
+        && let Some(level) = outcome.body.get("level").and_then(Value::as_str)
+        && let Ok(mut guard) = state.console_level.lock()
+    {
+        *guard = Some(level.to_string());
+    }
+    reply_response(
+        outcome.status,
+        Some("application/json"),
+        outcome.body.to_string().into_bytes(),
+    )
+}
+
+async fn api_console_clear(State(state): State<std::sync::Arc<AppState>>) -> Response {
+    // Truncate the daemon log (append-mode writers continue
+    // at offset 0) and bump the epoch so streams emit clear.
+    let path = console_log_path(&state);
+    let _ = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&path);
+    if let Ok(mut epoch) = state.console_clear_epoch.lock() {
+        *epoch += 1;
+    }
+    Json(json!({ "success": true })).into_response()
 }
 
 // ---------- dashboard usage/models /api reads ----------
@@ -1060,9 +1570,14 @@ async fn api_console_logs(
     ))
 }
 
-async fn api_console_level() -> Json<Value> {
-    // Configured filter level: first RUST_LOG directive's level
-    // (or the bare level), default info like the CLI.
+async fn api_console_level(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
+    // Dashboard-set level wins; else first RUST_LOG
+    // directive's level (or the bare level), default info.
+    if let Ok(level) = state.console_level.lock()
+        && let Some(level) = level.as_deref()
+    {
+        return Json(dashboard_models::console_level_view(level));
+    }
     let raw = std::env::var("RUST_LOG").unwrap_or_default();
     let level = raw
         .split(',')
@@ -1078,7 +1593,22 @@ async fn api_console_stream(State(state): State<std::sync::Arc<AppState>>) -> Re
         let path = console_log_path(&state);
         let mut seen: Vec<String> = Vec::new();
         let mut ticks: u64 = 0;
+        let mut epoch = state.console_clear_epoch.lock().map_or(0, |e| *e);
         loop {
+            let current_epoch = state.console_clear_epoch.lock().map_or(0, |e| *e);
+            if current_epoch != epoch {
+                epoch = current_epoch;
+                seen = Vec::new();
+                if tx
+                    .send(Ok(axum::body::Bytes::from(
+                        dashboard_models::console_stream_clear_frame(),
+                    )))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
             let tail = dashboard_models::console_log_tail(&path, 200);
             let fresh: Vec<String> = if tail.len() >= seen.len() && tail[..seen.len()] == seen[..] {
                 tail[seen.len()..].to_vec()
@@ -1261,7 +1791,7 @@ async fn models(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
         .collect();
     // Stored combos are listed as combo/<name> and execute with
     // member-order failover in the forward path.
-    for combo in &state.stored.combos {
+    for combo in &stored_snapshot(&state).combos {
         data.push(json!({
             "id": router_core::config_store::combo_id(&combo.name),
             "object": "model",
@@ -1547,7 +2077,7 @@ async fn forward_chat_inner(
         .unwrap_or("big-pickle")
         .to_string();
     let catalog = fetch_catalog(state).await;
-    let combo = failover::find_combo(&state.stored.combos, &requested, |id| {
+    let combo = failover::find_combo(&stored_snapshot(state).combos, &requested, |id| {
         failover::resolve_model(&catalog, id).is_some()
     })
     .cloned();
@@ -1564,7 +2094,8 @@ async fn forward_chat_inner(
         return Err(forward_error(400, format!("unknown model: {requested}")));
     };
 
-    let security = &state.stored.security;
+    let security_owned = stored_snapshot(state).security;
+    let security = &security_owned;
     let allowed = failover::failover_allowed(
         caller_headers
             .get("x-bansos-no-failover")
@@ -1690,7 +2221,7 @@ async fn forward_chat_inner(
 
         // Same-model retry on 429/5xx within the total wait budget.
         let mut waited_ms: i64 = 0;
-        for retry in 0..state.stored.retry.max_retries {
+        for retry in 0..stored_snapshot(state).retry.max_retries {
             let decision = failover::retry_decision(
                 allowed,
                 i64::from(reply.status),
@@ -1702,7 +2233,7 @@ async fn forward_chat_inner(
                     .map_or("", String::as_str),
                 retry,
                 waited_ms,
-                state.stored.retry.max_timeout_seconds,
+                stored_snapshot(state).retry.max_timeout_seconds,
             );
             let Some((retry_ms, wait_ms)) = decision else {
                 break;

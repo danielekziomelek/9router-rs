@@ -494,6 +494,17 @@ impl Cooldowns {
         self.cool_until.keys().cloned().collect()
     }
 
+    /// Lift one model's cooldown park (dashboard breaker
+    /// reset); absent ids are a no-op like Go's reset.
+    pub fn clear(&mut self, id: &str) {
+        self.cool_until.remove(id);
+    }
+
+    /// Lift every cooldown park (dashboard reset-all).
+    pub fn clear_all(&mut self) {
+        self.cool_until.clear();
+    }
+
     /// Apply a transient mark and read back the wait bansos reports
     /// (`CooldownRemainingMs` after marking for refused/429).
     pub fn apply_mark(&mut self, id: &str, transient: Transient, now_ms: i64) -> i64 {

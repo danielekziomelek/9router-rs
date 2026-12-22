@@ -36,6 +36,15 @@
 
 ### Added
 
+- Dashboard writes from 9router-go handlers: settings
+  PUT/PATCH, combos CRUD + smart preview/load/reconcile,
+  models custom/disabled/auto-disable/health/alias writes,
+  cache deletes, model-breaker resets, console level/clear,
+  playground chat, and system restart (real re-exec), all
+  persisted over `config.json` and live-applied without a
+  restart. Recorded 134/134 exact against the Go handlers.
+  Keys CRUD/enforcement stays undecided and unimplemented.
+
 - Dashboard usage/models `/api` reads from 9router-go handlers:
   usage stats/chart/dashboard/request-details/stream, models
   inventory/routable/meta/disabled/alias/health/caps/route-check,

@@ -1115,8 +1115,8 @@ pub fn providers_client_view(
 /// `GET /api/combos`: bare array; `models` is a JSON string
 /// (the Go row shape), strategy resolves raw
 /// `comboStrategies[name].strategy` over raw `comboStrategy`
-/// over `"fallback"`. No kind/customPrompt/autoMembers:
-/// stored combos carry none. Timestamps are empty — the
+/// over `"fallback"`. kind/customPrompt/matchRules come
+/// from raw `comboMeta` (writes unit). Timestamps empty — the
 /// config file records none.
 pub fn combos_view(combos: &[Combo], raw: &Map<String, Value>) -> Value {
     let global_strategy = raw
@@ -1137,7 +1137,12 @@ pub fn combos_view(combos: &[Combo], raw: &Map<String, Value>) -> Value {
                     .filter(|s| !s.is_empty())
                     .or(global_strategy)
                     .unwrap_or("fallback");
-                json!({
+                let meta = raw
+                    .get("comboMeta")
+                    .and_then(Value::as_object)
+                    .and_then(|all| all.get(&combo.name))
+                    .and_then(Value::as_object);
+                let mut row = json!({
                     "id": combo.name,
                     "name": combo.name,
                     "models": Value::Array(
@@ -1147,7 +1152,15 @@ pub fn combos_view(combos: &[Combo], raw: &Map<String, Value>) -> Value {
                     "strategy": strategy,
                     "createdAt": "",
                     "updatedAt": "",
-                })
+                });
+                if let Some(meta) = meta {
+                    for key in ["kind", "customPrompt", "matchRules", "fallbackStatusCodes"] {
+                        if let Some(value) = meta.get(key) {
+                            row[key] = value.clone();
+                        }
+                    }
+                }
+                row
             })
             .collect(),
     )
