@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it } from 'vite-plus/test'
 import { formatPlanExpiry, getPlanBadge, planLabel } from './planBadge'
 
 const NOW = new Date('2026-11-26T00:00:00Z').getTime()

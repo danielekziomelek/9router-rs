@@ -322,7 +322,7 @@ let supportsReconnect = $derived(
         // replaced) so the proxy/rotate keys saved by the free-provider card
         // survive a round-robin toggle.
         updated[providerId] = {
-          ...(updated[providerId] || {}),
+          ...updated[providerId],
           fallbackStrategy: 'round-robin',
           stickyRoundRobinLimit: Number(sticky) || 3
         }
@@ -899,21 +899,21 @@ let supportsReconnect = $derived(
            the first click on any priority chevron. -->
       <div class="relative z-50 flex min-w-0 flex-col divide-y divide-black/[0.03] dark:divide-white/[0.03] max-h-[500px] overflow-y-auto pr-1">
         {#each tabConnections as conn, idx (conn.id)}
-          {@const isFirst = idx === 0}
-          {@const isLast = idx === providerConnections.length - 1}
-          {@const isSelected = selectedConnIds.includes(conn.id)}
-          {@const status = oneByOneStatuses[conn.id]}
-          {@const specificData = conn.providerSpecificData as Record<string, unknown> | undefined}
-          {@const assignedPoolId = (typeof specificData?.proxyPoolId === 'string' ? specificData.proxyPoolId : null)}
-          {@const proxyBadge = proxyBadgeFor(conn)}
-          {@const lastErr = normalizeLastError(conn.lastError || status?.error) || ''}
-          {@const priorityNum = conn.priority ?? idx + 1}
-          {@const isConnActive = conn.isActive === 1}
-          {@const cooldownInfo = getCooldownInfo(conn)}
+          {const isFirst = $derived(idx === 0)}
+          {const isLast = $derived(idx === providerConnections.length - 1)}
+          {const isSelected = $derived(selectedConnIds.includes(conn.id))}
+          {const status = $derived(oneByOneStatuses[conn.id])}
+          {const specificData = $derived(conn.providerSpecificData as Record<string, unknown> | undefined)}
+          {const assignedPoolId = $derived(typeof specificData?.proxyPoolId === 'string' ? specificData.proxyPoolId : null)}
+          {const proxyBadge = $derived(proxyBadgeFor(conn))}
+          {const lastErr = $derived(normalizeLastError(conn.lastError || status?.error) || '')}
+          {const priorityNum = $derived(conn.priority ?? idx + 1)}
+          {const isConnActive = $derived(conn.isActive === 1)}
+          {const cooldownInfo = $derived(getCooldownInfo(conn))}
           <!-- badgeFor owns the precedence between the live probe and the
                connection's persisted testStatus; the markup below only renders
                the verdict it returns. -->
-          {@const connBadge = badgeFor(status, conn.testStatus, lastErr)}
+          {const connBadge = $derived(badgeFor(status, conn.testStatus, lastErr))}
           {#if tabMatches(conn)}
           <div class="flex min-w-0 items-stretch">
             <!-- Multi-select checkbox -->
@@ -1043,7 +1043,7 @@ let supportsReconnect = $derived(
                            second). Absent when the tier is unknown — the badge
                            never guesses. -->
                       {#if providerId === 'codex'}
-                        {@const codexPlan = planLabel(typeof specificData?.chatgptPlanType === 'string' ? specificData.chatgptPlanType : null)}
+                        {const codexPlan = $derived(planLabel(typeof specificData?.chatgptPlanType === 'string' ? specificData.chatgptPlanType : null))}
                         {#if codexPlan}
                           <span
                             data-codex-plan-badge
@@ -1056,8 +1056,8 @@ let supportsReconnect = $derived(
                       {/if}
                       <!-- Freebuff Session status badge -->
                       {#if isFreebuff}
-                        {@const fbSess = freebuffSessions[conn.id]}
-                        {@const boundModel = fbSess?.currentModel || (specificData?.freebuffModel as string) || (specificData?.assignedModel as string)}
+                        {const fbSess = $derived(freebuffSessions[conn.id])}
+                        {const boundModel = $derived(fbSess?.currentModel || (specificData?.freebuffModel as string) || (specificData?.assignedModel as string))}
                         {#if fbSess?.status === 'active' || boundModel}
                           <span
                             class="inline-flex items-center gap-1 rounded-full font-semibold px-2 py-0.5 text-[10px] bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20"
@@ -1104,8 +1104,8 @@ let supportsReconnect = $derived(
                       {/if}
                       <!-- Last error tooltip -->
                       {#if lastErr && lastErr !== 'Provider test not supported'}
-                        {@const isModelScoped = Boolean(conn.lastErrorModel)}
-                        {@const isHealthy = connBadge !== 'error'}
+                        {const isModelScoped = $derived(Boolean(conn.lastErrorModel))}
+                        {const isHealthy = $derived(connBadge !== 'error')}
                         <div
                           class="flex items-center gap-1 min-w-0 max-w-full sm:max-w-[360px]"
                           title={isModelScoped ? `[${conn.lastErrorModel}] ${lastErr}` : lastErr}

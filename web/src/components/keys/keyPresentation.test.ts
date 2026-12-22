@@ -2,7 +2,7 @@
 // contract (issue #2626): the server trims the name and the note, keeps a
 // blank note as "cleared", and reads a missing field as "leave it alone". The
 // helpers below are pinned here so the dialog cannot drift from that.
-import { describe, expect, it } from 'bun:test'
+import { describe, expect, it } from 'vite-plus/test'
 import type { APIKey } from '../../api/client'
 import { API_KEY_NAME_MAX, API_KEY_NOTE_MAX, keyEditPayload, keyNote } from './keyPresentation'
 

@@ -173,8 +173,8 @@
   <!-- List of skill cards -->
   <div class="space-y-3">
     {#each skills as skill (skill.id)}
-      {@const rawUrl = getSkillRawUrl(skill.id)}
-      {@const isCopied = !!copiedMap[skill.id]}
+      {const rawUrl = $derived(getSkillRawUrl(skill.id))}
+      {const isCopied = $derived(!!copiedMap[skill.id])}
       <div
         class="flex flex-col gap-3 p-4 rounded-[14px] border shadow-[var(--shadow-soft)] transition-colors {skill.isEntry
           ? 'border-brand-500/40 bg-brand-500/5'

@@ -9,7 +9,7 @@
  * SkillsView.test.ts and AddCustomModelModal.test.ts since `bun test` has no
  * DOM).
  */
-import { describe, expect, it } from 'bun:test'
+import { describe, expect, it } from 'vite-plus/test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { compile } from 'svelte/compiler'

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test'
+import { describe, expect, it } from 'vite-plus/test'
 import { oidcClientSecretUpdate } from './oidcSettings'
 
 // Issue #1749: a blank secret field must preserve the stored secret, so the

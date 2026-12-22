@@ -20,7 +20,7 @@ import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { afterEach, describe, expect, it } from 'bun:test'
+import { afterEach, describe, expect, it } from 'vite-plus/test'
 
 import { precompress } from './precompress'
 
@@ -85,7 +85,9 @@ describe('precompress', () => {
     }
   })
 
-  it('never writes a variant that is larger, when only one encoder is larger', () => {
+  // Explicit timeout: brotli over the 2 MiB fixture takes >5s (vitest's
+  // default; bun test had no per-test cap).
+  it('never writes a variant that is larger, when only one encoder is larger', { timeout: 60_000 }, () => {
     const root = scaffold()
     // gzip's window is 32 KiB and brotli's is 4 MiB, so a file whose
     // redundancy sits farther apart than 32 KiB compresses under brotli and

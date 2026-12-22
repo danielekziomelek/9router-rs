@@ -164,14 +164,10 @@
 
 {#if isOpen}
   <div class="fixed inset-0 z-50 flex items-center justify-center p-4">
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
       class="absolute inset-0 bg-black/50 backdrop-blur-sm"
       onclick={dismiss}
-      onkeydown={(e) => e.key === 'Escape' && dismiss()}
-      role="button"
-      tabindex="-1"
-      aria-label="Close background"
+      role="presentation"
     ></div>
 
     <div

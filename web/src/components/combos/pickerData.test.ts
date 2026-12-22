@@ -1,10 +1,8 @@
 import assert from 'node:assert'
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
-import { beforeEach, describe, it } from 'node:test'
+import { beforeEach, describe, it } from 'vite-plus/test'
 import type { Combo, ProviderConnection, ProviderNode } from '../../api/client'
 import { __setProviderCatalogForTest } from '../../lib/providers'
-import { parseProviderRegistry } from '../../lib/providers.registry-test'
+import { loadProviderCatalogForTest } from '../../lib/providers.registry-test'
 import {
   fetchLiveProviderModels,
   liveEntryId,
@@ -14,9 +12,8 @@ import {
   resolveModelPickerGroups,
 } from './pickerData'
 
-const registryItems = parseProviderRegistry(
-  readFileSync(resolve(import.meta.dirname, '../../../../internal/providers/provider_registry.go'), 'utf8'),
-)
+// Catalog: Go registry upstream, ./models-derived in 9router-rs.
+const registryItems = loadProviderCatalogForTest()
 
 function conn(id: string, provider: string, isActive: number): ProviderConnection {
   return {

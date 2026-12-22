@@ -272,7 +272,7 @@
             </thead>
             <tbody>
               {#each runResult.models as m (m.providerId)}
-                {@const badge = statusBadge(m.status)}
+                {const badge = $derived(statusBadge(m.status))}
                 <tr class="border-b border-border-subtle last:border-0 align-top">
                   <td class="py-2 pr-4 text-text-main">{m.providerName}</td>
                   <td class="py-2 pr-4 font-mono text-xs text-text-muted">{m.modelId || '—'}</td>

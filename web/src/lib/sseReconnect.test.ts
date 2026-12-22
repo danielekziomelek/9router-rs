@@ -1,5 +1,7 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'vite-plus/test'
 import { startSseReconnect } from './sseReconnect'
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 // The Console Log view starts this once per visit and cancels it on unmount.
 // A reconnect timer firing after cancel opens an SSE stream nobody aborts —
@@ -27,7 +29,7 @@ describe('startSseReconnect', () => {
         await res.body!.getReader().read()
       }, 5)
       stop()
-      await Bun.sleep(60)
+      await sleep(60)
       expect(mock.calls()).toBe(1)
     } finally {
       mock.restore()
@@ -39,10 +41,10 @@ describe('startSseReconnect', () => {
     const stop = startSseReconnect(async () => {
       calls++
     }, 5)
-    await Bun.sleep(30) // several cycles done; a reconnect timer is pending
+    await sleep(30) // several cycles done; a reconnect timer is pending
     stop()
     const atCancel = calls
-    await Bun.sleep(60)
+    await sleep(60)
     expect(calls).toBe(atCancel)
   })
 
@@ -51,7 +53,7 @@ describe('startSseReconnect', () => {
     const stop = startSseReconnect(async () => {
       calls++
     }, 5)
-    await Bun.sleep(30)
+    await sleep(30)
     stop()
     expect(calls).toBeGreaterThan(1)
   })
@@ -66,7 +68,7 @@ describe('startSseReconnect', () => {
       signal = s
       await gated
     }, 5)
-    await Bun.sleep(1)
+    await sleep(1)
     stop()
     expect(signal?.aborted).toBe(true)
     release()

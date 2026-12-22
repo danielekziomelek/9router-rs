@@ -23,6 +23,7 @@
     type RequestDetailItem,
   } from './types'
   import { costIn } from '../../lib/currency.svelte'
+  import { pushEscapeHandler } from '../../lib/ui/escapeStack'
 
   interface Props {
     details?: RequestDetailItem[]
@@ -87,6 +88,13 @@
       detailLoading = false
     }
   }
+
+  // Escape closes the detail dialog, through the shared stack so a dialog
+  // stacked above it is dismissed first.
+  $effect(() => {
+    if (!selectedDetail) return
+    return pushEscapeHandler(closeDetail)
+  })
 
   function closeDetail() {
     selectedDetail = null
@@ -202,7 +210,7 @@
         </thead>
         <tbody class="divide-y divide-border/60 font-code text-[11px]">
           {#each displayDetails as item}
-            {@const acc = resolveAccount(item)}
+            {const acc = $derived(resolveAccount(item))}
             <tr
               class="hover:bg-surface-2 transition-colors cursor-pointer"
               onclick={() => openDetail(item)}
@@ -324,14 +332,19 @@
 
 <!-- Detail Modal (OmniRoute style) -->
 {#if selectedDetail && isPanelVisible('details.payload')}
-  {@const acc = resolveAccount(selectedDetail)}
-  <div
-    class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm"
-    onclick={(e) => {
-      if (e.target === e.currentTarget) closeDetail()
-    }}
-  >
-    <div class="w-full max-w-4xl lg:max-w-5xl max-h-[90vh] rounded-2xl bg-surface border border-border shadow-2xl flex flex-col overflow-hidden">
+  {const acc = $derived(resolveAccount(selectedDetail))}
+  <div class="fixed inset-0 z-50 flex items-center justify-center p-4">
+    <div
+      class="absolute inset-0 bg-black/60 backdrop-blur-sm"
+      role="presentation"
+      onclick={closeDetail}
+    ></div>
+    <div
+      class="relative w-full max-w-4xl lg:max-w-5xl max-h-[90vh] rounded-2xl bg-surface border border-border shadow-2xl flex flex-col overflow-hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Request details"
+    >
       <!-- Modal Header -->
       <div class="px-6 py-4 border-b border-border flex items-center justify-between bg-surface-2">
         <div class="flex flex-wrap items-center gap-2">
@@ -429,7 +442,7 @@
 
         <!-- Error Details (when request failed) -->
         {#if selectedDetail.status !== 'success' && selectedDetail.status !== 'ok'}
-          {@const errInfo = extractDetailError(selectedDetail)}
+          {const errInfo = $derived(extractDetailError(selectedDetail))}
           {#if errInfo}
             <div class="p-3.5 rounded-xl bg-red-500/10 border border-red-500/25 space-y-1.5">
               <div class="text-[10px] text-red-600 dark:text-red-400 uppercase font-bold tracking-wider flex items-center justify-between">
@@ -459,15 +472,15 @@
 
         <!-- Token Group: Input (OmniRoute style) -->
         {#if selectedDetail.tokens}
-          {@const promptTokens = getInputTokens(selectedDetail.tokens)}
-          {@const cacheRead = cachedTokensFor(selectedDetail)}
-          {@const cacheWrite5m = selectedDetail.tokens.cache_creation_5m_input_tokens ?? 0}
-          {@const cacheWrite1h = selectedDetail.tokens.cache_creation_1h_input_tokens ?? 0}
-          {@const savedTokens = selectedDetail.tokens.saved_tokens ?? 0}
-          {@const fromTokens = savedTokens > 0 ? (promptTokens + savedTokens) : promptTokens}
-          {@const savedPct = fromTokens > 0 ? Math.round((savedTokens / fromTokens) * 100) : 0}
-          {@const compTokens = getOutputTokens(selectedDetail.tokens)}
-          {@const reasoningTokens = selectedDetail.tokens.reasoning_tokens ?? 0}
+          {const promptTokens = $derived(getInputTokens(selectedDetail.tokens))}
+          {const cacheRead = $derived(cachedTokensFor(selectedDetail))}
+          {const cacheWrite5m = $derived(selectedDetail.tokens.cache_creation_5m_input_tokens ?? 0)}
+          {const cacheWrite1h = $derived(selectedDetail.tokens.cache_creation_1h_input_tokens ?? 0)}
+          {const savedTokens = $derived(selectedDetail.tokens.saved_tokens ?? 0)}
+          {const fromTokens = $derived(savedTokens > 0 ? (promptTokens + savedTokens) : promptTokens)}
+          {const savedPct = $derived(fromTokens > 0 ? Math.round((savedTokens / fromTokens) * 100) : 0)}
+          {const compTokens = $derived(getOutputTokens(selectedDetail.tokens))}
+          {const reasoningTokens = $derived(selectedDetail.tokens.reasoning_tokens ?? 0)}
 
           <div class="p-3.5 rounded-xl bg-surface-2/60 border border-border space-y-1.5">
             <div class="text-[10px] text-text-muted uppercase font-bold tracking-wider">

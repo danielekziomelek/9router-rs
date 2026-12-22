@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it } from 'vite-plus/test'
 import { buildFuzzyIndex, filterFuzzy, filterFuzzyIndexed, fuzzyMatch, matchRank } from './fuzzyMatch'
 
 describe('fuzzyMatch', () => {

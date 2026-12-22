@@ -1,7 +1,7 @@
 // The API-key row menu collapses seven per-row controls into one trigger, and
 // the batch bar adds actions over a selection. The rules the table depends on
 // are stated once in tableActions.ts and pinned here.
-import { describe, expect, it } from 'bun:test'
+import { describe, expect, it } from 'vite-plus/test'
 import {
   batchSummary,
   isBatchBusy,
@@ -77,11 +77,11 @@ describe('runBatch', () => {
 
 describe('batchSummary', () => {
   it('pluralises a fully successful multi-key run', () => {
-    expect(batchSummary('enabled', { ok: 3, failed: 0, failedIds: [] })).toBe('3 keys enabled.')
+    expect(batchSummary('enabled', { ok: 3, failed: 0, failedIds: [], failedLabels: [] })).toBe('3 keys enabled.')
   })
 
   it('uses the singular for one key', () => {
-    expect(batchSummary('enabled', { ok: 1, failed: 0, failedIds: [] })).toBe('1 key enabled.')
+    expect(batchSummary('enabled', { ok: 1, failed: 0, failedIds: [], failedLabels: [] })).toBe('1 key enabled.')
   })
 
   it('names the keys that failed', () => {

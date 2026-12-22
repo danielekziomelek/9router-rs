@@ -222,12 +222,14 @@
     <div class="py-10 text-center text-xs text-text-muted">No usage recorded in this period.</div>
   {:else}
     <div class="min-w-0">
-      <svg viewBox={`0 0 ${WIDTH} ${HEIGHT}`} class="w-full h-auto" role="img" aria-label="Usage trend chart">
+      <svg viewBox={`0 0 ${WIDTH} ${HEIGHT}`} class="w-full h-auto" role="listbox" aria-label="Usage trend chart, use arrow keys to inspect each bucket">
         {#each families as s, band (s.family)}
           <path d={areaPath(band)} fill={s.color} fill-opacity="0.45" stroke={s.color} stroke-width="1" />
         {/each}
         {#each stack as _point, i}
           <rect
+            role="option"
+            aria-selected={i === focusedPoint}
             tabindex={i === focusedPoint ? 0 : -1}
             aria-label="{stack[i].bucket.label}: {fmtTokens(stack[i].bucket.tokens)} tokens"
             x={xAt(i) - step / 2}
@@ -276,7 +278,7 @@
             <span class="font-mono font-bold">~{costIn(stack[hovered].bucket.cost ?? 0)}</span>
           </div>
           {#each families as s, band (s.family)}
-            {@const value = stack[hovered].cumulative[band] - (band > 0 ? stack[hovered].cumulative[band - 1] : 0)}
+            {const value = $derived(stack[hovered].cumulative[band] - (band > 0 ? stack[hovered].cumulative[band - 1] : 0))}
             {#if value > 0}
               <div class="flex items-center justify-between gap-3">
                 <span class="flex items-center gap-1.5">

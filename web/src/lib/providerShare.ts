@@ -249,26 +249,38 @@ export function decodeSetPayload(encoded: string): ProviderShareLink[] {
 // parse / build
 // ---------------------------------------------------------------------------
 
+// A text field from an untrusted share-link payload: strings pass through,
+// other primitives coerce as String() did, and an object/array is malformed
+// input that falls back instead of stringifying to "[object Object]".
+function textField(value: unknown, fallback = ''): string {
+  if (typeof value === 'string') return value
+  if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') {
+    return String(value)
+  }
+  return fallback
+}
+
 function normalizeLink(raw: Record<string, unknown>): ProviderShareLink {
-  const prov = String(raw.prov ?? '').trim()
+  const prov = textField(raw.prov).trim()
   const { type, apiType } = deriveNodeType(prov)
   const api = Array.isArray(raw.api)
-    ? raw.api.map((v) => String(v).trim()).filter(Boolean)
-    : String(raw.api ?? '').split(',').map((s) => s.trim()).filter(Boolean)
+    ? raw.api.map((v) => textField(v).trim()).filter(Boolean)
+    : textField(raw.api).split(',').map((s) => s.trim()).filter(Boolean)
+  const rawUrl = textField(raw.url)
   const keys = Array.isArray(raw.keys)
     ? (raw.keys as KeyEntry[]).map((k) => ({ ...k, name: String(k.name ?? ''), key: String(k.key ?? '') }))
     : []
   return {
     prov,
-    url: isHTTPURL(String(raw.url ?? '')) ? String(raw.url ?? '') : '',
+    url: isHTTPURL(rawUrl) ? rawUrl : '',
     api,
     keys,
     models: typeof raw.models === 'string' ? parseModels(raw.models) : ((raw.models as ModelSelection) ?? 'none'),
-    prefix: String(raw.prefix ?? ''),
-    name: String(raw.name ?? ''),
-    note: String(raw.note ?? '').slice(0, MAX_NOTE_CHARS),
-    type: String(raw.type ?? type),
-    apiType: String(raw.apiType ?? apiType),
+    prefix: textField(raw.prefix),
+    name: textField(raw.name),
+    note: textField(raw.note).slice(0, MAX_NOTE_CHARS),
+    type: textField(raw.type, type),
+    apiType: textField(raw.apiType, apiType),
   }
 }
 
@@ -480,7 +492,7 @@ export function parseShareInput(input: string): ProviderShareLink[] | null {
   // A fragment, with or without its leading '#', or a full /add URL. The '#'
   // check comes first so a bare "prov=…" fragment is recognised rather than
   // being dismissed for lacking a '#'.
-  if (trimmed.startsWith('#') || trimmed.includes('/add') || /^prov=/.test(trimmed)) {
+  if (trimmed.startsWith('#') || trimmed.includes('/add') || trimmed.startsWith('prov=')) {
     const parsed = parseProviderShareHash(trimmed)
     if (parsed === null) return null
     return Array.isArray(parsed) ? parsed : [parsed]

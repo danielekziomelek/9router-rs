@@ -14,7 +14,7 @@
  * a fresh look gets one).
  */
 
-import { beforeEach, describe, expect, test } from 'bun:test'
+import { beforeEach, describe, expect, test } from 'vite-plus/test'
 import {
   USAGE_DASHBOARD_CACHE_TTL_MS,
   cachedUsageDashboard,
@@ -36,6 +36,7 @@ const PAYLOAD: UsageDashboardResponse = {
     longestStreak: 1,
     topModel: null,
     cacheHitRate: null,
+    successRate: null,
   },
 }
 

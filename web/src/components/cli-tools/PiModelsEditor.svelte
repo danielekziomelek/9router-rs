@@ -130,7 +130,7 @@
   </div>
 
   {#each selectedModels as id (id)}
-    {@const caps = piModelCaps(modelCaps[id])}
+    {const caps = $derived(piModelCaps(modelCaps[id]))}
     <div class="p-3 rounded-xl bg-surface-2 border border-border space-y-2">
       <div class="flex items-center justify-between">
         <span class="text-xs font-mono text-text-main">{id}</span>

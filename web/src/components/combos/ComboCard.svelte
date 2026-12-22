@@ -223,8 +223,8 @@
             <span class="text-xs text-text-muted italic">No models</span>
           {:else}
             {#each visibleModels as model}
-              {@const res = testData?.results?.[model]}
-              {@const isModelActive = isTesting && (testData?.activeModel ? testData.activeModel === model : !res)}
+              {const res = $derived(testData?.results?.[model])}
+              {const isModelActive = $derived(isTesting && (testData?.activeModel ? testData.activeModel === model : !res))}
               <code
                 class="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-xs transition-colors {res ? (res.ok ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 font-medium' : 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-400 font-medium') : 'border-transparent bg-black/5 dark:bg-white/5 text-text-muted'}"
                 title={res ? (res.ok ? `Alive · ${res.latencyMs}ms` : `Dead · ${res.error || 'Failed'}`) : isModelActive ? 'Testing...' : undefined}

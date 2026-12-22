@@ -32,7 +32,7 @@ export function selfHealStaleChunks() {
     if (sessionStorage.getItem(CHUNK_RELOAD_KEY)) return
     sessionStorage.setItem(CHUNK_RELOAD_KEY, '1')
     if ('caches' in window) {
-      caches.keys().then((keys) => keys.forEach((key) => caches.delete(key)))
+      void caches.keys().then((keys) => keys.forEach((key) => void caches.delete(key)))
     }
     location.reload()
   })

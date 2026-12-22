@@ -139,22 +139,22 @@
       {#each sortedQuotas.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE) as quota (
         `${quota.name}-${quota.index}`
       )}
-        {@const isUnlimited = quota.unlimited === true}
-        {@const isCreditBalance = quota.isCreditBalance === true}
-        {@const isUnknown = quota.remainingPct === null}
-        {@const colors = isCreditBalance
+        {const isUnlimited = $derived(quota.unlimited === true)}
+        {const isCreditBalance = $derived(quota.isCreditBalance === true)}
+        {const isUnknown = $derived(quota.remainingPct === null)}
+        {const colors = $derived(isCreditBalance
           ? {
               text: 'text-blue-600 dark:text-blue-400',
               bg: 'bg-blue-500',
               bgLight: 'bg-blue-500/10',
               emoji: '💰',
             }
-          : colorClassesFor((quota.colorPercentage as number | undefined) ?? quota.remainingPct)}
-        {@const countdown = formatResetTime(quota.resetAt)}
-        {@const resetDisplay = (quota.emptyMessage as string | undefined) || formatResetTimeDisplay(quota.resetAt)}
-        {@const burnLabel = burnForecastLabel(quota)}
-        {@const recurring = quota.recurring !== false}
-        {@const countdownLabel = recurring ? `in ${countdown}` : `expires in ${countdown}`}
+          : colorClassesFor((quota.colorPercentage as number | undefined) ?? quota.remainingPct))}
+        {const countdown = $derived(formatResetTime(quota.resetAt))}
+        {const resetDisplay = $derived((quota.emptyMessage as string | undefined) || formatResetTimeDisplay(quota.resetAt))}
+        {const burnLabel = $derived(burnForecastLabel(quota))}
+        {const recurring = $derived(quota.recurring !== false)}
+        {const countdownLabel = $derived(recurring ? `in ${countdown}` : `expires in ${countdown}`)}
 
         <div
           class="flex flex-col sm:flex-row items-start sm:items-center gap-2 border-b border-border-subtle/60 hover:bg-surface-2/60 transition-colors {cellPad}"

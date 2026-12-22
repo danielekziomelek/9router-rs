@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test'
+import { describe, expect, it } from 'vite-plus/test'
 import { parseQuotaData } from './types'
 
 // The Antigravity card reads the tier off the top-level `plan` the usage

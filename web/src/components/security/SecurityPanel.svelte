@@ -999,7 +999,7 @@
           </thead>
           <tbody>
             {#each visiblePolicies as policy (policy.id)}
-              {@const cfg = parseConfig(policy.config)}
+              {const cfg = $derived(parseConfig(policy.config))}
               <tr class="border-t border-border-subtle">
                 <td class="px-4 py-3">
                   <div class="font-medium text-text-main">{policy.name}</div>

@@ -1,14 +1,10 @@
-import { beforeAll, describe, expect, it } from 'bun:test'
+import { beforeAll, describe, expect, it } from 'vite-plus/test'
 import { buildPaletteIndex, resetPaletteIndex, searchPalette } from './commandPalette'
 import { __setProviderCatalogForTest } from './providers'
-import { parseProviderRegistry } from './providers.registry-test'
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
-// The provider rows come from the Go registry, so the index is built from that
-// file rather than a TypeScript copy.
-const registryItems = parseProviderRegistry(
-  readFileSync(resolve(import.meta.dirname, '../../../internal/providers/provider_registry.go'), 'utf8'),
-)
+import { loadProviderCatalogForTest } from './providers.registry-test'
+// Provider rows come from the installed catalog: the Go registry upstream,
+// the ./models-derived catalog in 9router-rs (see providers.registry-test).
+const registryItems = loadProviderCatalogForTest()
 
 beforeAll(() => {
   __setProviderCatalogForTest(registryItems)

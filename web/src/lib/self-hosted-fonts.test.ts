@@ -16,7 +16,7 @@
 
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { describe, expect, it } from 'bun:test'
+import { describe, expect, it } from 'vite-plus/test'
 
 const WEB_ROOT = join(import.meta.dirname, '..', '..')
 const SRC = join(WEB_ROOT, 'src')

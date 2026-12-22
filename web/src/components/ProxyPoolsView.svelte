@@ -1047,7 +1047,7 @@
       {:else}
         <div class="flex flex-col divide-y divide-black/[0.04] dark:divide-white/[0.05]">
           {#each displayedPools as pool (pool.id)}
-            {@const latencyBadge = hasMeasuredLatency(pool) ? getLatencyBadge(pool.latency) : null}
+            {const latencyBadge = $derived(hasMeasuredLatency(pool) ? getLatencyBadge(pool.latency) : null)}
             <div class="flex flex-col gap-3 py-3 sm:flex-row sm:items-center sm:justify-between">
               <div class="flex items-start gap-3 min-w-0 flex-1">
                 <input

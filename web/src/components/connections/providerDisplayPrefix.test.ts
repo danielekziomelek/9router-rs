@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'vite-plus/test'
 import { providerDisplayPrefix } from './types'
 
 // The prefix a provider's model ids are published under.

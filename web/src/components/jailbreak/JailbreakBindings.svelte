@@ -345,9 +345,9 @@
       <div class="-mx-5 mt-4 border-t border-border-subtle">
         <ul class="divide-y divide-border-subtle">
         {#each pagedBindings as [id, cfg] (id)}
-          {@const slash = id.indexOf('/')}
-          {@const provider = slash > 0 ? id.slice(0, slash) : ''}
-          {@const model = slash > 0 ? id.slice(slash + 1) : id}
+          {const slash = $derived(id.indexOf('/'))}
+          {const provider = $derived(slash > 0 ? id.slice(0, slash) : '')}
+          {const model = $derived(slash > 0 ? id.slice(slash + 1) : id)}
           <li class="flex items-center gap-3 px-5 py-2.5">
             <input
               type="checkbox"

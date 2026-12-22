@@ -130,7 +130,7 @@ export interface ModelInventoryProvider {
   provider: string
   id: string
   /** "combos" for the synthetic combo group; absent for a provider group. */
-  kind?: 'combos' | string
+  kind?: 'combos' | (string & {})
   label?: string
   connected: boolean
   active: boolean
@@ -141,7 +141,7 @@ export interface ModelInventoryProvider {
 export interface ModelRouteCheck {
   routable: boolean
   provider?: string
-  reason?: 'no_active_connection' | 'unresolved' | string
+  reason?: 'no_active_connection' | 'unresolved' | (string & {})
 }
 
 /**
@@ -458,14 +458,14 @@ export interface Settings {
   hideUnusedTunnel?: boolean
   tunnelWorkerUrl?: string
   rtkEnabled?: boolean
-  rtkMode?: 'simple' | 'advance' | string
-  rtkIntensity?: 'minimal' | 'standard' | 'aggressive' | string
+  rtkMode?: 'simple' | 'advance' | (string & {})
+  rtkIntensity?: 'minimal' | 'standard' | 'aggressive' | (string & {})
   rtkMaxLines?: number
   rtkMaxChars?: number
   rtkDeduplicate?: boolean
   rtkCategories?: Record<string, boolean>
   rtkFilters?: Record<string, boolean>
-  rtkRawRetention?: 'never' | 'failures' | 'always' | string
+  rtkRawRetention?: 'never' | 'failures' | 'always' | (string & {})
   /** Folds a tool result that repeats an identical earlier one in the same conversation. */
   toolDedupEnabled?: boolean
   /**
@@ -481,7 +481,7 @@ export interface Settings {
    */
   safeCleanupEnabled?: boolean
   cavemanEnabled?: boolean
-  cavemanMode?: 'simple' | 'advance' | string
+  cavemanMode?: 'simple' | 'advance' | (string & {})
   cavemanLevel?: string
   cavemanAutoClarity?: boolean
   cavemanLanguage?: string

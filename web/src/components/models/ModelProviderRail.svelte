@@ -42,9 +42,9 @@
 >
   <div class="min-h-0 flex-1 overflow-y-auto custom-scrollbar p-1.5">
     {#each summaries as summary (summary.publisher.provider)}
-      {@const isSelected = summary.publisher.provider === selected}
-      {@const status = statusOf(summary)}
-      {@const dimmed = matching.size > 0 && !matching.has(summary.publisher.provider)}
+      {const isSelected = $derived(summary.publisher.provider === selected)}
+      {const status = $derived(statusOf(summary))}
+      {const dimmed = $derived(matching.size > 0 && !matching.has(summary.publisher.provider))}
       <button
         type="button"
         role="option"

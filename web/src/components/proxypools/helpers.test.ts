@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'vite-plus/test'
 import type { ProxyPool } from '../../api/client'
 import {
   filterProxyPools,
@@ -14,7 +14,7 @@ import {
 } from './helpers'
 
 function pool(over: Partial<ProxyPool> = {}): ProxyPool {
-  return { id: 'id', name: 'pool', type: 'http', ...over }
+  return { id: 'id', name: 'pool', type: 'http', isActive: true, ...over }
 }
 
 describe('getStatusVariant', () => {

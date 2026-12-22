@@ -289,7 +289,7 @@
       <div class="-mx-5 mt-4 border-t border-border-subtle">
       <ul class="divide-y divide-border-subtle">
         {#each pagedPresets as preset (preset.id ?? preset.name)}
-          {@const presetKey = preset.id ?? preset.name ?? ''}
+          {const presetKey = $derived(preset.id ?? preset.name ?? '')}
           <li class="flex items-center gap-3 px-5 py-2.5">
             <input
               type="checkbox"

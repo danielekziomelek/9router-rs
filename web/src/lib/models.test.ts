@@ -1,14 +1,12 @@
-import { beforeAll, describe, expect, it } from 'bun:test'
+import { beforeAll, describe, expect, it } from 'vite-plus/test'
 import { getModelsByProviderId, PROVIDER_ID_TO_ALIAS, PROVIDER_MODELS } from './models'
 import { PROVIDER_CATALOG, __setProviderCatalogForTest } from './providers'
-import { parseProviderRegistry } from './providers.registry-test'
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
-// The catalog is served by the Go registry, so the assertions run against that
-// file rather than a TypeScript copy.
-const registryItems = parseProviderRegistry(
-  readFileSync(resolve(import.meta.dirname, '../../../internal/providers/provider_registry.go'), 'utf8'),
-)
+import { hasGoProviderRegistry, loadProviderCatalogForTest } from './providers.registry-test'
+// Catalog: the Go registry upstream, the ./models-derived catalog in
+// 9router-rs (see providers.registry-test). modelsFetcher wiring is a
+// registry-only fact, so those tests skip where the registry is not vendored.
+const registryItems = loadProviderCatalogForTest()
+const itRegistry = hasGoProviderRegistry ? it : it.skip
 
 beforeAll(() => {
   __setProviderCatalogForTest(registryItems)
@@ -101,7 +99,7 @@ describe('commandcode catalog', () => {
 // reach any of it: the "Suggested free models" list stays empty and "Check
 // Latest Models" never renders.
 describe('commandcode live catalog', () => {
-  it('fetches the Provider API catalogue through the free-tier filter', () => {
+  itRegistry('fetches the Provider API catalogue through the free-tier filter', () => {
     const p = PROVIDER_CATALOG.find((e) => e.id === 'commandcode')
     expect(p?.modelsFetcher).toEqual({
       url: 'https://api.commandcode.ai/provider/v1/models',
@@ -118,7 +116,7 @@ describe('commandcode live catalog', () => {
 // A fetcher that returns nothing is worse than no fetcher — it renders an empty
 // section the operator has to interpret.
 describe('keyless live catalogs', () => {
-  it('wires Vercel AI Gateway through its own free-tier filter', () => {
+  itRegistry('wires Vercel AI Gateway through its own free-tier filter', () => {
     const p = PROVIDER_CATALOG.find((e) => e.id === 'vercel-ai-gateway')
     expect(p?.modelsFetcher).toEqual({
       url: 'https://ai-gateway.vercel.sh/v1/models',
@@ -126,14 +124,14 @@ describe('keyless live catalogs', () => {
     })
   })
 
-  it('leaves the four without a free tier unfetched', () => {
+  itRegistry('leaves the four without a free tier unfetched', () => {
     for (const id of ['chutes', 'nvidia', 'ollama']) {
       const p = PROVIDER_CATALOG.find((e) => e.id === id)
       expect(p?.modelsFetcher, `${id} has no zero-priced tier to suggest`).toBeUndefined()
     }
   })
 
-  it('keeps openrouter on the free-tier fetcher it already had', () => {
+  itRegistry('keeps openrouter on the free-tier fetcher it already had', () => {
     const p = PROVIDER_CATALOG.find((e) => e.id === 'openrouter')
     expect(p?.modelsFetcher?.type).toBe('openrouter-free')
   })

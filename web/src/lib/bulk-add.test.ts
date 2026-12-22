@@ -3,7 +3,7 @@
 // collision overwrites instead of inserting). Ported from upstream
 // tests/unit/bulk-add-names.test.js.
 import assert from 'node:assert'
-import { describe, it } from 'node:test'
+import { describe, it } from 'vite-plus/test'
 import { planBulkAdd } from './bulk-add'
 
 describe('planBulkAdd: auto-named gap-fill', () => {

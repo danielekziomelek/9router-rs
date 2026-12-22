@@ -290,7 +290,7 @@
     const base = buildProviderSpecificData()
     const assignedModel = isCompatible ? formDefaultModel.trim() : ''
     if (!assignedModel) return base
-    return { ...(base || {}), assignedModel }
+    return { ...base, assignedModel }
   }
 
   async function runValidation(): Promise<boolean> {

@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'vite-plus/test'
 import { nodeFormSeed } from './nodeFormSeed'
 import type { ProviderNode } from '../../api/client'
 

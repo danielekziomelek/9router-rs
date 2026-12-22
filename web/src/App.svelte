@@ -10,47 +10,93 @@
     type ProviderNode,
     type Settings
   } from './api/client'
-  import AnalyticsView from './components/analytics/AnalyticsView.svelte'
-  import CliToolsView from './components/CliToolsView.svelte'
-  import CombosView from './components/combos/CombosView.svelte'
-  import ConnectionsView from './components/connections/ConnectionsView.svelte'
-  import ModelsView from './components/ModelsView.svelte'
-  import AddProviderFromLinkModal from './components/connections/AddProviderFromLinkModal.svelte'
-  import ImportProviderModal from './components/connections/ImportProviderModal.svelte'
   import { parseProviderShareHash, type ProviderShareLink } from './lib/providerShare'
-  import OAuthCallbackView from './components/connections/OAuthCallbackView.svelte'
   import EndpointView from './components/EndpointView.svelte'
-  import PlaygroundView from './components/PlaygroundView.svelte'
-  import ChaosView from './components/ChaosView.svelte'
-  import LoginView from './components/LoginView.svelte'
-  import ModelBreakerView from './components/ModelBreakerView.svelte'
-  import MediaKindView from './components/media/MediaKindView.svelte'
-  import MediaProviderDetail from './components/media/MediaProviderDetail.svelte'
-  import ProxyPoolsView from './components/ProxyPoolsView.svelte'
-  import ProfileSettingsView from './components/ProfileSettingsView.svelte'
-  import MediaWebView from './components/media/MediaWebView.svelte'
-  import QuotaTrackerView from './components/QuotaTrackerView.svelte'
-  import SkillsView from './components/SkillsView.svelte'
-  import SecurityPanel from './components/security/SecurityPanel.svelte'
-  import PlansView from './components/plans/PlansView.svelte'
   import Sidebar from './components/Sidebar.svelte'
-  import UpdateModal from './components/UpdateModal.svelte'
   import type { SystemVersionInfo } from './api/client'
   import Toasts from './lib/ui/Toasts.svelte'
   import { notifications } from './lib/notifications'
-  import TerminalView from './components/TerminalView.svelte'
-  import TokenSaverView from './components/TokenSaverView.svelte'
-  import JailbreakView from './components/JailbreakView.svelte'
   import TopBar from './components/TopBar.svelte'
-  import CommandPalette from './components/CommandPalette.svelte'
-  import { parseMediaProvider, parseProviderId, pathToTab, providerPath, mediaProviderPath, TAB_ROUTES, type ActiveTab, type MediaProviderRoute } from './lib/router'
-  import { PROVIDER_CATALOG, loadProviderCatalog } from './lib/providers'
-  import { getIconPath } from './components/connections/types'
+  import { parseMediaProvider, parseProviderId, pathToTab, providerPath, TAB_ROUTES, type ActiveTab, type MediaProviderRoute } from './lib/router'
+  import { PROVIDER_CATALOG, PROVIDER_CATALOG_MAP, loadProviderCatalog } from './lib/providers'
   import { isNavHidden, NAV_ORDER, normalizeHiddenNav, normalizeNavOrder } from './lib/nav'
   import { setHiddenNavEntries } from './lib/navVisibility.svelte'
   import { loadPinnedNavEntries } from './lib/navFavorites.svelte'
   import { setDisplayCurrency } from './lib/currency.svelte'
   import { applyAnimationLevel } from './lib/displayPrefs'
+
+  // Local copy of getIconPath from components/connections/types.ts. Importing
+  // it from there would pull that module's whole graph — including the
+  // ~195 kB static model catalog in lib/models.ts — into the initial chunk
+  // for one 20-line helper the TopBar needs. Keep in sync with the original
+  // (ICON_ALIASES included) until the helper moves to lib/providers.
+  const ICON_ALIASES: Record<string, string> = {
+    'chatgpt': 'openai',
+    'zai-search': 'glm',
+    'zcode': 'glm',
+    'qoder-team': 'qoder-cn',
+    'qdteam': 'qoder-cn',
+  }
+  function getIconPath(id?: string | null, apiType?: string): string {
+    if (!id) return '/providers/oai-cc.png'
+    const clean = id.trim()
+    if (clean.startsWith('openai-compatible')) {
+      return apiType === 'responses' ? '/providers/oai-r.png' : '/providers/oai-cc.png'
+    }
+    if (clean.startsWith('anthropic-compatible') || clean.includes('anthropic')) {
+      return '/providers/anthropic-m.png'
+    }
+    const fileId = ICON_ALIASES[clean]
+      ?? (PROVIDER_CATALOG_MAP.has(clean) ? clean : PROVIDER_CATALOG.find((p) => p.alias === clean)?.id)
+    if (fileId) {
+      return `/providers/${fileId}.png`
+    }
+    return apiType === 'responses' ? '/providers/oai-r.png' : '/providers/oai-cc.png'
+  }
+
+  // Code-splitting: Endpoint & Key is the default tab, so it (with the
+  // sidebar/topbar shell) is the only view in the initial chunk. Every other
+  // visible tab, the login/OAuth pages and the global modals load on first
+  // use through a cached dynamic import — the promise is created once, so
+  // re-renders (the 10s connections poll included) never re-suspend a view
+  // that is already on screen, and switching back to a tab is instant.
+  //
+  // The unsupported tabs (chaos, quota, cli-tools, media-*, proxy-pools,
+  // skills, plans, jailbreak — UNSUPPORTED_NAV_IDS in lib/nav.ts) are not
+  // imported at all: the nav hides them and the guard below redirects their
+  // URLs to endpoint, so shipping their code would be dead weight in the
+  // binary. The components stay vendored on disk for upstream re-syncs;
+  // re-enabling a tab means adding its loader and branch back here.
+  function lazyView<T>(load: () => Promise<{ default: T }>): () => Promise<T> {
+    let pending: Promise<T> | undefined
+    return () => (pending ??= load().then((module) => module.default))
+  }
+  const loadPlaygroundView = lazyView(() => import('./components/PlaygroundView.svelte'))
+  const loadConnectionsView = lazyView(
+    () => import('./components/connections/ConnectionsView.svelte')
+  )
+  const loadModelsView = lazyView(() => import('./components/ModelsView.svelte'))
+  const loadCombosView = lazyView(() => import('./components/combos/CombosView.svelte'))
+  const loadAnalyticsView = lazyView(() => import('./components/analytics/AnalyticsView.svelte'))
+  const loadTokenSaverView = lazyView(() => import('./components/TokenSaverView.svelte'))
+  const loadModelBreakerView = lazyView(() => import('./components/ModelBreakerView.svelte'))
+  const loadTerminalView = lazyView(() => import('./components/TerminalView.svelte'))
+  const loadProfileSettingsView = lazyView(
+    () => import('./components/ProfileSettingsView.svelte')
+  )
+  const loadSecurityPanel = lazyView(() => import('./components/security/SecurityPanel.svelte'))
+  const loadLoginView = lazyView(() => import('./components/LoginView.svelte'))
+  const loadOAuthCallbackView = lazyView(
+    () => import('./components/connections/OAuthCallbackView.svelte')
+  )
+  const loadImportProviderModal = lazyView(
+    () => import('./components/connections/ImportProviderModal.svelte')
+  )
+  const loadAddProviderFromLinkModal = lazyView(
+    () => import('./components/connections/AddProviderFromLinkModal.svelte')
+  )
+  const loadUpdateModal = lazyView(() => import('./components/UpdateModal.svelte'))
+  const loadCommandPalette = lazyView(() => import('./components/CommandPalette.svelte'))
 
   let activeTab = $state<ActiveTab>(
     typeof window !== 'undefined' ? pathToTab(window.location.pathname) : 'endpoint'
@@ -141,21 +187,6 @@
     const path = TAB_ROUTES[tab]
     if (typeof window !== 'undefined' && window.location.pathname !== path) {
       const snapshot = { tab }
-      if (replace) {
-        window.history.replaceState(snapshot, '', path)
-      } else {
-        window.history.pushState(snapshot, '', path)
-      }
-    }
-  }
-
-  function navigateMediaProvider(kind: string, providerId: string, replace = false) {
-    const path = mediaProviderPath(kind, providerId)
-    activeTab = pathToTab(path)
-    selectedMedia = { kind, providerId }
-    selectedProviderId = null
-    if (typeof window !== 'undefined' && window.location.pathname !== path) {
-      const snapshot = { tab: activeTab, mediaKind: kind, mediaProviderId: providerId }
       if (replace) {
         window.history.replaceState(snapshot, '', path)
       } else {
@@ -398,12 +429,44 @@
   }
 
   let isUpdateModalOpen = $state(false)
+  // The update modal and command palette are lazy chunks, but once opened
+  // they stay mounted (as they did when eager): unmounting on close would
+  // drop the update modal's disconnected overlay and in-flight state.
+  let updateModalMounted = $state(false)
+  let paletteMounted = $state(false)
+  $effect(() => {
+    if (isUpdateModalOpen) updateModalMounted = true
+    if (isPaletteOpen) paletteMounted = true
+  })
   let systemUpdateInfo = $state<SystemVersionInfo | null>(null)
   let systemVersion = $state(typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '')
 </script>
 
+{#snippet viewLoading()}
+  <div class="flex flex-col items-center justify-center h-[70vh] gap-3 text-text-muted">
+    <Loader2 class="w-7 h-7 animate-spin text-brand-500" />
+  </div>
+{/snippet}
+{#snippet viewError(error: unknown)}
+  <div class="flex flex-col items-center justify-center h-[70vh] gap-3 text-text-muted">
+    <span class="font-code text-xs">Failed to load this view: {String(error)}</span>
+    <button
+      class="rounded-lg bg-brand-500 px-3 py-2 text-xs font-bold text-white transition hover:bg-brand-600 cursor-pointer"
+      onclick={() => window.location.reload()}
+    >
+      Reload
+    </button>
+  </div>
+{/snippet}
+
 {#if isOAuthCallback}
-  <OAuthCallbackView />
+  {#await loadOAuthCallbackView()}
+    {@render viewLoading()}
+  {:then OAuthCallbackView}
+    <OAuthCallbackView />
+  {:catch error}
+    {@render viewError(error)}
+  {/await}
 {:else if isAuthChecking}
   <div class="min-h-screen flex items-center justify-center bg-bg p-4">
     <div class="text-center">
@@ -412,52 +475,66 @@
     </div>
   </div>
 {:else if (requireLogin && !isAuthenticatedState) || activeTab === 'login'}
-  <LoginView
-    onSuccess={() => {
-      isAuthenticatedState = true
-      loadData()
-      if (activeTab === 'login') {
-        navigate('endpoint')
-      }
-    }}
-  />
+  {#await loadLoginView()}
+    {@render viewLoading()}
+  {:then LoginView}
+    <LoginView
+      onSuccess={() => {
+        isAuthenticatedState = true
+        loadData()
+        if (activeTab === 'login') {
+          navigate('endpoint')
+        }
+      }}
+    />
+  {:catch error}
+    {@render viewError(error)}
+  {/await}
 {:else}
   <div class="flex h-screen w-full overflow-hidden bg-bg text-text-main font-body transition-colors duration-300">
     <Toasts />
     {#if isImportOpen}
-      <ImportProviderModal
-        isOpen
-        onClose={() => {
-          isImportOpen = false
-          // Drop ?import=1 so a reload does not reopen the modal.
-          if (typeof window !== 'undefined' && window.location.search.includes('import=1')) {
-            const url = new URL(window.location.href)
-            url.searchParams.delete('import')
-            window.history.replaceState({ tab: activeTab }, '', url.pathname + url.hash)
-          }
-        }}
-        onImport={(links) => {
-          isImportOpen = false
-          pendingAddLinks = links
-        }}
-      />
+      {#await loadImportProviderModal() then ImportProviderModal}
+        <ImportProviderModal
+          isOpen
+          onClose={() => {
+            isImportOpen = false
+            // Drop ?import=1 so a reload does not reopen the modal.
+            if (typeof window !== 'undefined' && window.location.search.includes('import=1')) {
+              const url = new URL(window.location.href)
+              url.searchParams.delete('import')
+              window.history.replaceState({ tab: activeTab }, '', url.pathname + url.hash)
+            }
+          }}
+          onImport={(links) => {
+            isImportOpen = false
+            pendingAddLinks = links
+          }}
+        />
+      {:catch error}
+        {@render viewError(error)}
+      {/await}
     {/if}
     {#if pendingAddLinks.length}
-      <AddProviderFromLinkModal
-        isOpen
-        links={pendingAddLinks}
-        onClose={() => (pendingAddLinks = [])}
-        onDone={(prov, added, skipped) => {
-          pendingAddLinks = []
-          loadData()
-          navigate('connections', false, prov)
-          if (added > 0 || skipped > 0) {
-            notifications.success(`${added} model(s) added to ${prov}${skipped ? `, ${skipped} skipped` : ''}`)
-          } else {
-            notifications.success(`Provider ${prov} added`)
-          }
-        }}
-      />
+      {#await loadAddProviderFromLinkModal() then AddProviderFromLinkModal}
+        <AddProviderFromLinkModal
+          isOpen
+          links={pendingAddLinks}
+          onClose={() => (pendingAddLinks = [])}
+          onDone={(prov, added, skipped) => {
+            pendingAddLinks = []
+            loadData()
+            navigate('connections', false, prov)
+            if (added > 0 || skipped > 0) {
+              notifications.success(`${added} model(s) added to ${prov}${skipped ? `, ${skipped} skipped` : ''}`)
+            } else {
+              notifications.success(`Provider ${prov} added`)
+            }
+          }}
+        />
+      {:catch error}
+        {@render viewError(error)}
+      {/await}
     {/if}
     <!-- Mobile sidebar drawer backdrop -->
     {#if isMobileMenuOpen}
@@ -504,25 +581,37 @@
     </div>
 
     <!-- Global Update Modal & Disconnected Overlay outside of transform containers -->
-    <UpdateModal
-      bind:isOpen={isUpdateModalOpen}
-      updateInfo={systemUpdateInfo}
-      currentVersion={systemVersion}
-    />
+    {#if updateModalMounted}
+      {#await loadUpdateModal() then UpdateModal}
+        <UpdateModal
+          bind:isOpen={isUpdateModalOpen}
+          updateInfo={systemUpdateInfo}
+          currentVersion={systemVersion}
+        />
+      {:catch error}
+        {@render viewError(error)}
+      {/await}
+    {/if}
     <!-- Global search: Ctrl+K / Cmd+K, or the button in the top bar. -->
-    <CommandPalette
-      bind:isOpen={isPaletteOpen}
-      onClose={() => (isPaletteOpen = false)}
-      onNavigate={(route) => {
-        // The palette hands back a route, not a tab: a model row points at the
-        // endpoint page and a provider row at the providers page, so the route
-        // is the only thing every row has in common.
-        window.history.pushState({}, '', route)
-        activeTab = pathToTab(route)
-        selectedProviderId = parseProviderId(route)
-        selectedMedia = parseMediaProvider(route)
-      }}
-    />
+    {#if paletteMounted}
+      {#await loadCommandPalette() then CommandPalette}
+        <CommandPalette
+          bind:isOpen={isPaletteOpen}
+          onClose={() => (isPaletteOpen = false)}
+          onNavigate={(route) => {
+            // The palette hands back a route, not a tab: a model row points at the
+            // endpoint page and a provider row at the providers page, so the route
+            // is the only thing every row has in common.
+            window.history.pushState({}, '', route)
+            activeTab = pathToTab(route)
+            selectedProviderId = parseProviderId(route)
+            selectedMedia = parseMediaProvider(route)
+          }}
+        />
+      {:catch error}
+        {@render viewError(error)}
+      {/await}
+    {/if}
 
     <!-- Main Viewport (TopBar + Scrollable Canvas) -->
     <div class="flex-1 flex flex-col min-w-0 h-full relative isolate">
@@ -562,221 +651,102 @@
             {#if activeTab === 'endpoint'}
               <EndpointView {apiKeys} {settings} onRefresh={loadData} navigate={(tab) => navigate(tab)} />
             {:else if activeTab === 'playground'}
-              <PlaygroundView />
-            {:else if activeTab === 'chaos'}
-              <ChaosView />
+              {#await loadPlaygroundView()}
+                {@render viewLoading()}
+              {:then PlaygroundView}
+                <PlaygroundView />
+              {:catch error}
+                {@render viewError(error)}
+              {/await}
             {:else if activeTab === 'connections'}
-              <ConnectionsView
-                {connections}
-                {providerNodes}
-                onRefresh={loadData}
-                bind:selectedProviderId
-                onSelectProvider={(id) => navigate('connections', false, id)}
-                onBackToOverview={() => navigate('connections', false, null)}
-                onImport={() => (isImportOpen = true)}
-              />
+              {#await loadConnectionsView()}
+                {@render viewLoading()}
+              {:then ConnectionsView}
+                <ConnectionsView
+                  {connections}
+                  {providerNodes}
+                  onRefresh={loadData}
+                  bind:selectedProviderId
+                  onSelectProvider={(id) => navigate('connections', false, id)}
+                  onBackToOverview={() => navigate('connections', false, null)}
+                  onImport={() => (isImportOpen = true)}
+                />
+              {:catch error}
+                {@render viewError(error)}
+              {/await}
             {:else if activeTab === 'models'}
-              <ModelsView onOpenProviders={() => navigate('connections')} />
+              {#await loadModelsView()}
+                {@render viewLoading()}
+              {:then ModelsView}
+                <ModelsView onOpenProviders={() => navigate('connections')} />
+              {:catch error}
+                {@render viewError(error)}
+              {/await}
             {:else if activeTab === 'combos'}
-              <CombosView {combos} {connections} {providerNodes} onRefresh={loadData} bind:isCreatingOpen={isCreateComboOpen} />
+              {#await loadCombosView()}
+                {@render viewLoading()}
+              {:then CombosView}
+                <CombosView {combos} {connections} {providerNodes} onRefresh={loadData} bind:isCreatingOpen={isCreateComboOpen} />
+              {:catch error}
+                {@render viewError(error)}
+              {/await}
             {:else if activeTab === 'analytics' || activeTab === 'usage-cache' || activeTab === 'usage-compression'}
               <!-- Cache and Compression Analytics are Usage sections (#200);
                    AnalyticsView renders all four sections under one header. -->
-              <AnalyticsView {connections} {providerNodes} tab={activeTab} onNavigate={(next) => navigate(next)} />
-            {:else if activeTab === 'quota'}
-              <QuotaTrackerView {connections} />
+              {#await loadAnalyticsView()}
+                {@render viewLoading()}
+              {:then AnalyticsView}
+                <AnalyticsView {connections} {providerNodes} tab={activeTab} onNavigate={(next) => navigate(next)} />
+              {:catch error}
+                {@render viewError(error)}
+              {/await}
             {:else if activeTab === 'token-saver'}
-              <TokenSaverView {settings} onRefresh={loadData} />
-            {:else if activeTab === 'cli-tools'}
-              <CliToolsView {apiKeys} onRefresh={loadData} />
-            {:else if activeTab === 'media-embedding'}
-              {#if selectedMedia && selectedMediaCatalogItem}
-                <MediaProviderDetail
-                  provider={selectedMediaCatalogItem}
-                  kind="embedding"
-                  {connections}
-                  {apiKeys}
-                  {settings}
-                  onBack={() => {
-                    selectedMedia = null
-                    navigate('media-embedding')
-                  }}
-                  onRefresh={loadData}
-                />
-              {:else}
-                <MediaKindView
-                  kind="embedding"
-                  {connections}
-                  {apiKeys}
-                  {settings}
-                  {combos}
-                  onRefresh={loadData}
-                  onSelectProvider={(k, id) => navigateMediaProvider(k, id)}
-                />
-              {/if}
-            {:else if activeTab === 'media-image'}
-              {#if selectedMedia && selectedMediaCatalogItem}
-                <MediaProviderDetail
-                  provider={selectedMediaCatalogItem}
-                  kind="image"
-                  {connections}
-                  {apiKeys}
-                  {settings}
-                  onBack={() => {
-                    selectedMedia = null
-                    navigate('media-image')
-                  }}
-                  onRefresh={loadData}
-                />
-              {:else}
-                <MediaKindView
-                  kind="image"
-                  {connections}
-                  {apiKeys}
-                  {settings}
-                  {combos}
-                  onRefresh={loadData}
-                  onSelectProvider={(k, id) => navigateMediaProvider(k, id)}
-                />
-              {/if}
-            {:else if activeTab === 'media-tts'}
-              {#if selectedMedia && selectedMediaCatalogItem}
-                <MediaProviderDetail
-                  provider={selectedMediaCatalogItem}
-                  kind="tts"
-                  {connections}
-                  {apiKeys}
-                  {settings}
-                  onBack={() => {
-                    selectedMedia = null
-                    navigate('media-tts')
-                  }}
-                  onRefresh={loadData}
-                />
-              {:else}
-                <MediaKindView
-                  kind="tts"
-                  {connections}
-                  {apiKeys}
-                  {settings}
-                  {combos}
-                  onRefresh={loadData}
-                  onSelectProvider={(k, id) => navigateMediaProvider(k, id)}
-                />
-              {/if}
-            {:else if activeTab === 'media-stt'}
-              {#if selectedMedia && selectedMediaCatalogItem}
-                <MediaProviderDetail
-                  provider={selectedMediaCatalogItem}
-                  kind="stt"
-                  {connections}
-                  {apiKeys}
-                  {settings}
-                  onBack={() => {
-                    selectedMedia = null
-                    navigate('media-stt')
-                  }}
-                  onRefresh={loadData}
-                />
-              {:else}
-                <MediaKindView
-                  kind="stt"
-                  {connections}
-                  {apiKeys}
-                  {settings}
-                  {combos}
-                  onRefresh={loadData}
-                  onSelectProvider={(k, id) => navigateMediaProvider(k, id)}
-                />
-              {/if}
-            {:else if activeTab === 'media-video'}
-              {#if selectedMedia && selectedMediaCatalogItem}
-                <MediaProviderDetail
-                  provider={selectedMediaCatalogItem}
-                  kind="video"
-                  {connections}
-                  {apiKeys}
-                  {settings}
-                  onBack={() => {
-                    selectedMedia = null
-                    navigate('media-video')
-                  }}
-                  onRefresh={loadData}
-                />
-              {:else}
-                <MediaKindView
-                  kind="video"
-                  {connections}
-                  {apiKeys}
-                  {settings}
-                  {combos}
-                  onRefresh={loadData}
-                  onSelectProvider={(k, id) => navigateMediaProvider(k, id)}
-                />
-              {/if}
-            {:else if activeTab === 'media-systemone'}
-              {#if selectedMedia && selectedMediaCatalogItem}
-                <MediaProviderDetail
-                  provider={selectedMediaCatalogItem}
-                  kind={selectedMedia.kind as any}
-                  {connections}
-                  {apiKeys}
-                  {settings}
-                  onBack={() => {
-                    selectedMedia = null
-                    navigate('media-systemone')
-                  }}
-                  onRefresh={loadData}
-                />
-              {:else}
-                <MediaKindView
-                  kind="systemone"
-                  {connections}
-                  {apiKeys}
-                  {settings}
-                  {combos}
-                  onRefresh={loadData}
-                  onSelectProvider={(k, id) => navigateMediaProvider(k, id)}
-                />
-              {/if}
-            {:else if activeTab === 'media-web'}
-              {#if selectedMedia && selectedMediaCatalogItem}
-                <MediaProviderDetail
-                  provider={selectedMediaCatalogItem}
-                  kind={selectedMedia.kind as any}
-                  {connections}
-                  {apiKeys}
-                  {settings}
-                  onBack={() => {
-                    selectedMedia = null
-                    navigate('media-web')
-                  }}
-                  onRefresh={loadData}
-                />
-              {:else}
-                <MediaWebView
-                  {connections}
-                  {combos}
-                  onRefresh={loadData}
-                  onSelectProvider={(kind, id) => navigateMediaProvider(kind, id)}
-                />
-              {/if}
-            {:else if activeTab === 'proxy-pools'}
-              <ProxyPoolsView />
+              {#await loadTokenSaverView()}
+                {@render viewLoading()}
+              {:then TokenSaverView}
+                <TokenSaverView {settings} onRefresh={loadData} />
+              {:catch error}
+                {@render viewError(error)}
+              {/await}
             {:else if activeTab === 'model-breakers'}
-              <ModelBreakerView />
-            {:else if activeTab === 'skills'}
-              <SkillsView />
+              {#await loadModelBreakerView()}
+                {@render viewLoading()}
+              {:then ModelBreakerView}
+                <ModelBreakerView />
+              {:catch error}
+                {@render viewError(error)}
+              {/await}
             {:else if activeTab === 'console-log' || activeTab === 'terminal'}
-              <TerminalView />
+              {#await loadTerminalView()}
+                {@render viewLoading()}
+              {:then TerminalView}
+                <TerminalView />
+              {:catch error}
+                {@render viewError(error)}
+              {/await}
             {:else if activeTab === 'settings'}
-              <ProfileSettingsView {settings} onRefresh={loadData} />
+              {#await loadProfileSettingsView()}
+                {@render viewLoading()}
+              {:then ProfileSettingsView}
+                <ProfileSettingsView {settings} onRefresh={loadData} />
+              {:catch error}
+                {@render viewError(error)}
+              {/await}
             {:else if activeTab === 'security'}
-              <SecurityPanel />
-            {:else if activeTab === 'plans'}
-              <PlansView />
-            {:else if activeTab === 'jailbreak'}
-              <JailbreakView />
+              {#await loadSecurityPanel()}
+                {@render viewLoading()}
+              {:then SecurityPanel}
+                <SecurityPanel />
+              {:catch error}
+                {@render viewError(error)}
+              {/await}
+            {:else}
+              <!-- Unsupported/hidden tab (chaos, quota, cli-tools, media-*,
+                   proxy-pools, skills, plans, jailbreak): its view is not in
+                   the bundle, and the nav guard above redirects to endpoint
+                   once settings load. Render endpoint meanwhile instead of a
+                   blank canvas. -->
+              <EndpointView {apiKeys} {settings} onRefresh={loadData} navigate={(tab) => navigate(tab)} />
             {/if}
           {/if}
         </div>

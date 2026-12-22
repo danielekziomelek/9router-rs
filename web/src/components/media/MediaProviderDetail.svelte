@@ -75,7 +75,7 @@
     const updated = {
       ...current,
       [provider.id]: {
-        ...(current[provider.id] || {}),
+        ...current[provider.id],
         fallbackStrategy: isRoundRobin ? 'round-robin' : 'priority',
         stickyRoundRobinLimit: Number(stickyLimit) || 1
       }
@@ -94,7 +94,7 @@
     const updated = {
       ...current,
       [provider.id]: {
-        ...(current[provider.id] || {}),
+        ...current[provider.id],
         fallbackStrategy: 'round-robin',
         stickyRoundRobinLimit: Number(stickyLimit) || 1
       }
@@ -751,6 +751,7 @@
             <button
               type="button"
               role="switch"
+              aria-label="Round Robin"
               aria-checked={isRoundRobin}
               onclick={toggleRoundRobin}
               class="relative inline-flex shrink-0 cursor-pointer rounded-full transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-brand-500/30 {isRoundRobin ? 'bg-brand-500' : 'bg-surface-3'} w-11 h-6"
@@ -788,8 +789,8 @@
       {:else}
         <div class="flex flex-col gap-2">
           {#each providerConns as conn, idx (conn.id)}
-            {@const isLocked = conn.isActive !== 1}
-            {@const isKindActive = isConnKindActive(conn)}
+            {const isLocked = $derived(conn.isActive !== 1)}
+            {const isKindActive = $derived(isConnKindActive(conn))}
             <div class="flex flex-col gap-2 p-3 rounded-lg border border-border bg-sidebar/50 sm:flex-row sm:items-center sm:justify-between">
               <div class="flex items-center gap-2 min-w-0">
                 <div class="flex flex-col items-center gap-0.5 shrink-0">
@@ -871,7 +872,7 @@
       {:else}
         <div class="flex flex-wrap gap-3">
           {#each mediaModels as m (m.id)}
-            {@const verdict = modelTestResults[m.id]}
+            {const verdict = $derived(modelTestResults[m.id])}
             <div
               class="group px-3 py-2 rounded-lg border flex items-center gap-2 hover:bg-sidebar/50
                 {verdict?.ok ? 'border-green-500/40' : verdict ? 'border-red-500/40' : 'border-border'}"
@@ -1251,8 +1252,9 @@
         </div>
       {/if}
       <div class="flex flex-col gap-1.5">
-        <label class="text-xs font-medium text-text-muted">API Key / Token</label>
+        <label class="text-xs font-medium text-text-muted" for="media-new-conn-key">API Key / Token</label>
         <input
+          id="media-new-conn-key"
           type="password"
           bind:value={newConnKey}
           placeholder="Enter API key"
@@ -1260,8 +1262,9 @@
         />
       </div>
       <div class="flex flex-col gap-1.5">
-        <label class="text-xs font-medium text-text-muted">Display Name (optional)</label>
+        <label class="text-xs font-medium text-text-muted" for="media-new-conn-name">Display Name (optional)</label>
         <input
+          id="media-new-conn-name"
           type="text"
           bind:value={newConnName}
           placeholder="e.g. Primary Account"
@@ -1309,8 +1312,9 @@
         </button>
       </div>
       <div class="flex flex-col gap-1.5">
-        <label class="text-xs font-medium text-text-muted">Display Name</label>
+        <label class="text-xs font-medium text-text-muted" for="media-edit-conn-name">Display Name</label>
         <input
+          id="media-edit-conn-name"
           type="text"
           bind:value={editConnName}
           class="w-full px-3 py-2 text-sm border border-border rounded-lg bg-background text-text-main focus:outline-none focus:border-brand-500"

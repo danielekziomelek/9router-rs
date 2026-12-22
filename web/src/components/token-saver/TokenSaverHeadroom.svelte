@@ -5,6 +5,7 @@
   import Button from '../../lib/ui/Button.svelte'
   import Modal from '../../lib/ui/Modal.svelte'
   import Toggle from '../../lib/ui/Toggle.svelte'
+  import { pushEscapeHandler } from '../../lib/ui/escapeStack'
 
   interface Props {
     settings?: Settings
@@ -91,6 +92,13 @@
     variant: 'primary' | 'danger'
     onConfirm: () => void
   } | null>(null)
+
+  // Escape dismisses the extras confirm, through the shared stack so a dialog
+  // stacked above it is dismissed first.
+  $effect(() => {
+    if (!extrasConfirm) return
+    return pushEscapeHandler(() => (extrasConfirm = null))
+  })
 
   let codeAware = $state(false)
   let kompress = $state(true)
@@ -446,15 +454,14 @@
             Compression extras{headroomExtras.version ? ` · v${headroomExtras.version}` : ''}:
           </span>
           {#each headroomExtras.available as extra (extra)}
-            {@const installed = !!headroomExtras.extras[extra as 'code' | 'ml']}
-            {@const pending = pendingExtras.includes(extra)}
-            {@const extraTitle =
-              extra === 'code'
+            {const installed = $derived(!!headroomExtras.extras[extra as 'code' | 'ml'])}
+            {const pending = $derived(pendingExtras.includes(extra))}
+            {const extraTitle = $derived(extra === 'code'
                 ? 'tree-sitter AST compression for code responses'
-                : 'Kompress-v2 HF model for prose/agentic traces (~+1GB)'}
+                : 'Kompress-v2 HF model for prose/agentic traces (~+1GB)')}
 
             {#if installed}
-              {@const active = extra === 'code' ? codeAware : kompress}
+              {const active = $derived(extra === 'code' ? codeAware : kompress)}
               <div
                 class="flex items-center gap-1.5 text-xs px-2 py-1 rounded border border-success/40 bg-success/5 text-text"
                 title={extraTitle}
@@ -695,13 +702,18 @@
 
 <!-- MODAL: Confirmation for Extras -->
 {#if extrasConfirm}
-  <div
-    class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
-    onclick={(e) => {
-      if (e.target === e.currentTarget) extrasConfirm = null
-    }}
-  >
-    <div class="w-full max-w-sm p-6 rounded-2xl bg-surface border border-border shadow-2xl space-y-4">
+  <div class="fixed inset-0 z-50 flex items-center justify-center p-4">
+    <div
+      class="absolute inset-0 bg-black/60 backdrop-blur-sm"
+      role="presentation"
+      onclick={() => (extrasConfirm = null)}
+    ></div>
+    <div
+      class="relative w-full max-w-sm p-6 rounded-2xl bg-surface border border-border shadow-2xl space-y-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label={extrasConfirm.title}
+    >
       <div class="space-y-1">
         <h3 class="text-base font-bold text-text-main">{extrasConfirm.title}</h3>
         <p class="text-sm text-text-muted">{extrasConfirm.message}</p>

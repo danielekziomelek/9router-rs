@@ -217,7 +217,7 @@
          just measured, which pins the panel shut and ellipsises every label
          past that floor. That is what "Add Proxy P…" was on issue #261. -->
     <div
-      use:portal
+      {@attach portal}
       bind:this={panel}
       role="menu"
       aria-label={label}

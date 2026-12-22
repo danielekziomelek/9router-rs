@@ -290,7 +290,7 @@
           <div class="flex flex-wrap items-center gap-1.5">
             <span class="text-xs font-semibold text-text-main mr-1">Profile</span>
             {#each profiles as p (p.name)}
-              {@const status = profileStatus(p, endpointContext)}
+              {const status = $derived(profileStatus(p, endpointContext))}
               <button
                 type="button"
                 onclick={() => selectProfile(p.name)}

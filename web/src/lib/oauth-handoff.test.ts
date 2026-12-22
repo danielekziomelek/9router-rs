@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'vite-plus/test'
 import {
   clearCallback,
   clearPending,
@@ -84,7 +84,7 @@ describe('callback read/write', () => {
   test('round-trip + clear', () => {
     const s = memStore()
     writeCallback(s, { state: 's1', raw: 'code=abc' }, 5000)
-    expect(s.dump[OAUTH_CALLBACK_KEY]).toBeString()
+    expect(typeof s.dump[OAUTH_CALLBACK_KEY]).toBe('string')
     expect(readCallback(s)).toMatchObject({ state: 's1', raw: 'code=abc' })
     clearCallback(s)
     expect(readCallback(s)).toBeNull()

@@ -339,8 +339,8 @@
     freeRotateStrategy = newRotate
     isSavingFreeProxy = true
     try {
-      const currentStrategies = { ...(settings?.providerStrategies || {}) }
-      const currentStrat = { ...(currentStrategies[providerId] || {}) }
+      const currentStrategies = { ...settings?.providerStrategies }
+      const currentStrat = { ...currentStrategies[providerId] }
       if (newPool === 'none' || !newPool) {
         delete currentStrat.proxyPoolId
       } else {

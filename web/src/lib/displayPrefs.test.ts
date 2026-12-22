@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test'
 import { isDetailsExpandedByDefault, setDetailsExpandedByDefault } from './displayPrefs'
 
 // Bun has no DOM storage; displayPrefs guards on `typeof localStorage`, so a

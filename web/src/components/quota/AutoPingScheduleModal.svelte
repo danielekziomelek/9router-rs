@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte'
   // Port of 9router src/app/(dashboard)/dashboard/providers/[id]/
   // AutoPingScheduleModal.js (Next.js) to the Go dashboard's Svelte components.
   //
@@ -69,14 +70,15 @@
     }
   ]
 
-  // Seeded once per mount from the stored values, with the same defaults the Go
+  // Seeded once per mount from the stored values (untrack: prop changes after
+  // mount must not overwrite edits in progress), with the same defaults the Go
   // side applies so an empty schedule opens on a usable form rather than zeros.
   let mode = $state<Mode>(
-    schedule?.enabled === true ? 'schedule' : reactive === true ? 'reset' : 'off'
+    untrack(() => schedule?.enabled === true ? 'schedule' : reactive === true ? 'reset' : 'off')
   )
-  let anchor = $state(schedule?.anchor || PING_SCHEDULE_DEFAULTS.anchor)
-  let windowHours = $state(String(schedule?.windowHours ?? PING_SCHEDULE_DEFAULTS.windowHours))
-  let slotsPerDay = $state(String(schedule?.slotsPerDay ?? PING_SCHEDULE_DEFAULTS.slotsPerDay))
+  let anchor = $state(untrack(() => schedule?.anchor || PING_SCHEDULE_DEFAULTS.anchor))
+  let windowHours = $state(untrack(() => String(schedule?.windowHours ?? PING_SCHEDULE_DEFAULTS.windowHours)))
+  let slotsPerDay = $state(untrack(() => String(schedule?.slotsPerDay ?? PING_SCHEDULE_DEFAULTS.slotsPerDay)))
 
   const parsedWindow = $derived(Number(windowHours))
   const parsedSlots = $derived(Number(slotsPerDay))
@@ -131,7 +133,7 @@
 
     <div class="grid grid-cols-3 gap-1 rounded-[10px] bg-surface-2 p-1">
       {#each MODE_OPTIONS as option (option.value)}
-        {@const isSelected = mode === option.value}
+        {const isSelected = $derived(mode === option.value)}
         <button
           type="button"
           onclick={() => (mode = option.value)}

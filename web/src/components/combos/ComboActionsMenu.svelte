@@ -113,7 +113,7 @@
 
   {#if open}
     <div
-      use:portal
+      {@attach portal}
       bind:this={panel}
       role="menu"
       aria-label="Combo actions"

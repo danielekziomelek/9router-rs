@@ -212,13 +212,13 @@ export function updateComboStrategy(
 ): Record<string, ComboStrategyInfo> {
   const updated = { ...currentStrategies }
   if (newStrategy === INHERIT_STRATEGY) {
-    const rest = { ...(updated[comboName] || {}) }
+    const rest = { ...updated[comboName] }
     delete rest.fallbackStrategy
     if (Object.keys(rest).length === 0) delete updated[comboName]
     else updated[comboName] = rest
     return updated
   }
-  updated[comboName] = { ...(updated[comboName] || {}), fallbackStrategy: newStrategy }
+  updated[comboName] = { ...updated[comboName], fallbackStrategy: newStrategy }
   return updated
 }
 
@@ -306,7 +306,7 @@ export function updateFirstTokenGrace(
   ) {
     return currentStrategies
   }
-  const next = { ...(currentStrategies[comboName] || {}) }
+  const next = { ...currentStrategies[comboName] }
   if (firstTokenGraceMs === undefined) delete next.firstTokenGraceMs
   else next.firstTokenGraceMs = firstTokenGraceMs
   return { ...currentStrategies, [comboName]: next }
@@ -321,7 +321,7 @@ export function updateFirstTokenTimeout(
   if (!Number.isSafeInteger(firstTokenTimeoutMs) || firstTokenTimeoutMs < 0 || firstTokenTimeoutMs > MAX_FIRST_TOKEN_TIMEOUT_MS) return currentStrategies
   return {
     ...currentStrategies,
-    [comboName]: { ...(currentStrategies[comboName] || {}), firstTokenTimeoutMs }
+    [comboName]: { ...currentStrategies[comboName], firstTokenTimeoutMs }
   }
 }
 
@@ -337,7 +337,7 @@ export function updateComboBudgetCalls(
 ): Record<string, ComboStrategyInfo> {
   if (!Number.isSafeInteger(budgetCalls) || budgetCalls < 0 || budgetCalls > MAX_BUDGET_CALLS) return currentStrategies
   const updated = { ...currentStrategies }
-  const current = { ...(updated[comboName] || {}) }
+  const current = { ...updated[comboName] }
   if (budgetCalls === 0) {
     delete current.budgetCalls
     if (Object.keys(current).length === 0) delete updated[comboName]
@@ -361,7 +361,7 @@ export function updateComboBudgetWindow(
 ): Record<string, ComboStrategyInfo> {
   if (!Number.isSafeInteger(windowMs) || windowMs < 0 || windowMs > MAX_BUDGET_WINDOW_MINUTES * 60000) return currentStrategies
   const updated = { ...currentStrategies }
-  const current = { ...(updated[comboName] || {}) }
+  const current = { ...updated[comboName] }
   if (windowMs === 0) {
     delete current.budgetWindowMs
     if (Object.keys(current).length === 0) delete updated[comboName]
@@ -382,7 +382,7 @@ export function updateComboContextWindowMode(
 ): Record<string, ComboStrategyInfo> {
   if (mode !== null && mode !== 'min' && mode !== 'max' && mode !== 'custom') return currentStrategies
   const updated = { ...currentStrategies }
-  const current = { ...(updated[comboName] || {}) }
+  const current = { ...updated[comboName] }
   if (mode === null || mode === 'min') {
     delete current.contextWindowMode
   } else {
@@ -401,7 +401,7 @@ export function updateComboContextWindow(
 ): Record<string, ComboStrategyInfo> {
   if (!Number.isSafeInteger(contextWindow) || contextWindow < 0) return currentStrategies
   const updated = { ...currentStrategies }
-  const current = { ...(updated[comboName] || {}) }
+  const current = { ...updated[comboName] }
   if (contextWindow === 0) {
     delete current.contextWindow
   } else {
@@ -807,7 +807,7 @@ export function updateSmartPolicy(
   cfg: { smartPolicy: string; sessionSticky: boolean; confidenceThreshold: number }
 ): Record<string, ComboStrategyInfo> {
   const updated = { ...currentStrategies }
-  updated[comboName] = { ...(updated[comboName] || {}), ...cfg }
+  updated[comboName] = { ...updated[comboName], ...cfg }
   return updated
 }
 
@@ -818,7 +818,7 @@ export function updateRouterModel(
   routerModel: string
 ): Record<string, ComboStrategyInfo> {
   const updated = { ...currentStrategies }
-  const rest = { ...(updated[comboName] || {}) }
+  const rest = { ...updated[comboName] }
   if (routerModel) rest.routerModel = routerModel
   else delete rest.routerModel
   updated[comboName] = rest

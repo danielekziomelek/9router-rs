@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test'
+import { describe, expect, it } from 'vite-plus/test'
 import { parseQuotaData } from './types'
 
 // Issue #101: codebuddy-intl is a codebuddy provider, and the backend already

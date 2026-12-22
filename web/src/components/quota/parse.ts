@@ -3,6 +3,17 @@ import type { NormalizedQuota } from './types'
 import { calculatePercentage } from './format'
 import { getModelsByProviderId } from '../../lib/models'
 
+// A quota field the backend labelled as text: strings pass through, other
+// primitives coerce as String() did, and an object/array (a malformed
+// payload) is dropped instead of rendering as "[object Object]".
+function stringValue(value: unknown): string | undefined {
+  if (typeof value === 'string') return value
+  if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') {
+    return String(value)
+  }
+  return undefined
+}
+
 export function parseQuotaData(provider: string, data: unknown): NormalizedQuota[] {
   if (!data || typeof data !== 'object') return []
   const d = data as { quotas?: Record<string, Record<string, unknown>>; message?: string }
@@ -491,8 +502,8 @@ export function parseQuotaData(provider: string, data: unknown): NormalizedQuota
               row.remainingPercentage = Number(quota.remainingPercentage)
             }
             if (quota.isCreditBalance !== undefined) row.isCreditBalance = Boolean(quota.isCreditBalance)
-            if (quota.currency !== undefined) row.currency = String(quota.currency)
-            if (quota.message !== undefined) row.message = String(quota.message)
+            row.currency = stringValue(quota.currency)
+            row.message = stringValue(quota.message)
             normalizedQuotas.push(row)
           })
         }
@@ -558,9 +569,9 @@ export function parseQuotaData(provider: string, data: unknown): NormalizedQuota
             if (quota.unlimited !== undefined) row.unlimited = Boolean(quota.unlimited)
             if (quota.recurring !== undefined) row.recurring = quota.recurring !== false
             if (quota.isCreditBalance !== undefined) row.isCreditBalance = Boolean(quota.isCreditBalance)
-            if (quota.currency !== undefined) row.currency = String(quota.currency)
-            if (quota.displayName !== undefined) row.displayName = String(quota.displayName)
-            if (quota.quotaType !== undefined) row.quotaType = String(quota.quotaType)
+            row.currency = stringValue(quota.currency)
+            row.displayName = stringValue(quota.displayName)
+            row.quotaType = stringValue(quota.quotaType)
             normalizedQuotas.push(row)
           })
         }

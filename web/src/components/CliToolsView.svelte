@@ -14,6 +14,7 @@
   import { api, type APIKey } from '../api/client'
   import HermesToolCard from './cli-tools/HermesToolCard.svelte'
   import CliToolConfigForm from './cli-tools/CliToolConfigForm.svelte'
+  import { pushEscapeHandler } from '../lib/ui/escapeStack'
 
   interface Props {
     apiKeys?: APIKey[]
@@ -35,6 +36,13 @@
   // past the loading state. tsc does not typecheck .svelte files and the svelte
   // compiler does not scope-check templates, so nothing in CI noticed.
   let selectedTool = $state<ToolItem | null>(null)
+
+  // Escape closes the tool detail dialog, through the shared stack so a
+  // dialog stacked above it is dismissed first.
+  $effect(() => {
+    if (!selectedTool) return
+    return pushEscapeHandler(() => (selectedTool = null))
+  })
 
   // Claude Code specific settings
   let autoCompactWindow = $state<'default' | '100k' | '150k' | '180k'>('default')
@@ -679,7 +687,7 @@
   <!-- TOOLS GRID -->
   <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
     {#each filteredTools as tool (tool.id)}
-      {@const status = getToolStatus(tool.id)}
+      {const status = $derived(getToolStatus(tool.id))}
       <div
         role="button"
         tabindex="0"
@@ -780,14 +788,19 @@
 
 <!-- MODAL: Tool Configuration Detail -->
 {#if selectedTool}
-  {@const status = getToolStatus(selectedTool.id)}
-  <div
-    class="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
-    onclick={(e) => {
-      if (e.target === e.currentTarget) selectedTool = null
-    }}
-  >
-    <div class="w-full max-w-xl p-6 rounded-2xl bg-surface border border-border shadow-2xl space-y-5">
+  {const status = $derived(getToolStatus(selectedTool.id))}
+  <div class="fixed inset-0 z-50 flex items-center justify-center p-4">
+    <div
+      class="absolute inset-0 bg-black/75 backdrop-blur-sm"
+      role="presentation"
+      onclick={() => (selectedTool = null)}
+    ></div>
+    <div
+      class="relative w-full max-w-xl p-6 rounded-2xl bg-surface border border-border shadow-2xl space-y-5"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Tool configuration"
+    >
       <!-- Modal Header -->
       <div class="flex items-start justify-between pb-3 border-b border-border">
         <div class="flex items-center gap-3">

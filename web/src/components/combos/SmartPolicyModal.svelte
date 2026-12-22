@@ -85,7 +85,7 @@
 
     <div class="flex flex-col gap-2.5">
       {#each policies as p (p.id)}
-        {@const isSelected = selectedPolicy === p.id}
+        {const isSelected = $derived(selectedPolicy === p.id)}
         <div
           role="radio"
           aria-checked={isSelected}
@@ -132,6 +132,7 @@
               class="mt-3 pl-6 pt-3 border-t border-border/40 flex flex-col gap-2.5"
               onclick={(e) => e.stopPropagation()}
               onkeydown={(e) => e.stopPropagation()}
+              role="presentation"
             >
               <div class="flex items-center justify-between text-xs">
                 <span class="font-medium text-text-muted">Switch Confidence Threshold:</span>

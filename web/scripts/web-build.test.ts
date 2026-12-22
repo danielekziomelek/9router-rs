@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'bun:test'
+import { afterEach, describe, expect, it } from 'vite-plus/test'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -105,7 +105,7 @@ describe('fingerprint', () => {
     // reads: this asserts the real project produces a digest, not a throw.
     const digest = fingerprint()
     expect(digest).toMatch(/^[0-9a-f]{64}$/)
-    expect(existsSync(join(import.meta.dir, '..', 'src', 'main.ts'))).toBe(true)
+    expect(existsSync(join(import.meta.dirname, '..', 'src', 'main.ts'))).toBe(true)
   })
 
   it('is recorded and read back verbatim from the stamp file', () => {

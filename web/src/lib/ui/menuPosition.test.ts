@@ -1,6 +1,6 @@
 // menuPosition is DOM-dependent by design, so the suite hands it the viewports
 // and rects it needs rather than reaching for a real layout engine.
-import { describe, expect, it } from 'bun:test'
+import { describe, expect, it } from 'vite-plus/test'
 import { maxPanelWidth, placePanel, placementStyle } from './menuPosition'
 
 const DESKTOP = { width: 1200, height: 800 }

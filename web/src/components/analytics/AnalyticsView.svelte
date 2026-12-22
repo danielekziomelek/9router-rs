@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte'
   import { api, getAuthHeaders, normalizeLastError, type ProviderConnection, type ProviderNode } from '../../api/client'
   import { PROVIDER_CATALOG } from '../../lib/providers'
   import { createStaleGuard } from '../../lib/staleGuard'
@@ -47,8 +48,7 @@
   // The initial value is read once, on purpose: `tab` is the tab the router
   // resolved on mount, and re-reading it later would yank the user off a
   // section they picked after a browser-back navigation restored the old path.
-  // svelte-ignore state_referenced_locally
-  let section = $state<UsageSection>(USAGE_SECTION_BY_TAB[tab] ?? 'overview')
+  let section = $state<UsageSection>(untrack(() => USAGE_SECTION_BY_TAB[tab] ?? 'overview'))
   let period = $state<Period>('today')
   let isFetching = $state(false)
 

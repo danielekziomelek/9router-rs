@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'vite-plus/test'
 import { createEscapeStack } from './escapeStack'
 
 type Listener = (e: KeyboardEvent) => void
@@ -10,7 +10,7 @@ function fakeTarget() {
     addEventListener: (_: 'keydown', l: Listener) => void listeners.add(l),
     removeEventListener: (_: 'keydown', l: Listener) => void listeners.delete(l),
     press(key: string) {
-      for (const l of [...listeners]) l({ key } as KeyboardEvent)
+      for (const l of Array.from(listeners)) l({ key } as KeyboardEvent)
     },
   }
 }

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test'
+import { describe, expect, it } from 'vite-plus/test'
 import { NAV_ORDER } from './nav'
 import {
   MAX_PINNED_NAV_ENTRIES,

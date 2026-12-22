@@ -85,8 +85,8 @@
       </thead>
       <tbody class="divide-y divide-border/60">
         {#each ranked as node (node.provider)}
-          {@const open = expanded.has(node.provider)}
-          {@const children = modelsFor(node)}
+          {const open = $derived(expanded.has(node.provider))}
+          {const children = $derived(modelsFor(node))}
           <tr
             class="hover:bg-surface-2/60 transition-colors cursor-pointer"
             onclick={() => toggle(node.provider)}

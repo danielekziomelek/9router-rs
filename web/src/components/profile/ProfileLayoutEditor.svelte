@@ -192,12 +192,14 @@
         </div>
 
         {#snippet navRow(entry: NavEntry, siblings: NavEntry[])}
-          {@const index = siblings.findIndex((candidate) => candidate.id === entry.id)}
+          {const index = $derived(siblings.findIndex((candidate) => candidate.id === entry.id))}
           <div
             class="relative flex items-center justify-between gap-3 rounded-md px-1 py-1 {dragZone ===
             'nav' && dragId === entry.id
               ? 'opacity-40'
               : ''}"
+            role="group"
+            aria-label="{entry.label} row"
             ondragover={(event) => trackRowDrop(event, 'nav', entry.id)}
             ondragleave={(event) => leaveRowDrop(event, entry.id)}
             ondrop={(event) => dropOnRow(event, 'nav', entry.id)}
@@ -340,7 +342,7 @@
           <p class="text-[11px] text-text-subtle">{panelHint}</p>
         </div>
         {#each USAGE_PANEL_GROUPS as group (group.id)}
-          {@const orderable = USAGE_PANEL_ORDERABLE_GROUPS.includes(group.id)}
+          {const orderable = $derived(USAGE_PANEL_ORDERABLE_GROUPS.includes(group.id))}
           <div class="space-y-2">
             <div class="flex items-center justify-between gap-2">
               <p class="text-[10px] font-semibold uppercase tracking-wider text-text-subtle">
@@ -359,15 +361,17 @@
               {/if}
             </div>
             {#each panelOrder(group.id) as itemId, index (itemId)}
-              {@const item = group.items.find((candidate) => candidate.id === itemId)}
-              {@const fixed = USAGE_PANEL_FIXED_POSITION[itemId]}
-              {@const grabbable = orderable && !fixed}
-              {@const landing = dragTarget?.id === itemId && dragId !== itemId}
+              {const item = $derived(group.items.find((candidate) => candidate.id === itemId))}
+              {const fixed = $derived(USAGE_PANEL_FIXED_POSITION[itemId])}
+              {const grabbable = $derived(orderable && !fixed)}
+              {const landing = $derived(dragTarget?.id === itemId && dragId !== itemId)}
               <div
                 class="relative flex items-center justify-between gap-3 rounded-md px-1 py-1 {dragId ===
                 itemId
                   ? 'opacity-40'
                   : ''}"
+                role="group"
+                aria-label="{item?.label ?? itemId} row"
                 ondragover={(event) => trackRowDrop(event, 'panel', itemId, group.id)}
                 ondragleave={(event) => leaveRowDrop(event, itemId)}
                 ondrop={(event) => dropOnRow(event, 'panel', itemId, group.id)}

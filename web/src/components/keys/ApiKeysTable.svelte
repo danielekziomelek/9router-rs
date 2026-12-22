@@ -491,10 +491,10 @@
          view: the ribbon is the operator's fixed frame of reference while they
          narrow the table, so filtering to "paused" must not make Active
          read 0. -->
-    {@const activeCount = apiKeys.filter((k) => isActive(k)).length}
-    {@const totalReqs = apiKeys.reduce((sum, k) => sum + (k.usedCount ?? 0), 0)}
-    {@const totalTokens = apiKeys.reduce((sum, k) => sum + (k.usedTokens ?? 0), 0)}
-    {@const unusedCount = apiKeys.filter((k) => (k.usedCount ?? 0) === 0).length}
+    {const activeCount = $derived(apiKeys.filter((k) => isActive(k)).length)}
+    {const totalReqs = $derived(apiKeys.reduce((sum, k) => sum + (k.usedCount ?? 0), 0))}
+    {const totalTokens = $derived(apiKeys.reduce((sum, k) => sum + (k.usedTokens ?? 0), 0))}
+    {const unusedCount = $derived(apiKeys.filter((k) => (k.usedCount ?? 0) === 0).length)}
     <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
       <!-- Active: filters to live keys on a phone. -->
       <button
@@ -693,7 +693,7 @@
       </div>
     {/if}
     {#snippet keyActions(k: APIKey, fullWidth = false)}
-      {@const active = isActive(k)}
+      {const active = $derived(isActive(k))}
       <Menu
         label={`Actions for ${keyLabel(k)}`}
         triggerIcon="more_horiz"
@@ -776,7 +776,7 @@
          show the same facts, so they render the same snippets — a card cannot
          drift from its table row. -->
     {#snippet secretCell(k: APIKey, chipWidth?: string)}
-      {@const shown = shownKeyIds.has(k.id)}
+      {const shown = $derived(shownKeyIds.has(k.id))}
       <!-- One chip holding the secret and its two verbs. The token, the reveal
            toggle and copy were three separate elements before, which read as
            three controls and cost the token most of the column width on a
@@ -829,7 +829,7 @@
       </div>
     {/snippet}
     {#snippet policyCell(k: APIKey)}
-      {@const badges = policyBadges(k)}
+      {const badges = $derived(policyBadges(k))}
       <div class="flex flex-wrap items-center gap-1">
         {#if badges.length === 0}
           <span class="text-text-subtle text-[11px]">unrestricted</span>
@@ -853,8 +853,8 @@
       </p>
     {/snippet}
     {#snippet usageCell(k: APIKey)}
-      {@const quota = k.tokenQuota ?? 0}
-      {@const used = k.usedTokens ?? 0}
+      {const quota = $derived(k.tokenQuota ?? 0)}
+      {const used = $derived(k.usedTokens ?? 0)}
       {#if quota > 0}
         <div class="space-y-1 min-w-[110px]">
           <div class="flex justify-between items-center text-[11px]">
@@ -876,7 +876,7 @@
       {/if}
     {/snippet}
     {#snippet statusCell(k: APIKey)}
-      {@const active = isActive(k)}
+      {const active = $derived(isActive(k))}
       <span
         class="inline-flex items-center gap-1.5 text-[11px] font-medium {active
           ? 'text-success'
@@ -917,8 +917,8 @@
     {:else}
     <ul class="md:hidden grid grid-cols-1 gap-3">
       {#each visibleKeys as k (k.id)}
-        {@const active = isActive(k)}
-        {@const expanded = expandedIds.has(k.id)}
+        {const active = $derived(isActive(k))}
+        {const expanded = $derived(expandedIds.has(k.id))}
         <li class="rounded-xl border border-border bg-surface-2/40 overflow-hidden {active ? '' : 'opacity-70'}">
           <!-- Header: the whole row is the toggle. A button rather than a div
                with onclick, so it is reachable by keyboard and announced as a
@@ -1034,7 +1034,7 @@
         </thead>
         <tbody class="divide-y divide-border/40">
           {#each visibleKeys as k (k.id)}
-            {@const active = isActive(k)}
+            {const active = $derived(isActive(k))}
             <tr class="align-top transition hover:bg-surface-2/40 {active ? '' : 'opacity-70'}">
               <td class="py-3 pl-3">
                 <input

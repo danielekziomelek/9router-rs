@@ -123,7 +123,7 @@
           </thead>
           <tbody>
             {#each visible as m (`${m.provider}/${m.model}`)}
-              {@const badge = stateBadge(m.state)}
+              {const badge = $derived(stateBadge(m.state))}
               <tr class="border-b border-border-subtle last:border-0">
                 <td class="py-2 pr-4 text-text-main">{m.provider}</td>
                 <td class="py-2 pr-4 text-text-main font-mono text-xs">{m.model}</td>

@@ -212,6 +212,7 @@
     role="dialog"
     aria-modal="true"
     aria-labelledby="import-preview-title"
+    tabindex="-1"
     onkeydown={(e) => { if (e.key === 'Escape') onClose() }}
   >
     <!-- Header: identity only. The search owns the row below it, full width,
@@ -418,11 +419,11 @@
       {:else}
         <div class="flex flex-wrap gap-1.5">
           {#each visible as m (m.id)}
-            {@const isActive = activeIds.has(m.id)}
-            {@const isSelected = selectedIds.has(m.id)}
-            {@const status = testStatuses[m.id]}
-            {@const err = testErrors[m.id]}
-            {@const latency = testLatency[m.id]}
+            {const isActive = $derived(activeIds.has(m.id))}
+            {const isSelected = $derived(selectedIds.has(m.id))}
+            {const status = $derived(testStatuses[m.id])}
+            {const err = $derived(testErrors[m.id])}
+            {const latency = $derived(testLatency[m.id])}
             <div
               class="flex items-center gap-1 rounded-md border py-1 pl-2 pr-1 font-mono text-xs transition-colors {isSelected
                 ? 'border-primary bg-primary/10 text-text-main ring-1 ring-primary/40'
@@ -441,7 +442,7 @@
                 aria-pressed={isSelected}
               >
                 <span class="material-symbols-outlined text-sm {isActive ? 'text-green-500' : 'text-text-muted'}">{kindIcon(m.id)}</span>
-                <span class="max-w-[240px] truncate" class:font-bold={isSelected}>{m.id}</span>
+                <span class="max-w-[240px] truncate {isSelected ? 'font-bold' : ''}">{m.id}</span>
               </button>
               <!-- Latency is kept beside the id, the same number the latency
                    sort orders by: a chip that reads "fast" only in a tooltip

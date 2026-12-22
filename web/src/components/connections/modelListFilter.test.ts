@@ -1,4 +1,4 @@
-import { test, describe } from "node:test";
+import { test, describe } from "vite-plus/test";
 import { strictEqual, deepStrictEqual, ok } from "node:assert";
 import {
   EMPTY_MODEL_LIST_FILTER,
@@ -24,7 +24,12 @@ function row(over: Partial<ModelRowView> = {}): ModelRowView {
   };
 }
 
-function filter(over: Partial<ModelListFilter> = {}): ModelListFilter {
+type FilterOver = Omit<Partial<ModelListFilter>, "caps" | "status"> & {
+  caps?: Partial<ModelListFilter["caps"]>;
+  status?: Partial<ModelListFilter["status"]>;
+};
+
+function filter(over: FilterOver = {}): ModelListFilter {
   return {
     ...EMPTY_MODEL_LIST_FILTER,
     ...over,
@@ -61,9 +66,9 @@ describe("applyModelListFilter — search", () => {
 
 describe("applyModelListFilter — capability groups", () => {
   const rows = [
-    row({ id: "vision-only", caps: { vision: true, reasoning: false, search: false, free: false } }),
-    row({ id: "reasoning-only", caps: { vision: false, reasoning: true, search: false, free: false }, thinkingLevels: ["high"] }),
-    row({ id: "vision-free", caps: { vision: true, reasoning: false, search: false, free: true } }),
+    row({ id: "vision-only", caps: { vision: true, reasoning: false, search: false, free: false, jailbreak: false } }),
+    row({ id: "reasoning-only", caps: { vision: false, reasoning: true, search: false, free: false, jailbreak: false }, thinkingLevels: ["high"] }),
+    row({ id: "vision-free", caps: { vision: true, reasoning: false, search: false, free: true, jailbreak: false } }),
     row({ id: "plain" }),
   ];
 
@@ -84,8 +89,8 @@ describe("applyModelListFilter — capability groups", () => {
 
   test("caps group ANDs with the status group", () => {
     const statusRows = [
-      row({ id: "vision-live", caps: { vision: true, reasoning: false, search: false, free: false }, testStatus: "ok" }),
-      row({ id: "vision-dead", caps: { vision: true, reasoning: false, search: false, free: false }, testStatus: "error" }),
+      row({ id: "vision-live", caps: { vision: true, reasoning: false, search: false, free: false, jailbreak: false }, testStatus: "ok" }),
+      row({ id: "vision-dead", caps: { vision: true, reasoning: false, search: false, free: false, jailbreak: false }, testStatus: "error" }),
       row({ id: "plain-live", testStatus: "ok" }),
     ];
     deepStrictEqual(ids(applyModelListFilter(statusRows, filter({ caps: { thinking: false, vision: true, search: false, free: false }, status: { available: false, disabled: false, error: true, untested: false, deprecated: false } }))), ["vision-dead"]);

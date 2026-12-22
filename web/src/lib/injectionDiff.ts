@@ -19,7 +19,9 @@
 /** One wire message, the subset the tester reads. */
 export interface TesterMessage {
   role: string
-  content: string
+  // A wire message's content is a plain string or a block array
+  // ([{ type: 'text', text }]); contentToText flattens both.
+  content: string | readonly { type: string; text?: string }[]
 }
 
 /** A slice of text that stayed, appeared, or disappeared between two bodies. */

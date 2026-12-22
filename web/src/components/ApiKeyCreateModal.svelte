@@ -11,6 +11,7 @@
   } from '../lib/bulk-keys'
   import { applyBuyerPreset, BUYER_PRESETS, NO_PRESET_ID } from './keys/buyerKeyPresets'
   import { parseTokenAmount } from '../lib/tokenUnits'
+  import { pushEscapeHandler } from '../lib/ui/escapeStack'
 
   interface Props {
     isOpen?: boolean
@@ -173,6 +174,29 @@
     bulkKeyError = null
     bulkKeyResults = []
   }
+
+  // One close path per overlay, shared by the backdrop, the close button and
+  // Escape, so dismissing never leaves half-reset form state behind.
+  function closeCreateModal() {
+    isOpen = false
+    newKeyName = ''
+    createKeyTab = 'single'
+    resetBulkKeyForm()
+  }
+
+  function closeBulkResults() {
+    bulkKeyResults = []
+    isOpen = false
+    createKeyTab = 'single'
+  }
+
+  // Escape closes the topmost of this component's overlays, through the shared
+  // stack so a dialog stacked above any of them is dismissed first.
+  $effect(() => {
+    if (newlyCreatedKey) return pushEscapeHandler(() => (newlyCreatedKey = null))
+    if (bulkKeyResults.length > 0) return pushEscapeHandler(closeBulkResults)
+    if (isOpen) return pushEscapeHandler(closeCreateModal)
+  })
   async function handleBulkCreateKeys() {
     if (bulkEntries.length === 0 || bulkProblems.length > 0) return
     bulkKeyBusy = true
@@ -215,32 +239,27 @@
 
 <!-- MODAL: Create API Key -->
 {#if isOpen}
-  <div
-    class="fixed inset-0 z-[100] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
-    onclick={(e) => {
-      // Clicking the backdrop closes, matching every other overlay on this
-      // dashboard (Tunnel Settings below). The handler sits on the backdrop
-      // and compares the event target against itself, so a click that starts
-      // inside the panel does not close the modal on its way out.
-      if (e.target === e.currentTarget) {
-        isOpen = false
-        newKeyName = ''
-        createKeyTab = 'single'
-        resetBulkKeyForm()
-      }
-    }}
-  >
-    <div class="w-full {createKeyTab === 'bulk' ? 'max-w-lg' : 'max-w-md'} p-6 rounded-2xl bg-surface border border-border shadow-2xl space-y-4">
+  <div class="fixed inset-0 z-[100] flex items-center justify-center p-4">
+    <!-- Clicking the backdrop closes, matching every other overlay on this
+         dashboard. The backdrop is its own element behind the panel, so a
+         click that starts inside the panel does not close the modal on its
+         way out. -->
+    <div
+      class="absolute inset-0 bg-black/75 backdrop-blur-sm"
+      role="presentation"
+      onclick={closeCreateModal}
+    ></div>
+    <div
+      class="relative w-full {createKeyTab === 'bulk' ? 'max-w-lg' : 'max-w-md'} p-6 rounded-2xl bg-surface border border-border shadow-2xl space-y-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Create API Key"
+    >
       <div class="flex items-center justify-between pb-3 border-b border-border">
         <h3 class="text-base font-bold text-text-main">Create API Key</h3>
         <button
           type="button"
-          onclick={() => {
-            isOpen = false
-            newKeyName = ''
-            createKeyTab = 'single'
-            resetBulkKeyForm()
-          }}
+          onclick={closeCreateModal}
           class="text-text-muted hover:text-text-main cursor-pointer"
         >
           <X class="w-4 h-4" />
@@ -379,7 +398,7 @@
             rows={7}
             placeholder={'office | m-abc-123\nlaptop\n| m-def-456'}
             class="w-full px-3 py-2 rounded-lg bg-bg border border-border text-xs font-mono text-text-main placeholder:text-text-subtle focus:outline-none focus:border-brand-500 resize-y"
-          />
+          ></textarea>
           <p class="text-[11px] text-text-subtle">
             Both halves are optional. A blank name becomes <span class="font-code">Key N</span>.
           </p>
@@ -452,17 +471,18 @@
 {/if}
 <!-- MODAL: Bulk Keys Created -->
 {#if bulkKeyResults.length > 0}
-  <div
-    class="fixed inset-0 z-[100] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
-    onclick={(e) => {
-      if (e.target === e.currentTarget) {
-        bulkKeyResults = []
-        isOpen = false
-        createKeyTab = 'single'
-      }
-    }}
-  >
-    <div class="w-full max-w-lg p-6 rounded-2xl bg-surface border border-border shadow-2xl space-y-4">
+  <div class="fixed inset-0 z-[100] flex items-center justify-center p-4">
+    <div
+      class="absolute inset-0 bg-black/75 backdrop-blur-sm"
+      role="presentation"
+      onclick={closeBulkResults}
+    ></div>
+    <div
+      class="relative w-full max-w-lg p-6 rounded-2xl bg-surface border border-border shadow-2xl space-y-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="API keys created"
+    >
       <div class="flex items-center justify-between pb-3 border-b border-border">
         <h3 class="text-base font-bold text-text-main">
           {bulkKeyResults.length} API Key{bulkKeyResults.length === 1 ? '' : 's'} Created
@@ -531,13 +551,18 @@
 {/if}
 
 {#if newlyCreatedKey}
-  <div
-    class="fixed inset-0 z-[100] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
-    onclick={(e) => {
-      if (e.target === e.currentTarget) newlyCreatedKey = null
-    }}
-  >
-    <div class="w-full max-w-md p-6 rounded-2xl bg-surface border border-border shadow-2xl space-y-4">
+  <div class="fixed inset-0 z-[100] flex items-center justify-center p-4">
+    <div
+      class="absolute inset-0 bg-black/75 backdrop-blur-sm"
+      role="presentation"
+      onclick={() => (newlyCreatedKey = null)}
+    ></div>
+    <div
+      class="relative w-full max-w-md p-6 rounded-2xl bg-surface border border-border shadow-2xl space-y-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="API Key Created"
+    >
       <div class="flex items-center justify-between pb-3 border-b border-border">
         <h3 class="text-base font-bold text-text-main">API Key Created</h3>
       </div>

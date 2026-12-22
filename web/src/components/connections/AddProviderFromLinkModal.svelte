@@ -367,10 +367,10 @@
       </p>
 
       {#each links as link (link.prov)}
-        {@const form = formOf(link.prov)}
-        {@const existing = existingNodes.find((n) => n.id === link.prov)}
-        {@const expanded = cardExpanded[link.prov] === true}
-        {@const checked = cardChecked[link.prov] !== false}
+        {const form = $derived(formOf(link.prov))}
+        {const existing = $derived(existingNodes.find((n) => n.id === link.prov))}
+        {const expanded = $derived(cardExpanded[link.prov] === true)}
+        {const checked = $derived(cardChecked[link.prov] !== false)}
         <div class="rounded-lg border border-border-subtle bg-surface-2/40 {checked ? '' : 'opacity-60'}">
           <!-- Header row: the checkbox selects this provider, the rest of the row
                expands it. Two separate hit targets, because "don't add this one"

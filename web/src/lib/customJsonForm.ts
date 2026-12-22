@@ -55,7 +55,7 @@ const BLOCKED_KEYS = new Set(['__proto__', 'prototype', 'constructor'])
 
 /** Opens the editor on a stored configuration, or on the defaults. */
 export function customJsonForm(config?: Partial<CustomJsonConfig> | null): CustomJsonForm {
-  const merged = { ...CUSTOM_JSON_DEFAULTS, ...(config ?? {}) }
+  const merged = { ...CUSTOM_JSON_DEFAULTS, ...config }
   const template = merged.requestTemplate || { ...CUSTOM_JSON_DEFAULT_TEMPLATE }
   // A template that still sends model and messages unchanged opens in the
   // field editor; anything else is preserved verbatim in the JSON editor.

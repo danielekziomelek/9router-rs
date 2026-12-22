@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test'
+import { describe, expect, it } from 'vite-plus/test'
 import {
   api,
   formatApiError,
@@ -10,6 +10,19 @@ import {
   responseErrorMessage,
   type ProviderConnection,
 } from './client'
+
+
+// fetch() accepts a string, URL or Request; the API client only ever passes
+// a string path, but the mock narrows properly instead of String()-ing a
+// possible Request into "[object Request]".
+function requestUrl(input: string | URL | Request): string {
+  if (typeof input === 'string') return input
+  return input instanceof URL ? input.href : input.url
+}
+
+function bodyText(body: BodyInit | null | undefined): string {
+  return typeof body === 'string' ? body : ''
+}
 
 describe('dashboard API authentication and errors', () => {
 
@@ -89,7 +102,7 @@ describe('dashboard API authentication and errors', () => {
     const originalFetch = globalThis.fetch
     const requests: Array<{ url: string; init?: RequestInit }> = []
     globalThis.fetch = async (input, init) => {
-      requests.push({ url: String(input), init })
+      requests.push({ url: requestUrl(input), init })
       return Response.json({ success: true, state: 'state-123', redirectUri: 'http://localhost:20130/callback' })
     }
     try {
@@ -104,7 +117,7 @@ describe('dashboard API authentication and errors', () => {
     )
     expect(requests[1]?.url).toBe('/api/oauth/antigravity/exchange')
     expect(requests[1]?.init?.method).toBe('POST')
-    expect(JSON.parse(String(requests[1]?.init?.body))).toEqual({
+    expect(JSON.parse(bodyText(requests[1]?.init?.body))).toEqual({
       code: 'code-123',
       redirectUri: 'http://localhost:20130/callback',
       state: 'state-123',
@@ -115,7 +128,7 @@ describe('dashboard API authentication and errors', () => {
     const originalFetch = globalThis.fetch
     const requests: Array<{ url: string; init?: RequestInit }> = []
     globalThis.fetch = async (input, init) => {
-      requests.push({ url: String(input), init })
+      requests.push({ url: requestUrl(input), init })
       return Response.json({
         success: true,
         authUrl: 'https://prod.us-east-1.auth.desktop.kiro.dev/login',
@@ -133,7 +146,7 @@ describe('dashboard API authentication and errors', () => {
     expect(requests[0]?.url).toBe('/api/oauth/kiro/social-authorize?provider=google')
     expect(requests[1]?.url).toBe('/api/oauth/kiro/social-exchange')
     expect(requests[1]?.init?.method).toBe('POST')
-    expect(JSON.parse(String(requests[1]?.init?.body))).toEqual({
+    expect(JSON.parse(bodyText(requests[1]?.init?.body))).toEqual({
       code: 'code-123',
       codeVerifier: 'verifier-123',
       provider: 'google',
@@ -144,7 +157,7 @@ describe('dashboard API authentication and errors', () => {
     const originalFetch = globalThis.fetch
     let seenUrl = ''
     globalThis.fetch = async (input) => {
-      seenUrl = String(input)
+      seenUrl = requestUrl(input)
       return Response.json({ found: true, state: 'state-123', raw: 'code-123' })
     }
     try {
@@ -161,7 +174,7 @@ describe('dashboard API authentication and errors', () => {
     const originalFetch = globalThis.fetch
     const seenUrls: string[] = []
     globalThis.fetch = async (input) => {
-      seenUrls.push(String(input))
+      seenUrls.push(requestUrl(input))
       return Response.json({ url: 'https://accounts.google.test/auth', state: 'state-123', redirectUri: 'http://localhost:20130/callback' })
     }
     try {
@@ -178,7 +191,12 @@ describe('dashboard API authentication and errors', () => {
     const originalFetch = globalThis.fetch
     localStorage.setItem('9router_auth', 'true')
 
-    const { promise, resolve } = Promise.withResolvers<void>()
+    // Promise.withResolvers is not in this project's TS lib target (tests are
+    // excluded from tsconfig.app.json, so a lib bump would not reach them).
+    let resolve!: () => void
+    const promise = new Promise<void>((r) => {
+      resolve = r
+    })
     const unsub = onUnauthorized(() => {
       resolve()
     })
@@ -206,8 +224,8 @@ describe('dashboard API authentication and errors', () => {
     const originalFetch = globalThis.fetch
     const requests: Array<{ url: string; init?: RequestInit }> = []
     globalThis.fetch = async (input, init) => {
-      requests.push({ url: String(input), init })
-      if (String(input).endsWith('/consume')) {
+      requests.push({ url: requestUrl(input), init })
+      if (requestUrl(input).endsWith('/consume')) {
         return Response.json({ outcome: 'reset', selectionToken: 'c1', idempotencyKey: 'idem-1' })
       }
       return Response.json({ credits: [{ selectionToken: 'c1', title: 'Weekly reset' }], availableCount: 1 })
@@ -222,7 +240,7 @@ describe('dashboard API authentication and errors', () => {
     expect(requests[0]?.url).toBe('/api/usage/codex-1/reset-credits')
     expect(requests[1]?.url).toBe('/api/usage/codex-1/reset-credits/consume')
     expect(requests[1]?.init?.method).toBe('POST')
-    expect(JSON.parse(String(requests[1]?.init?.body))).toEqual({
+    expect(JSON.parse(bodyText(requests[1]?.init?.body))).toEqual({
       selectionToken: 'c1',
       idempotencyKey: 'idem-1',
     })
@@ -232,7 +250,7 @@ describe('dashboard API authentication and errors', () => {
     const originalFetch = globalThis.fetch
     const urls: string[] = []
     globalThis.fetch = async (input) => {
-      urls.push(String(input))
+      urls.push(requestUrl(input))
       return Response.json({ credits: [], availableCount: 0 })
     }
     try {

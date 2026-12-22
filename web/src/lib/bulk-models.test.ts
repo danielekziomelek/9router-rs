@@ -3,7 +3,7 @@
 // quietly disappears between the paste and the table looks exactly like a typo,
 // so it gets pasted again.
 import assert from 'node:assert'
-import { describe, it } from 'node:test'
+import { describe, it } from 'vite-plus/test'
 import { parseModelIds, summarizeBulkModels } from './bulk-models'
 
 describe('parseModelIds: separators', () => {

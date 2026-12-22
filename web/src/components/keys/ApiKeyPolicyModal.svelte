@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte'
   import { api, type APIKey, type ApiKeyBudget, type APIKeyPolicy, type Combo, type Plan, type ProviderConnection, type ProviderNode } from '../../api/client'
   import { Loader2, Save, X } from 'lucide-svelte'
   import { isNavEntryHidden } from '../../lib/navVisibility.svelte'
@@ -13,13 +14,15 @@
 
   let { apiKey, onClose, onSaved }: Props = $props()
 
+  // Form fields are seeded once from the key on mount (untrack: later prop
+  // changes must not overwrite edits in progress).
   // 0 means unlimited everywhere, so the initial value of an unset column is
   // 0 rather than blank: the operator sees "no limit" without guessing.
-  let rpm = $state(apiKey.rateLimitRpm ?? 0)
-  let tpm = $state(apiKey.rateLimitTpm ?? 0)
-  let rph = $state(apiKey.rateLimitRph ?? 0)
-  let rpd = $state(apiKey.rateLimitRpd ?? 0)
-  let concurrency = $state(apiKey.rateLimitConcurrency ?? 0)
+  let rpm = $state(untrack(() => apiKey.rateLimitRpm ?? 0))
+  let tpm = $state(untrack(() => apiKey.rateLimitTpm ?? 0))
+  let rph = $state(untrack(() => apiKey.rateLimitRph ?? 0))
+  let rpd = $state(untrack(() => apiKey.rateLimitRpd ?? 0))
+  let concurrency = $state(untrack(() => apiKey.rateLimitConcurrency ?? 0))
   // The lifetime budget and the concurrency wait are the two governance columns
   // the modal gained alongside the per-window rates. Both read 0 as "unset":
   // no quota, and the server's default queue timeout.
@@ -27,9 +30,9 @@
   // The two token amounts are text, not numbers: a budget of ten million is
   // written "10M", and a seven-digit number field is unreadable. The parser
   // is decimal, so 1M is a million tokens.
-  let tokenQuota = $state(formatTokenAmount(apiKey.tokenQuota ?? 0))
-  let contextLimit = $state(formatTokenAmount(apiKey.contextLimit ?? 0))
-  let queueTimeoutMs = $state(apiKey.queueTimeoutMs ?? 0)
+  let tokenQuota = $state(untrack(() => formatTokenAmount(apiKey.tokenQuota ?? 0)))
+  let contextLimit = $state(untrack(() => formatTokenAmount(apiKey.contextLimit ?? 0)))
+  let queueTimeoutMs = $state(untrack(() => apiKey.queueTimeoutMs ?? 0))
   // The per-period budget (F-2). Cost is a text dollar amount read into
   // integer micros on save; tokens reuse the lifetime shorthand parser. A
   // blank cost means "no cost limit", so 0 is the explicit clear and never a
@@ -37,17 +40,17 @@
   // only when the key already spends against a budget, else it keeps whatever
   // is stored.
   let budgetLimitUsd = $state(
-    apiKey.limitMicros ? String(Number((apiKey.limitMicros / 1e6).toFixed(6))) : '',
+    untrack(() => apiKey.limitMicros ? String(Number((apiKey.limitMicros / 1e6).toFixed(6))) : ''),
   )
-  let budgetLimitTokens = $state(formatTokenAmount(apiKey.limitTokens ?? 0))
-  let budgetPeriod = $state<string>(apiKey.budgetPeriod || 'monthly')
-  let alertPct = $state(apiKey.alertPct ?? 0)
+  let budgetLimitTokens = $state(untrack(() => formatTokenAmount(apiKey.limitTokens ?? 0)))
+  let budgetPeriod = $state<string>(untrack(() => apiKey.budgetPeriod || 'monthly'))
+  let alertPct = $state(untrack(() => apiKey.alertPct ?? 0))
   // hardCutoff initialises from the stored value, full stop: the list returns
   // the key's own hardCutoff, so forcing true here would silently flip a
   // warn-only key to refuse-at-ceiling the moment the operator pressed Save on
   // this dialog for any other reason. The `?? true` default only covers rows
   // minted before the column existed, which the server reads the same way.
-  let hardCutoff = $state(apiKey.hardCutoff ?? true)
+  let hardCutoff = $state(untrack(() => apiKey.hardCutoff ?? true))
   // The spend read is paid when the key could be budgeted: a column on the
   // key, or a plan assigned to it (a plan can arm the budget while every
   // column reads zero). The endpoint then resolves plan-then-key like the
@@ -61,12 +64,12 @@
   // expiresAt is stored as RFC3339. The input is a plain datetime-local because
   // the browser needs a local time and the server needs UTC; convert at the edge
   // instead of asking the operator to type a timezone.
-  let expiresLocal = $state(toLocalInput(apiKey.expiresAt))
-  let metadata = $state(apiKey.metadata ?? '')
+  let expiresLocal = $state(untrack(() => toLocalInput(apiKey.expiresAt)))
+  let metadata = $state(untrack(() => apiKey.metadata ?? ''))
   // Renaming lives here rather than in the table's row menu: the issue asked
   // for one dialog per key that edits the name and shows the policy, so
   // splitting it across two dialogs would undo that.
-  let name = $state(apiKey.name ?? '')
+  let name = $state(untrack(() => apiKey.name ?? ''))
   let models = $state<string[]>([])
   let modelDraft = $state('')
   let isModelPickerOpen = $state(false)
@@ -89,7 +92,7 @@
   let hasLoadedModels = $state(false)
   // F-3 plan assignment. The plan is part of this same policy, so it is loaded
   // on open next to the allowlist rather than behind a second dialog.
-  let planId = $state(apiKey.planId ?? '')
+  let planId = $state(untrack(() => apiKey.planId ?? ''))
   let plans = $state<Plan[]>([])
   let isLoadingPlans = $state(false)
 
@@ -372,13 +375,18 @@
 
 <svelte:window onkeydown={onKeydown} />
 
-<div
-  class="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-4"
-  onclick={(e) => {
-    if (e.target === e.currentTarget) onClose()
-  }}
->
-  <div class="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-2xl bg-surface-2 border border-border shadow-2xl">
+<div class="fixed inset-0 z-50 flex items-center justify-center p-4">
+  <div
+    class="absolute inset-0 bg-black/80 backdrop-blur-md"
+    role="presentation"
+    onclick={onClose}
+  ></div>
+  <div
+    class="relative w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-2xl bg-surface-2 border border-border shadow-2xl"
+    role="dialog"
+    aria-modal="true"
+    aria-label="API key policy"
+  >
     <div class="sticky top-0 bg-surface-2 border-b border-border px-6 py-4 flex items-center justify-between z-10">
       <div class="min-w-0">
         <h2 class="font-headline text-sm font-bold text-text-main truncate">

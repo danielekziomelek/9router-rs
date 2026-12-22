@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'vite-plus/test'
 import { isBannedConnection, isAppealUrlValid, appealUrl, showsProviderRiskNotice } from './ban'
 import type { ProviderConnection } from '../api/client'
 

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test'
+import { describe, expect, it } from 'vite-plus/test'
 import {
   applyModelFilters,
   buildProviderShareURL,
@@ -20,33 +20,41 @@ function toBase64(json: string): string {
   return btoa(json).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
 }
 
+// parseProviderShareHash returns a list for set= links; the single-provider
+// cases below narrow through here instead of optional-chaining a union.
+function single(hash: string) {
+  const got = parseProviderShareHash(hash)
+  if (Array.isArray(got)) throw new Error('expected a single-provider link, got a set')
+  return got
+}
+
 describe('parseProviderShareHash — phase 1', () => {
   it('returns null without prov', () => {
     expect(parseProviderShareHash('#url=https://x.test/v1')).toBeNull()
   })
 
   it('accepts a leading ? inside the fragment', () => {
-    const got = parseProviderShareHash('#?prov=openai-compatible-chat-myprov')
+    const got = single('#?prov=openai-compatible-chat-myprov')
     expect(got?.prov).toBe('openai-compatible-chat-myprov')
   })
 
   it('splits a single credential and drops empty entries', () => {
-    const got = parseProviderShareHash('#prov=p&api=sk-1,,sk-2,')
+    const got = single('#prov=p&api=sk-1,,sk-2,')
     expect(got?.api).toEqual(['sk-1', 'sk-2'])
   })
 
   it('treats auto/ask/none as keywords and a comma list as ids', () => {
-    expect(parseProviderShareHash('#prov=p&models=auto')?.models).toBe('auto')
-    expect(parseProviderShareHash('#prov=p&models=gpt-4,gpt-5')?.models).toEqual(['gpt-4', 'gpt-5'])
+    expect(single('#prov=p&models=auto')?.models).toBe('auto')
+    expect(single('#prov=p&models=gpt-4,gpt-5')?.models).toEqual(['gpt-4', 'gpt-5'])
   })
 
   it('refuses a non-http url', () => {
-    expect(parseProviderShareHash('#prov=p&url=javascript:alert(1)')?.url).toBe('')
+    expect(single('#prov=p&url=javascript:alert(1)')?.url).toBe('')
   })
 
   it('derives type and apiType from the id', () => {
-    expect(parseProviderShareHash('#prov=anthropic-compatible-x')?.type).toBe('anthropic-compatible')
-    expect(parseProviderShareHash('#prov=openai-compatible-responses-x')?.apiType).toBe('responses')
+    expect(single('#prov=anthropic-compatible-x')?.type).toBe('anthropic-compatible')
+    expect(single('#prov=openai-compatible-responses-x')?.apiType).toBe('responses')
   })
 
   it('returns null for an empty hash', () => {
@@ -92,18 +100,18 @@ describe('buildProviderShareURL — phase 1', () => {
 describe('models= filters — phase 2', () => {
   it('parses each keyword', () => {
     for (const kw of ['auto', 'ask', 'none', 'free']) {
-      expect(parseProviderShareHash(`#prov=p&models=${kw}`)?.models).toBe(kw)
+      expect(single(`#prov=p&models=${kw}`)?.models).toBe(kw)
     }
   })
 
   it('parses caps, ctx and limit filters', () => {
-    expect(parseProviderShareHash('#prov=p&models=caps:vision')?.models).toEqual({ caps: 'vision' })
-    expect(parseProviderShareHash('#prov=p&models=ctx%3E=128k')?.models).toEqual({ ctxAtLeast: 131072 })
-    expect(parseProviderShareHash('#prov=p&models=limit=50')?.models).toEqual({ limit: 50 })
+    expect(single('#prov=p&models=caps:vision')?.models).toEqual({ caps: 'vision' })
+    expect(single('#prov=p&models=ctx%3E=128k')?.models).toEqual({ ctxAtLeast: 131072 })
+    expect(single('#prov=p&models=limit=50')?.models).toEqual({ limit: 50 })
   })
 
   it('falls back to ask for a malformed threshold', () => {
-    expect(parseProviderShareHash('#prov=p&models=ctx%3E=banana')?.models).toBe('ask')
+    expect(single('#prov=p&models=ctx%3E=banana')?.models).toBe('ask')
   })
 })
 
@@ -164,7 +172,7 @@ describe('note= — phase 3', () => {
       prov: 'p', url: '', api: [], keys: [], models: 'none',
       prefix: '', name: '', note: long, type: 'openai-compatible', apiType: 'chat',
     })
-    expect(parseProviderShareHash(url.slice(url.indexOf('#')))?.note).toHaveLength(200)
+    expect(single(url.slice(url.indexOf('#')))?.note).toHaveLength(200)
   })
 })
 
@@ -176,8 +184,10 @@ describe('set= — phase 4', () => {
       { prov: 'deepseek', models: 'auto' },
     ]
     // decodeSetPayload normalises every entry (derives type/apiType, fills the
-    // empty fields), so the round-trip is against the normalised shape.
-    expect(decodeSetPayload(encodeSetPayload(entries))).toEqual([
+    // empty fields), so a hand-assembled payload of partial entries decodes
+    // to the normalised shape. (encodeSetPayload takes full links; its own
+    // round-trip is the set-link case below.)
+    expect(decodeSetPayload(toBase64(JSON.stringify(entries)))).toEqual([
       { prov: 'openai-compatible-chat-a', url: 'https://a.test/v1', prefix: 'a', api: ['sk-a'], keys: [], models: 'none', name: '', note: '', type: 'openai-compatible', apiType: 'chat' },
       { prov: 'anthropic-compatible-b', url: 'https://b.test/v1', prefix: 'b', api: [], keys: [], models: ['m-1', 'm-2'], name: '', note: '', type: 'anthropic-compatible', apiType: '' },
       { prov: 'deepseek', url: '', prefix: '', api: [], keys: [], models: 'auto', name: '', note: '', type: 'openai-compatible', apiType: 'chat' },
@@ -185,7 +195,7 @@ describe('set= — phase 4', () => {
   })
 
   it('rejects more than eight entries', () => {
-    const entries = Array.from({ length: 9 }, (_, i) => ({ prov: `p${i}`, url: '', api: [], models: 'none' as const, prefix: '', name: '', note: '', type: 'openai-compatible', apiType: 'chat' }))
+    const entries = Array.from({ length: 9 }, (_, i) => ({ prov: `p${i}`, url: '', api: [], keys: [], models: 'none' as const, prefix: '', name: '', note: '', type: 'openai-compatible', apiType: 'chat' }))
     expect(() => encodeSetPayload(entries)).toThrow(/8/)
   })
 
@@ -218,8 +228,8 @@ describe('set= — phase 4', () => {
 
   it('parses a whole set link into one link per entry', () => {
     const links = [
-      { prov: 'openai-compatible-chat-a', url: 'https://a.test/v1', prefix: 'a', api: ['sk-a'], models: 'auto', name: '', note: '', type: 'openai-compatible', apiType: 'chat', keys: [] },
-      { prov: 'deepseek', url: '', prefix: '', api: [], models: 'auto', name: '', note: '', type: 'openai-compatible', apiType: 'chat', keys: [] },
+      { prov: 'openai-compatible-chat-a', url: 'https://a.test/v1', prefix: 'a', api: ['sk-a'], models: 'auto' as const, name: '', note: '', type: 'openai-compatible', apiType: 'chat', keys: [] },
+      { prov: 'deepseek', url: '', prefix: '', api: [], models: 'auto' as const, name: '', note: '', type: 'openai-compatible', apiType: 'chat', keys: [] },
     ]
     const hash = `#set=${encodeURIComponent(encodeSetPayload(links))}`
     expect(parseProviderShareHash(hash)).toEqual(links)

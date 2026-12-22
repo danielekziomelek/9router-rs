@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test'
+import { describe, expect, it } from 'vite-plus/test'
 import { maskEmail, formatEmailLabel, submittedConnectionName } from './privacy'
 
 describe('privacy email masking', () => {

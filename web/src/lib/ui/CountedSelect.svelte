@@ -140,7 +140,7 @@
          lib/ui/menuPosition — because writing back the width it just measured
          pins the panel shut and ellipsises every label past that floor. -->
     <div
-      use:portal
+      {@attach portal}
       bind:this={panel}
       role="listbox"
       aria-label={ariaLabel}

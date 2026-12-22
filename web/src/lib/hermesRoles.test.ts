@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test'
+import { describe, expect, it } from 'vite-plus/test'
 import { HERMES_ROLES, hermesRoleLabel, isDelegationRole } from './hermesRoles'
 
 // The catalog is a port of upstream `CLI_TOOLS.hermes.roles`. Its exact id set

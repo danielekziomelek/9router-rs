@@ -30,7 +30,7 @@
 
 <div class="fixed top-4 right-4 z-[80] flex w-[min(92vw,380px)] flex-col gap-2">
   {#each $notifications as n (n.id)}
-    {@const style = toastStyle(n.type)}
+    {const style = $derived(toastStyle(n.type))}
     <div class="rounded-lg border px-3 py-2 shadow-lg backdrop-blur-sm {style.wrapper}">
       <div class="flex items-start gap-2">
         <span class="material-symbols-outlined text-[18px] leading-5">{style.icon}</span>

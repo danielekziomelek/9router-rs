@@ -484,10 +484,6 @@
                     : 'The hostname you routed to this tunnel in Cloudflare Zero Trust. It must be listed as a Public Hostname on the tunnel, and its DNS must resolve through Cloudflare.'}
                 </p>
               </div>
-            {#if tunnelMode === 'named'}
-
-            {/if}
-
               <div class="space-y-1.5">
                 <label for="tunnel-token" class="text-xs font-semibold text-text-main">Tunnel Token</label>
                 <div class="flex items-center gap-2">

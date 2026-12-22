@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test'
+import { describe, expect, it } from 'vite-plus/test'
 import { EXTRA_BODY_ALLOWED_KEYS, EXTRA_BODY_EXAMPLE, parseExtraBodyInput } from './extraBody'
 
 const err = (raw: string) => parseExtraBodyInput(raw).error
@@ -40,11 +40,11 @@ describe('parseExtraBodyInput', () => {
   it('reports malformed JSON', () => {
     const got = parseExtraBodyInput('{"a":')
     expect(got.value).toBeUndefined()
-    expect(got.error).toStartWith('Invalid JSON:')
+    expect(got.error.startsWith('Invalid JSON:')).toBe(true)
   })
 
   it.each(['provider', 'plugins', 'model', 'messages', 'max_tokens', 'Temperature'])('names unknown key %s', (k) => {
-    expect(err(`{"${k}":1}`)).toStartWith(`"${k}" is not accepted`)
+    expect(err(`{"${k}":1}`)?.startsWith(`"${k}" is not accepted`)).toBe(true)
   })
 
   it.each([
@@ -52,14 +52,14 @@ describe('parseExtraBodyInput', () => {
     ['logit_bias', '[1]'], ['logit_bias', '{"1":"x"}'], ['logprobs', '1'], ['reasoning_effort', '"extreme"'],
     ['reasoning', '"high"'],
   ])('rejects wrong type for %s=%s', (k, v) => {
-    expect(err(`{"${k}":${v}}`)).toStartWith(`"${k}" must`)
+    expect(err(`{"${k}":${v}}`)?.startsWith(`"${k}" must`)).toBe(true)
   })
 
   it('validates reasoning sub-keys', () => {
-    expect(err('{"reasoning":{"foo":1}}')).toStartWith('"reasoning.foo" is not accepted')
-    expect(err('{"reasoning":{"effort":"x"}}')).toStartWith('"reasoning.effort" must')
-    expect(err('{"reasoning":{"max_tokens":1.5}}')).toStartWith('"reasoning.max_tokens" must')
-    expect(err('{"reasoning":{"enabled":"y"}}')).toStartWith('"reasoning.enabled" must')
+    expect(err('{"reasoning":{"foo":1}}')?.startsWith('"reasoning.foo" is not accepted')).toBe(true)
+    expect(err('{"reasoning":{"effort":"x"}}')?.startsWith('"reasoning.effort" must')).toBe(true)
+    expect(err('{"reasoning":{"max_tokens":1.5}}')?.startsWith('"reasoning.max_tokens" must')).toBe(true)
+    expect(err('{"reasoning":{"enabled":"y"}}')?.startsWith('"reasoning.enabled" must')).toBe(true)
   })
 
   it('rejects max_tokens together with an effort', () => {

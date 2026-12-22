@@ -178,10 +178,21 @@ export function normalizeLastError(err: unknown): string | null {
     try {
       return JSON.stringify(err)
     } catch {
-      return String(err)
+      // Circular structure / BigInt member: JSON cannot represent it, and
+      // String(err) would only say "[object Object]".
+      return err instanceof Error ? err.message : null
     }
   }
-  return String(err)
+  // number / boolean / bigint / symbol from a hand-edited payload.
+  if (
+    typeof err === 'number' ||
+    typeof err === 'boolean' ||
+    typeof err === 'bigint' ||
+    typeof err === 'symbol'
+  ) {
+    return String(err)
+  }
+  return null
 }
 
 function numberField(source: Record<string, unknown>, key: string): number | null {
@@ -214,8 +225,8 @@ export function normalizeConnection(c: ProviderConnection): ProviderConnection {
         : undefined
 
   const specific = {
-    ...(parsedSpecific || {}),
-    ...(wireSpecific || {}),
+    ...parsedSpecific,
+    ...wireSpecific,
   }
   return {
     ...parsed,

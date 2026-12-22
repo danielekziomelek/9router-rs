@@ -45,7 +45,7 @@
       const res = await fetch('/api/settings', { cache: 'no-store' })
       const data = res.ok ? await res.json() : {}
       const current = data.providerStrategies || {}
-      const override = { ...(current[providerId] || {}) }
+      const override = { ...current[providerId] }
       if (poolId === NONE_PROXY_POOL_VALUE) delete override.proxyPoolId
       else override.proxyPoolId = poolId
       if (strategy === 'none') delete override.rotateStrategy
@@ -96,8 +96,9 @@
   </div>
 
   <div class="flex flex-col gap-1.5 mb-4">
-    <label class="text-sm font-medium text-text-main">Proxy Pool</label>
+    <label class="text-sm font-medium text-text-main" for="noauth-proxy-pool">Proxy Pool</label>
     <select
+      id="noauth-proxy-pool"
       value={proxyPoolId}
       onchange={(e) => handlePoolChange(e.currentTarget.value)}
       disabled={saving || isRotation}
@@ -114,8 +115,9 @@
   </div>
 
   <div class="flex flex-col gap-2">
-    <label class="text-sm font-medium text-text-main">Rotation Strategy</label>
+    <label class="text-sm font-medium text-text-main" for="noauth-rotation-strategy">Rotation Strategy</label>
     <select
+      id="noauth-rotation-strategy"
       value={rotateStrategy}
       onchange={(e) => handleStrategyChange(e.currentTarget.value)}
       disabled={saving}

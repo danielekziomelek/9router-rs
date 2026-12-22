@@ -4,7 +4,7 @@
 // the ids listed after it and one collision ended the whole import. Every id
 // after the refused one must still be attempted.
 import assert from 'node:assert'
-import { describe, it } from 'node:test'
+import { describe, it } from 'vite-plus/test'
 import { importCustomModelsBestEffort, type CustomModelWrite } from './customModels'
 
 function writeFor(id: string, providerAlias = 'node'): CustomModelWrite {

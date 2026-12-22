@@ -1,8 +1,6 @@
-import { beforeAll, describe, expect, it } from 'bun:test'
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { beforeAll, describe, expect, it } from 'vite-plus/test'
 import { __setProviderCatalogForTest } from '../../lib/providers'
-import { parseProviderRegistry } from '../../lib/providers.registry-test'
+import { loadProviderCatalogForTest } from '../../lib/providers.registry-test'
 import {
   cachedTokensFor,
   calculateTPS,
@@ -16,9 +14,8 @@ import {
   type RequestDetailItem,
 } from './types'
 
-const registryItems = parseProviderRegistry(
-  readFileSync(resolve(import.meta.dirname, '../../../../internal/providers/provider_registry.go'), 'utf8'),
-)
+// Catalog: Go registry upstream, ./models-derived in 9router-rs.
+const registryItems = loadProviderCatalogForTest()
 
 beforeAll(() => {
   __setProviderCatalogForTest(registryItems)

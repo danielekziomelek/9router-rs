@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'vite-plus/test'
 import { readFileSync } from 'node:fs'
 
 // bun:test wiring for the focus helper (issue #2958): focusPasswordField must

@@ -96,6 +96,18 @@ cargo build --release
 ./target/release/9router-rs serve   # http://127.0.0.1:20128/dashboard
 ```
 
+Release builds use fat LTO + `panic = "abort"` + full strip. For a
+device-local build tuned to the exact CPU (never committed, CI stays
+portable):
+
+```bash
+RUSTFLAGS="-C target-cpu=native" cargo build --release
+```
+
+Web checks use the full Vite+ toolchain: `bun run check` (vp
+lint + typecheck, warnings denied), `bun run test` (vp test),
+`bun run lint`, `bun run fmt`.
+
 ### No dashboard build (placeholder)
 
 ```bash

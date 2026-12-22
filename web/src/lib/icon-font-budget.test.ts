@@ -14,7 +14,7 @@
 
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
-import { describe, expect, it } from 'bun:test'
+import { describe, expect, it } from 'vite-plus/test'
 
 const SRC = join(import.meta.dirname, '..')
 const ICON_FONT = join(SRC, 'assets', 'material-symbols-outlined.woff2')

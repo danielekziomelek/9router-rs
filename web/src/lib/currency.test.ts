@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test'
+import { describe, expect, it } from 'vite-plus/test'
 import {
   CURRENCY_CATALOG,
   DEFAULT_DISPLAY_CURRENCY,

@@ -1,4 +1,4 @@
-import { test, describe } from "node:test";
+import { test, describe } from "vite-plus/test";
 import { strictEqual, deepStrictEqual, ok } from "node:assert";
 import { parseSearchQuery, matchesSearch } from "./modelSearchFilter";
 

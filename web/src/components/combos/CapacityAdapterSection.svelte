@@ -87,7 +87,7 @@
                 <span class="text-xs text-text-muted italic">No models</span>
               {:else}
                 {#each capacityAdapter.vision.models.slice(0, 3) as model, idx}
-                  {@const vcaps = getModelCaps(model)}
+                  {const vcaps = $derived(getModelCaps(model))}
                   <code
                     class="group/chip inline-flex items-center gap-1 rounded bg-black/5 dark:bg-white/5 px-1.5 py-0.5 font-mono text-xs text-text-muted"
                   >

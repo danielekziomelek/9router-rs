@@ -497,7 +497,7 @@
 
   {#if mode === 'answer'}
     {#if baseResult}
-      {@const b = badge(baseResult.verdict)}
+      {const b = $derived(badge(baseResult.verdict))}
       <div class="rounded-[10px] border border-border bg-surface-2/40 p-3 space-y-2">
         <div class="flex items-center gap-2">
           <span class="text-[10px] font-semibold uppercase tracking-wider text-text-muted">Reply</span>

@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'vite-plus/test'
 
 import { createStaleGuard } from './staleGuard'
 
@@ -26,7 +26,9 @@ describe('createStaleGuard', () => {
     const pending = [stale.promise, fresh.promise]
     let call = 0
     const api = { getUsageStats: () => pending[call++] }
-    let stats: { totalRequests: number } | null = null
+    // Holder object: TS narrows a closure-assigned `let stats = null` to
+    // null at the assertions, hiding the value loadStats wrote.
+    const state: { stats: { totalRequests: number } | null } = { stats: null }
     let statsError = 'unset'
 
     async function loadStats() {
@@ -34,7 +36,7 @@ describe('createStaleGuard', () => {
       try {
         const res = await api.getUsageStats()
         if (!guard.isCurrent(seq)) return
-        stats = res
+        state.stats = res
         statsError = ''
       } catch {
         if (!guard.isCurrent(seq)) return
@@ -46,10 +48,10 @@ describe('createStaleGuard', () => {
     const freshRead = loadStats() // the operator switched to 7d
     fresh.resolve({ totalRequests: 7 })
     await freshRead
-    expect(stats?.totalRequests).toBe(7)
+    expect(state.stats?.totalRequests).toBe(7)
     stale.resolve({ totalRequests: 24 }) // the 24h read resolves last
     await staleRead
-    expect(stats?.totalRequests).toBe(7) // stale totals discarded
+    expect(state.stats?.totalRequests).toBe(7) // stale totals discarded
     expect(statsError).toBe('')
   })
 
@@ -62,9 +64,8 @@ describe('createStaleGuard', () => {
     async function loadStats(pending: Promise<{ totalRequests: number }>) {
       const seq = guard.next()
       try {
-        const res = await pending
+        await pending
         if (!guard.isCurrent(seq)) return
-        void res
         statsError = ''
       } catch {
         if (!guard.isCurrent(seq)) return
@@ -119,7 +120,9 @@ describe('createStaleGuard', () => {
     const pending = [stale.promise, fresh.promise]
     let call = 0
     const api = { getCompressionAnalytics: () => pending[call++] }
-    let stats: { totalRequests: number } | null = null
+    // Holder object: TS narrows a closure-assigned `let stats = null` to
+    // null at the assertions, hiding the value loadStats wrote.
+    const state: { stats: { totalRequests: number } | null } = { stats: null }
     let loading = true
 
     async function loadData() {
@@ -128,7 +131,7 @@ describe('createStaleGuard', () => {
       try {
         const res = await api.getCompressionAnalytics()
         if (!guard.isCurrent(seq)) return
-        stats = res
+        state.stats = res
       } finally {
         if (guard.isCurrent(seq)) loading = false
       }
@@ -142,7 +145,7 @@ describe('createStaleGuard', () => {
     expect(loading).toBe(false)
     stale.resolve({ totalRequests: 24 }) // the stale read resolves last
     await staleRead
-    expect(stats?.totalRequests).toBe(7)
+    expect(state.stats?.totalRequests).toBe(7)
     expect(loading).toBe(false)
   })
 })

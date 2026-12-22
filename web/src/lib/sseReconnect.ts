@@ -21,7 +21,7 @@ export function startSseReconnect(
     if (!cancelled) timer = setTimeout(run, delayMs)
   }
 
-  run()
+  void run()
 
   return () => {
     cancelled = true

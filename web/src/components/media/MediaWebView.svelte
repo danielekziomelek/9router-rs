@@ -5,6 +5,7 @@
   import Badge from '../../lib/ui/Badge.svelte'
   import ProviderArtwork from '../providers/ProviderArtwork.svelte'
   import Button from '../../lib/ui/Button.svelte'
+  import { pushEscapeHandler } from '../../lib/ui/escapeStack'
   interface Props {
     connections?: ProviderConnection[]
     combos?: Combo[]
@@ -24,6 +25,16 @@
   let manageName = $state('')
   let manageModels = $state<string[]>([])
   let isSubmitting = $state(false)
+
+  // Escape closes whichever combo dialog is open, through the shared stack so
+  // a dialog stacked above this one is dismissed first.
+  $effect(() => {
+    if (!creatingKind && !managingCombo) return
+    return pushEscapeHandler(() => {
+      if (managingCombo) managingCombo = null
+      else creatingKind = null
+    })
+  })
 
   function parseModels(combo: Combo): string[] {
     if (Array.isArray(combo.models)) return combo.models
@@ -131,7 +142,7 @@
     {#if sectionCombos.length > 0}
       <div class="flex flex-col gap-2">
         {#each sectionCombos as combo (combo.id)}
-          {@const models = parseModels(combo)}
+          {const models = $derived(parseModels(combo))}
           <div
             role="button"
             tabindex="0"
@@ -151,7 +162,7 @@
               {/if}
               <div class="flex flex-wrap items-center gap-1 sm:shrink-0">
                 {#each models.slice(0, 6) as model}
-                  {@const pid = model.includes('/') ? model.split('/')[0] : model}
+                  {const pid = $derived(model.includes('/') ? model.split('/')[0] : model)}
                   <div class="size-5 rounded flex items-center justify-center bg-black/5 dark:bg-white/5 border border-border/40 overflow-hidden" title={pid}>
                     <ProviderArtwork id={pid} alt={pid} class="size-3.5 object-contain text-[8px] leading-none font-semibold" />
                   </div>
@@ -172,7 +183,7 @@
 
     <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 pt-1">
       {#each providers as p (p.id)}
-        {@const stats = getStats(p.id, p.noAuth)}
+        {const stats = $derived(getStats(p.id, p.noAuth))}
         <a
           href="/dashboard/media-providers/{kind}/{p.id}"
           onclick={(e) => {
@@ -223,13 +234,18 @@
 </div>
 
 {#if creatingKind}
-  <div
-    class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
-    onclick={(e) => {
-      if (e.target === e.currentTarget) creatingKind = null
-    }}
-  >
-    <div class="w-full max-w-md rounded-2xl border border-border bg-surface p-6 shadow-xl space-y-4">
+  <div class="fixed inset-0 z-50 flex items-center justify-center p-4">
+    <div
+      class="absolute inset-0 bg-black/50"
+      role="presentation"
+      onclick={() => (creatingKind = null)}
+    ></div>
+    <div
+      class="relative w-full max-w-md rounded-2xl border border-border bg-surface p-6 shadow-xl space-y-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Create combo"
+    >
       <div class="flex items-center justify-between">
         <h3 class="text-base font-semibold text-text-main">Create {creatingKind === 'webSearch' ? 'Web Search' : 'Web Fetch'} Combo</h3>
         <button onclick={() => (creatingKind = null)} class="text-text-muted hover:text-text-main cursor-pointer"><X class="w-5 h-5" /></button>
@@ -247,13 +263,18 @@
 {/if}
 
 {#if managingCombo}
-  <div
-    class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
-    onclick={(e) => {
-      if (e.target === e.currentTarget) managingCombo = null
-    }}
-  >
-    <div class="w-full max-w-lg rounded-2xl border border-border bg-surface p-6 shadow-xl space-y-4 max-h-[90vh] overflow-y-auto">
+  <div class="fixed inset-0 z-50 flex items-center justify-center p-4">
+    <div
+      class="absolute inset-0 bg-black/50"
+      role="presentation"
+      onclick={() => (managingCombo = null)}
+    ></div>
+    <div
+      class="relative w-full max-w-lg rounded-2xl border border-border bg-surface p-6 shadow-xl space-y-4 max-h-[90vh] overflow-y-auto"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Manage combo"
+    >
       <div class="flex items-center justify-between">
         <h3 class="text-base font-semibold text-text-main">Manage Combo</h3>
         <button onclick={() => (managingCombo = null)} class="text-text-muted hover:text-text-main cursor-pointer"><X class="w-5 h-5" /></button>
@@ -278,8 +299,8 @@
         {/if}
         <div class="flex flex-wrap gap-2">
           {#each (managingCombo.kind === 'webFetch' ? fetchProviders : searchProviders) as p}
-            {@const suffix = managingCombo.kind === 'webFetch' ? '/fetch' : '/search'}
-            {@const isAdded = manageModels.includes(`${p.id}${suffix}`) || manageModels.includes(p.id)}
+            {const suffix = $derived(managingCombo.kind === 'webFetch' ? '/fetch' : '/search')}
+            {const isAdded = $derived(manageModels.includes(`${p.id}${suffix}`) || manageModels.includes(p.id))}
             <button
               type="button"
               onclick={() => addModelToManage(p)}

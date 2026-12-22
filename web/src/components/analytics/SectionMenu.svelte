@@ -112,7 +112,7 @@
 
   {#if open}
     <div
-      use:portal
+      {@attach portal}
       bind:this={panel}
       role="listbox"
       aria-label="Usage section"

@@ -740,6 +740,7 @@
     oninput={handleSettingsInput}
     onchange={handleSettingsInput}
     onclick={handleSettingsInput}
+    role="presentation"
   >
 
     <!-- SECTION 1: Runtime Storage -->
@@ -1006,8 +1007,9 @@
         <!-- Observability Mode & Retention Controls -->
         <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
           <div class="space-y-1">
-            <label class="text-[11px] font-medium text-text-muted">Observability Mode</label>
+            <label class="text-[11px] font-medium text-text-muted" for="observability-mode">Observability Mode</label>
             <select
+              id="observability-mode"
               bind:value={observabilityMode}
               class="w-full rounded-lg border border-border bg-surface-2 px-2.5 py-1.5 text-xs text-text-main focus:border-brand-500 focus:outline-none"
             >
@@ -1018,8 +1020,9 @@
           </div>
 
           <div class="space-y-1">
-            <label class="text-[11px] font-medium text-text-muted">Diagnostics Retention</label>
+            <label class="text-[11px] font-medium text-text-muted" for="diagnostics-retention">Diagnostics Retention</label>
             <select
+              id="diagnostics-retention"
               bind:value={retentionDays}
               class="w-full rounded-lg border border-border bg-surface-2 px-2.5 py-1.5 text-xs text-text-main focus:border-brand-500 focus:outline-none"
             >
@@ -1033,8 +1036,9 @@
           </div>
 
           <div class="space-y-1">
-            <label class="text-[11px] font-medium text-text-muted">Max Request Records</label>
+            <label class="text-[11px] font-medium text-text-muted" for="max-request-records">Max Request Records</label>
             <input
+              id="max-request-records"
               type="number"
               bind:value={maxRequestRecords}
               min="500"
@@ -1044,8 +1048,9 @@
           </div>
 
           <div class="space-y-1">
-            <label class="text-[11px] font-medium text-text-muted">Usage Ledger Retention</label>
+            <label class="text-[11px] font-medium text-text-muted" for="usage-ledger-retention">Usage Ledger Retention</label>
             <select
+              id="usage-ledger-retention"
               bind:value={usageHistoryRetentionDays}
               class="w-full rounded-lg border border-border bg-surface-2 px-2.5 py-1.5 text-xs text-text-main focus:border-brand-500 focus:outline-none"
             >

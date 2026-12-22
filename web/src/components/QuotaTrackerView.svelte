@@ -354,8 +354,8 @@
     const key = AUTO_PING_SETTINGS_KEYS[provider]
     if (!key) return
 
-    const nextConnections = { ...(autoPingMaps[provider] || {}), [conn.id]: result.reactive }
-    const nextSchedules = { ...(autoPingSchedules[provider] || {}), [conn.id]: result.schedule }
+    const nextConnections = { ...autoPingMaps[provider], [conn.id]: result.reactive }
+    const nextSchedules = { ...autoPingSchedules[provider], [conn.id]: result.schedule }
 
     autoPingMaps = { ...autoPingMaps, [provider]: nextConnections }
     autoPingSchedules = { ...autoPingSchedules, [provider]: nextSchedules }
@@ -1088,6 +1088,8 @@
               ? 'opacity-40'
               : ''}"
             data-provider={group.provider}
+            role="group"
+            aria-label="{providerLabel(group.provider)} section"
             ondragover={(event) => trackProviderDrop(event, group.provider)}
             ondragleave={(event) => leaveProviderDrop(event, group.provider)}
             ondrop={(event) => dropOnProvider(event, group.provider)}
@@ -1166,19 +1168,19 @@
             {/if}
             <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
               {#each group.connections as conn (conn.id)}
-        {@const isActive = isActiveConn(conn)}
-        {@const quota = quotaData[conn.id]}
-        {@const isLoading = quotaLoading[conn.id]}
-        {@const error = quotaErrors[conn.id]}
-        {@const rowBusy = deletingId === conn.id || togglingId === conn.id}
-        {@const offlineQuota = !isActive ? getOfflineQuotaView(conn, quotaCache, Date.now()) : null}
-        {@const offDescription = offlineQuota ? describeOffQuota(offlineQuota, Date.now()) : null}
-        {@const cachedRawQuotas = offlineQuota?.quotaEntry?.quotas || []}
-        {@const cachedVisibleQuotas = filterQuotasByVisibility(conn.provider, cachedRawQuotas, quotaVisibility)}
-        {@const cachedHiddenQuotaRows = getHiddenQuotaRows(conn.provider, cachedRawQuotas, quotaVisibility)}
-        {@const rawQuotas = quota?.quotas || []}
-        {@const visibleQuotas = filterQuotasByVisibility(conn.provider, rawQuotas, quotaVisibility)}
-        {@const hiddenQuotaRows = getHiddenQuotaRows(conn.provider, rawQuotas, quotaVisibility)}
+        {const isActive = $derived(isActiveConn(conn))}
+        {const quota = $derived(quotaData[conn.id])}
+        {const isLoading = $derived(quotaLoading[conn.id])}
+        {const error = $derived(quotaErrors[conn.id])}
+        {const rowBusy = $derived(deletingId === conn.id || togglingId === conn.id)}
+        {const offlineQuota = $derived(!isActive ? getOfflineQuotaView(conn, quotaCache, Date.now()) : null)}
+        {const offDescription = $derived(offlineQuota ? describeOffQuota(offlineQuota, Date.now()) : null)}
+        {const cachedRawQuotas = $derived(offlineQuota?.quotaEntry?.quotas || [])}
+        {const cachedVisibleQuotas = $derived(filterQuotasByVisibility(conn.provider, cachedRawQuotas, quotaVisibility))}
+        {const cachedHiddenQuotaRows = $derived(getHiddenQuotaRows(conn.provider, cachedRawQuotas, quotaVisibility))}
+        {const rawQuotas = $derived(quota?.quotas || [])}
+        {const visibleQuotas = $derived(filterQuotasByVisibility(conn.provider, rawQuotas, quotaVisibility))}
+        {const hiddenQuotaRows = $derived(getHiddenQuotaRows(conn.provider, rawQuotas, quotaVisibility))}
 
         <div
           class="flex min-w-0 flex-col overflow-hidden rounded-[14px] border border-border-subtle bg-surface shadow-[var(--shadow-soft)] {isActive
@@ -1212,10 +1214,10 @@
                     <p class="truncate text-[11px] text-text-muted/80">{formatEmailLabel(getConnectionSecondaryLabel(conn), $emailPrivacy)}</p>
                   {/if}
                   {#if conn.provider === 'codex' || conn.provider === 'claude' || conn.provider === 'antigravity' || conn.provider === 'agy-acp'}
-                    {@const badge = planBadgeOf(conn.id)}
-                    {@const tierLabel = planLabel(badge?.plan)}
-                    {@const expiry = formatPlanExpiry(badge?.expiresAt)}
-                    {@const tierAmbiguous = isAmbiguousPlan(quotaData[conn.id]?.raw)}
+                    {const badge = $derived(planBadgeOf(conn.id))}
+                    {const tierLabel = $derived(planLabel(badge?.plan))}
+                    {const expiry = $derived(formatPlanExpiry(badge?.expiresAt))}
+                    {const tierAmbiguous = $derived(isAmbiguousPlan(quotaData[conn.id]?.raw))}
                     {#if tierLabel || expiry.absolute}
                       <p
                         data-plan-badge
@@ -1282,7 +1284,7 @@
                         {!isActive ? 'disabled' : conn.testStatus || 'unknown'}
                       </span>
                       {#if (conn.providerSpecificData as Record<string, unknown> | undefined)?.profileArn}
-                        {@const profileArn = String((conn.providerSpecificData as Record<string, unknown>).profileArn)}
+                        {const profileArn = $derived(String((conn.providerSpecificData as Record<string, unknown>).profileArn))}
                         <button
                           type="button"
                           onclick={() => copyArn(profileArn, conn.id)}
@@ -1302,7 +1304,7 @@
 
               <div class="flex shrink-0 items-center gap-2 sm:gap-1">
                 {#if conn.provider === 'codex' || conn.provider === 'claude'}
-                  {@const resetCreditCount = getCodexResetCreditCount(quota)}
+                  {const resetCreditCount = $derived(getCodexResetCreditCount(quota))}
                   <button
                     type="button"
                     disabled={isLoading || rowBusy || resetCreditConsuming}
@@ -1319,8 +1321,8 @@
                 {/if}
 
                 {#if conn.provider === 'glm'}
-                  {@const resetCardsObj = (quota?.raw as { resetCards?: { availableCount?: number } } | undefined)?.resetCards}
-                  {@const resetCardCount = resetCardsObj?.availableCount ?? 0}
+                  {const resetCardsObj = $derived((quota?.raw as { resetCards?: { availableCount?: number } } | undefined)?.resetCards)}
+                  {const resetCardCount = $derived(resetCardsObj?.availableCount ?? 0)}
                   <button
                     type="button"
                     disabled={isLoading || rowBusy || glmResetCardConsuming}
@@ -1337,8 +1339,8 @@
                 {/if}
 
                 {#if conn.provider === 'zcode'}
-                  {@const claimableObj = (quota?.raw as { claimable?: { planId: string; name: string }[] } | undefined)?.claimable}
-                  {@const claimableCount = claimableObj?.length ?? 0}
+                  {const claimableObj = $derived((quota?.raw as { claimable?: { planId: string; name: string }[] } | undefined)?.claimable)}
+                  {const claimableCount = $derived(claimableObj?.length ?? 0)}
                   <button
                     type="button"
                     disabled={isLoading || rowBusy || zcodeClaimConsuming}
@@ -1355,13 +1357,13 @@
                 {/if}
 
                 {#if (conn.provider === 'minimax-code' || conn.provider === 'minimax-code-global') && conn.authType === 'oauth'}
-                  {@const ci = minimaxCheckins[conn.id]}
-                  {@const ciBusy = minimaxCheckinBusy[conn.id] === true}
-                  {@const ciLabel = ci
+                  {const ci = $derived(minimaxCheckins[conn.id])}
+                  {const ciBusy = $derived(minimaxCheckinBusy[conn.id] === true)}
+                  {const ciLabel = $derived(ci
                     ? ci.outcome === 'claimed' || ci.outcome === 'done'
                       ? `+${ci.credit}`
                       : ci.outcome
-                    : 'Check in'}
+                    : 'Check in')}
                   <button
                     type="button"
                     disabled={isLoading || rowBusy || ciBusy}
@@ -1384,13 +1386,13 @@
                 {/if}
 
                 {#if conn.provider === 'autoclaw' && conn.authType === 'oauth'}
-                  {@const aci = autoclawCheckins[conn.id]}
-                  {@const aciBusy = autoclawCheckinBusy[conn.id] === true}
-                  {@const aciLabel = aci
+                  {const aci = $derived(autoclawCheckins[conn.id])}
+                  {const aciBusy = $derived(autoclawCheckinBusy[conn.id] === true)}
+                  {const aciLabel = $derived(aci
                     ? aci.outcome === 'claimed' || aci.outcome === 'done'
                       ? `+${aci.credit}`
                       : aci.outcome
-                    : 'Claim'}
+                    : 'Claim')}
                   <button
                     type="button"
                     disabled={isLoading || rowBusy || aciBusy}
@@ -1413,14 +1415,13 @@
                 {/if}
 
                 {#if supportsAutoPing(conn)}
-                  {@const autoPingProvider = conn.provider as AutoPingProvider}
-                  {@const isAutoPingActive = autoPingMaps[autoPingProvider]?.[conn.id] === true}
-                  {@const hasSchedule =
-                    (
+                  {const autoPingProvider = $derived(conn.provider as AutoPingProvider)}
+                  {const isAutoPingActive = $derived(autoPingMaps[autoPingProvider]?.[conn.id] === true)}
+                  {const hasSchedule = $derived((
                       autoPingSchedules[autoPingProvider]?.[conn.id] as
                         | { enabled?: boolean }
                         | undefined
-                    )?.enabled === true}
+                    )?.enabled === true)}
                   <button
                     type="button"
                     onclick={() => toggleAutoPing(conn.id, conn.provider, !isAutoPingActive)}

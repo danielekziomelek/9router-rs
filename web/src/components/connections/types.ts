@@ -28,8 +28,8 @@ export const MEDIA_KINDS: Record<string, true> = {
  */
 export function providerDisplayPrefix(
   providerId: string,
-  node?: { prefix?: string } | undefined,
-  publishedPrefix?: string | undefined,
+  node?: { prefix?: string },
+  publishedPrefix?: string,
 ): string {
   if (node) return node.prefix || providerId
   return publishedPrefix || PROVIDER_ID_TO_ALIAS[providerId] || providerId

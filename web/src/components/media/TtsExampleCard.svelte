@@ -482,20 +482,20 @@
 
 <!-- Select Language Modal -->
 {#if modalOpen}
-  <div
-    class="fixed inset-0 z-50 flex items-end justify-center sm:items-center"
-    style="background-color: rgba(0,0,0,0.6); backdrop-filter: blur(2px);"
-    onclick={() => (modalOpen = false)}
-    onkeydown={(e) => { if (e.key === 'Escape') modalOpen = false }}
-    role="dialog"
-    tabindex="-1"
-  >
+  <div class="fixed inset-0 z-50 flex items-end justify-center sm:items-center">
     <div
-      class="border border-border rounded-xl shadow-2xl w-full max-w-md mx-4 flex flex-col max-h-[80vh] bg-surface"
-      onclick={(e) => e.stopPropagation()}
-      onkeydown={(e) => e.stopPropagation()}
-      role="document"
-      tabindex="0"
+      class="absolute inset-0"
+      style="background-color: rgba(0,0,0,0.6); backdrop-filter: blur(2px);"
+      role="presentation"
+      onclick={() => (modalOpen = false)}
+    ></div>
+    <div
+      class="relative border border-border rounded-xl shadow-2xl w-full max-w-md mx-4 flex flex-col max-h-[80vh] bg-surface"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Select Language"
+      tabindex="-1"
+      onkeydown={(e) => { if (e.key === 'Escape') modalOpen = false }}
     >
       <!-- Header -->
       <div class="flex items-center justify-between px-4 py-3 border-b border-border shrink-0 rounded-t-xl">

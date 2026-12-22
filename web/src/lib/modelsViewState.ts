@@ -28,7 +28,7 @@ export interface ModelPublisher {
   /** The canonical provider id; differs from `provider` for aliased providers. */
   id: string
   /** "combos" for the synthetic combo group; absent for a provider group. */
-  kind?: 'combos' | string
+  kind?: 'combos' | (string & {})
   label?: string
   connected: boolean
   active: boolean

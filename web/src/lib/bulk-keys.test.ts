@@ -3,7 +3,7 @@
 // a secret that never reached the operator. Ported in spirit from
 // bulk-add.test.ts, which covers the provider-connection variant.
 import assert from 'node:assert'
-import { describe, it } from 'node:test'
+import { describe, it } from 'vite-plus/test'
 import {
   duplicateBatchKeyNames,
   fillBatchKeyNames,

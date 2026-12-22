@@ -440,9 +440,9 @@ f6e5d4c3b2a1   redis:7-alpine "docker-entrypoint.s…"   2 hours ago     Up 2 ho
                 { key: 'docker', label: 'Cloud & Containers', desc: 'docker, kubectl, aws, gcloud, gh, terraform, tofu, rsync, curl, wget' },
                 { key: 'system', label: 'System Tools', desc: 'ls, ps, df, du, find, grep, stacktraces, json, generic' }
               ] as group}
-                {@const catFilters = rtkFiltersList.filter(f => f.category === group.key)}
-                {@const isCatOn = rtkCategories[group.key] !== false}
-                {@const isExpanded = !!expandedFilterCategories[group.key]}
+                {const catFilters = $derived(rtkFiltersList.filter(f => f.category === group.key))}
+                {const isCatOn = $derived(rtkCategories[group.key] !== false)}
+                {const isExpanded = $derived(!!expandedFilterCategories[group.key])}
 
                 <div class="rounded-lg border border-border bg-surface-1 overflow-hidden">
                   <!-- Category Header row -->
@@ -484,7 +484,7 @@ f6e5d4c3b2a1   redis:7-alpine "docker-entrypoint.s…"   2 hours ago     Up 2 ho
                   {#if isExpanded}
                     <div class="p-3 border-t border-border/60 bg-surface-1 grid grid-cols-1 md:grid-cols-2 gap-2">
                       {#each catFilters as f (f.id)}
-                        {@const isFilterOn = rtkFilters[f.id] !== undefined ? rtkFilters[f.id] : isCatOn}
+                        {const isFilterOn = $derived(rtkFilters[f.id] !== undefined ? rtkFilters[f.id] : isCatOn)}
                         <div class="flex items-start justify-between p-2 rounded border border-border/50 bg-surface-2/30 hover:bg-surface-2/60 transition-colors gap-2">
                           <div class="min-w-0 flex-1">
                             <div class="flex items-center gap-1.5">

@@ -1,5 +1,5 @@
 /**
- * Svelte action that reparents a dropdown panel to `<body>` while it is open.
+ * Svelte attachment (`{@attach portal}`) that reparents a dropdown panel to `<body>` while it is open.
  *
  * Every dropdown panel in this dashboard is `position: fixed` and placed
  * against its trigger's measured rect by `menuPosition`. That is correct only
@@ -15,15 +15,15 @@
  * Portalling removes the dependency on the ancestor instead of subtracting its
  * offset, which would have to be re-derived for every new trigger.
  *
- * The node is detached again on destroy, which Svelte also runs when the
- * panel's `{#if open}` block tears the element down.
+ * The node is detached again by the attachment cleanup, which Svelte also
+ * runs when the panel's `{#if open}` block tears the element down.
  */
 
-export function portal(node: HTMLElement): { destroy: () => void } {
+import type { Attachment } from 'svelte/attachments'
+
+export const portal: Attachment<HTMLElement> = (node) => {
   document.body.appendChild(node)
-  return {
-    destroy() {
-      node.remove()
-    },
+  return () => {
+    node.remove()
   }
 }

@@ -184,10 +184,10 @@
 
     <div class="grid gap-3 md:grid-cols-2">
       {#each [columns.global, columns.key].filter((c): c is Column => Boolean(c)) as column (column.scope)}
-        {@const match = column.match}
-        {@const doc = preset(match?.presetId)}
-        {@const title = column.scope ? keyName || column.scope : 'Global'}
-        {@const scope = column.scope}
+        {const match = $derived(column.match)}
+        {const doc = $derived(preset(match?.presetId))}
+        {const title = $derived(column.scope ? keyName || column.scope : 'Global')}
+        {const scope = $derived(column.scope)}
         <div
           class="p-3 rounded-[10px] border space-y-2 {match?.injected
             ? 'border-success/40 bg-success/5'

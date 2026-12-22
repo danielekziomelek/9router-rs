@@ -276,7 +276,7 @@
   // request that needs vision floats a capable model to the front.
   async function handleToggleStoredOrder(combo: Combo, respect: boolean) {
     const updated = { ...comboStrategies }
-    updated[combo.name] = { ...(updated[combo.name] || {}), respectStoredOrder: respect }
+    updated[combo.name] = { ...updated[combo.name], respectStoredOrder: respect }
     if (await patchComboStrategies(comboStrategies, updated)) onRefresh()
   }
 

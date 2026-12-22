@@ -1,4 +1,4 @@
-import type { Combo, ComboRulesPreview, SmartRule } from '../types'
+import type { ComboRulesPreview, SmartRule } from '../types'
 import { ApiError, formatApiError, getAuthHeaders, handleUnauthorized, request, responseErrorMessage } from '../runtime'
 
 const combosEndpoints = {
@@ -12,7 +12,17 @@ const combosEndpoints = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  updateCombo: (id: string, payload: Partial<Combo> | any) =>
+  updateCombo: (
+    id: string,
+    payload: Partial<{
+      name: string
+      kind: string
+      models: string | string[]
+      strategy: string
+      matchRules: SmartRule[]
+      customPrompt: string
+    }>
+  ) =>
     request<{ success: boolean }>(`/api/combos/${encodeURIComponent(id)}`, {
       method: 'PUT',
       body: JSON.stringify(payload),

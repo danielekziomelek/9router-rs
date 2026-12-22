@@ -150,14 +150,14 @@ export interface FuzzyIndexEntry {
 
 /** Builds the comparison index for one id list. Call it when the list loads. */
 export function buildFuzzyIndex(ids: readonly string[]): FuzzyIndexEntry[] {
-  const out: FuzzyIndexEntry[] = new Array(ids.length)
+  const out: FuzzyIndexEntry[] = []
   for (let i = 0; i < ids.length; i++) {
     const id = ids[i]
     const lower = id.toLowerCase()
     const b = lower.replace(/[^a-z0-9]+/g, '')
     const charCounts = new Map<string, number>()
     for (const ch of b) charCounts.set(ch, (charCounts.get(ch) ?? 0) + 1)
-    out[i] = { id, lower, bare: b, charCounts }
+    out.push({ id, lower, bare: b, charCounts })
   }
   return out
 }
@@ -213,8 +213,8 @@ export function filterFuzzyIndexed(
   const raw = query.trim()
   if (!raw) {
     const n = Math.min(limit, index.length)
-    const out: string[] = new Array(n)
-    for (let i = 0; i < n; i++) out[i] = index[i].id
+    const out: string[] = []
+    for (let i = 0; i < n; i++) out.push(index[i].id)
     return out
   }
   const lowerQ = raw.toLowerCase()

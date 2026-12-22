@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test'
+import { describe, expect, it } from 'vite-plus/test'
 import { getRemainingPercentage } from './types'
 
 // "Unknown" has to stay distinguishable from "exhausted". A row that reports no

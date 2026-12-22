@@ -15,7 +15,7 @@
  */
 import { existsSync, readFileSync, statSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { describe, expect, it } from 'bun:test'
+import { describe, expect, it } from 'vite-plus/test'
 
 const PROVIDERS_DIR = join(import.meta.dirname, '..', '..', 'public', 'providers')
 
@@ -40,8 +40,11 @@ function readPngSize(file: string): { width: number; height: number } {
 describe('provider artwork budget', () => {
   it('keeps every asset within the display budget', () => {
     if (!existsSync(PROVIDERS_DIR)) return
+    // 9router-rs ships only SVG provider artwork (Zen/Kilo); the PNG budget
+    // below applies to any PNG that lands here, and the directory must not
+    // be empty (that would mean the artwork was pruned by accident).
+    expect(readdirSync(PROVIDERS_DIR).length).toBeGreaterThan(0)
     const files = readdirSync(PROVIDERS_DIR).filter((f) => f.endsWith('.png'))
-    expect(files.length).toBeGreaterThan(0)
 
     const offenders: string[] = []
     for (const f of files) {

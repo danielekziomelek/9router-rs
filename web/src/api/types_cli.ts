@@ -62,13 +62,13 @@ export interface HeadroomExtrasResponse {
 export interface ProxyPool {
   id: string
   name: string
-  type: 'http' | 'socks5' | 'vercel' | 'cloudflare' | 'deno' | 'netlify' | string
+  type: 'http' | 'socks5' | 'vercel' | 'cloudflare' | 'deno' | 'netlify' | (string & {})
   proxyUrl?: string
   urls?: string[]
   noProxy?: string
   strictProxy?: boolean
   isActive: boolean
-  testStatus?: 'passed' | 'failed' | 'unknown' | string
+  testStatus?: 'passed' | 'failed' | 'unknown' | (string & {})
   latency?: number
   lastTestedAt?: string | null
   boundConnectionCount?: number
@@ -87,7 +87,7 @@ export interface CreateConnectionPayload {
   apiKey?: string
   data?: string
   priority?: number
-  testStatus?: 'active' | 'unknown' | string
+  testStatus?: 'active' | 'unknown' | (string & {})
   proxyPoolId?: string | null
   defaultModel?: string
   /** Operator flag: keep serving while the rate-limit cooldown is active. */

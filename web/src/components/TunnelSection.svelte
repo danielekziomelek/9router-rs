@@ -899,13 +899,18 @@
        panel and compares the event target against itself, so a click that
        starts inside the panel — a Toggle, a select, a drag that ends on the
        backdrop — does not close the modal on its way out. -->
-  <div
-    class="fixed inset-0 z-[100] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
-    onclick={(e) => {
-      if (e.target === e.currentTarget) showTunnelSettingsModal = false
-    }}
-  >
-    <div class="w-full max-w-lg rounded-2xl bg-surface border border-border shadow-2xl flex flex-col max-h-[90vh]">
+  <div class="fixed inset-0 z-[100] flex items-center justify-center p-4">
+    <div
+      class="absolute inset-0 bg-black/75 backdrop-blur-sm"
+      role="presentation"
+      onclick={() => (showTunnelSettingsModal = false)}
+    ></div>
+    <div
+      class="relative w-full max-w-lg rounded-2xl bg-surface border border-border shadow-2xl flex flex-col max-h-[90vh]"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Tunnel Settings"
+    >
       <!-- Header: title, tabs, close. Fixed so the way out is always reachable. -->
       <div class="p-6 pb-0 border-b border-border shrink-0 space-y-4">
         <div class="flex items-center justify-between">
@@ -1281,13 +1286,18 @@
 {/if}
 <!-- MODAL: Disable Cloudflare Tunnel -->
 {#if showDisableTunnelModal}
-  <div
-    class="fixed inset-0 z-[100] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
-    onclick={(e) => {
-      if (e.target === e.currentTarget) showDisableTunnelModal = false
-    }}
-  >
-    <div class="w-full max-w-md p-6 rounded-2xl bg-surface border border-border shadow-2xl space-y-4">
+  <div class="fixed inset-0 z-[100] flex items-center justify-center p-4">
+    <div
+      class="absolute inset-0 bg-black/75 backdrop-blur-sm"
+      role="presentation"
+      onclick={() => (showDisableTunnelModal = false)}
+    ></div>
+    <div
+      class="relative w-full max-w-md p-6 rounded-2xl bg-surface border border-border shadow-2xl space-y-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Disable Tunnel"
+    >
       <div class="flex items-center justify-between pb-2 border-b border-border">
         <h3 class="text-base font-bold text-text-main">Disable Tunnel</h3>
         <button
@@ -1323,13 +1333,18 @@
 {/if}
 <!-- MODAL: Disable Tailscale -->
 {#if showDisableTailscaleModal}
-  <div
-    class="fixed inset-0 z-[100] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
-    onclick={(e) => {
-      if (e.target === e.currentTarget) showDisableTailscaleModal = false
-    }}
-  >
-    <div class="w-full max-w-md p-6 rounded-2xl bg-surface border border-border shadow-2xl space-y-4">
+  <div class="fixed inset-0 z-[100] flex items-center justify-center p-4">
+    <div
+      class="absolute inset-0 bg-black/75 backdrop-blur-sm"
+      role="presentation"
+      onclick={() => (showDisableTailscaleModal = false)}
+    ></div>
+    <div
+      class="relative w-full max-w-md p-6 rounded-2xl bg-surface border border-border shadow-2xl space-y-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Disable Tailscale"
+    >
       <div class="flex items-center justify-between pb-2 border-b border-border">
         <h3 class="text-base font-bold text-text-main">Disable Tailscale</h3>
         <button

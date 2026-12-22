@@ -1,5 +1,5 @@
 import assert from 'node:assert'
-import { describe, it } from 'node:test'
+import { describe, it } from 'vite-plus/test'
 import {
   MAX_DERIVED_PREFIX_LENGTH,
   MAX_NODE_ID_SUFFIX_LENGTH,

@@ -179,6 +179,7 @@
          Settings modal's Global tab. They are questions about the tunnels as a
          pair, so they are asked once, in one place, rather than twice on a card
          that only one of the two tunnels owns. -->
+    </div>
   </Card>
 
   <!-- BOTTOM SECTION: API Keys. The key list lives here (issue #199) so the

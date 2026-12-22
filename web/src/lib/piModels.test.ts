@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect } from "vite-plus/test";
 import {
   PI_THINKING_LEVELS,
   PI_DEFAULT_THINKING_LEVELS,
@@ -127,6 +127,7 @@ describe("readPiModels reads the card state back out", () => {
       },
     });
 
+    if (parsed === null) throw new Error("expected the stored models to parse");
     expect(parsed.ids).toEqual(["plain/string-entry", "oc/vision-thinker"]);
     expect(parsed.caps["oc/vision-thinker"]).toEqual({
       contextWindow: 600000,

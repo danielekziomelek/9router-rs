@@ -164,7 +164,7 @@ function refreshAll(_force?: boolean) {
 
         {#if providerMenuOpen}
           <div
-            use:portal
+            {@attach portal}
             bind:this={providerDropdownPanel}
             role="menu"
             aria-label="Filter quota providers"

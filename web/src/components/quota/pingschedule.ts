@@ -22,7 +22,8 @@ export interface ParsedAnchor {
 
 /** Parses "HH:MM" (leading zero optional). null when it is not a clock time. */
 export function parseAnchor(anchor: unknown): ParsedAnchor | null {
-  const match = /^(\d{1,2}):(\d{2})$/.exec(String(anchor ?? '').trim())
+  if (typeof anchor !== 'string') return null
+  const match = /^(\d{1,2}):(\d{2})$/.exec(anchor.trim())
   if (!match) return null
   const hour = Number(match[1])
   const minute = Number(match[2])

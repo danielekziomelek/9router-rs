@@ -33,7 +33,13 @@ fn collect(dir: &Path, base: &Path, out: &mut Vec<(String, PathBuf)>) {
 fn main() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
     let dist = manifest.join("../../web/dist");
-    // Rebuild when the bundle appears, disappears or changes.
+    // Rebuild when the bundle appears, disappears or changes. The
+    // parent dir is watched too: its mtime moves when `dist` is
+    // created/removed even if the restored files keep old mtimes.
+    println!(
+        "cargo:rerun-if-changed={}",
+        manifest.join("../../web").display()
+    );
     println!("cargo:rerun-if-changed={}", dist.display());
     println!(
         "cargo:rerun-if-changed={}",

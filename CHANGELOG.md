@@ -16,6 +16,16 @@
   NDK static libc++) documented in `docs/DEVICE-AB.md`; build +
   serve verified on Termux.
 
+### Changed
+
+- Build warnings eliminated and optimization maximized: all 285
+  Svelte compiler warnings, the >500kB chunk warning and lint
+  warnings fixed at root; dashboard tab views are lazy-loaded
+  chunks and hidden tabs no longer ship (entry JS 1864→303kB,
+  dist 3616→3057kB); web tooling is full Vite+ (`vp lint/fmt/
+  check/test`, type-aware lint, 1298 web tests passing); Rust
+  release profile is fat LTO + panic=abort + full strip.
+
 ### Added
 
 - Dashboard UI vendored from 9router-go `web/` (Svelte 5, MIT,

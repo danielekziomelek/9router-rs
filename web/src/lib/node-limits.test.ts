@@ -3,7 +3,7 @@
 // that should be unlimited becomes 1, or a contract that ends on the 31st is
 // stored as ending on the 30th, and nothing in the UI says so.
 import assert from 'node:assert'
-import { describe, it } from 'node:test'
+import { describe, it } from 'vite-plus/test'
 import {
   EMPTY_NODE_LIMITS,
   hasAnyNodeLimit,
@@ -226,6 +226,7 @@ describe('the cost budget round trip', () => {
       concurrency: 0,
       tokenQuota: 0,
       queueTimeoutMs: 0,
+      upstreamTimeoutMs: 0,
       quotaResetId: 0,
       usedTokens: 0,
       expired: false,
@@ -270,13 +271,13 @@ describe('the upstream timeout field', () => {
   })
 
   it('round-trips a stored value', () => {
-    const stored: ProviderNodeLimits = { ...({ rpm: 0, tpm: 0, concurrency: 0, tokenQuota: 0, queueTimeoutMs: 0, quotaResetId: 0, usedTokens: 0, expired: false, rpmUsedWindow: 0, activeConcurrency: 0 } as ProviderNodeLimits), upstreamTimeoutMs: 30000 }
+    const stored: ProviderNodeLimits = { rpm: 0, tpm: 0, concurrency: 0, tokenQuota: 0, queueTimeoutMs: 0, upstreamTimeoutMs: 30000, quotaResetId: 0, usedTokens: 0, expired: false, rpmUsedWindow: 0, activeConcurrency: 0, costLimitMicros: 0, costAlertPct: 0, costHardCutoff: false, budgetSpendMicros: 0 }
     const patch = nodeLimitsPatchOf(nodeLimitsDraftOf(stored))
     assert.strictEqual(patch.upstreamTimeoutMs, 30000)
   })
 
   it('reads an unset value as an empty field', () => {
-    const stored: ProviderNodeLimits = { rpm: 0, tpm: 0, concurrency: 0, tokenQuota: 0, queueTimeoutMs: 0, upstreamTimeoutMs: 0, quotaResetId: 0, usedTokens: 0, expired: false, rpmUsedWindow: 0, activeConcurrency: 0 }
+    const stored: ProviderNodeLimits = { rpm: 0, tpm: 0, concurrency: 0, tokenQuota: 0, queueTimeoutMs: 0, upstreamTimeoutMs: 0, quotaResetId: 0, usedTokens: 0, expired: false, rpmUsedWindow: 0, activeConcurrency: 0, costLimitMicros: 0, costAlertPct: 0, costHardCutoff: false, budgetSpendMicros: 0 }
     assert.strictEqual(nodeLimitsDraftOf(stored).upstreamTimeoutMs, '')
   })
 })

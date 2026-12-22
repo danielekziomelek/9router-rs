@@ -447,11 +447,13 @@
       {:else}
         <div class="h-48 w-full flex items-end gap-1.5 pt-4 pb-1 overflow-x-auto">
           {#each stats.trend as pt}
-            {@const heightPct = Math.max(8, Math.round((pt.requests / maxTrendRequests) * 100))}
-            {@const cachedRatio = pt.requests > 0 ? (pt.cachedRequests / pt.requests) * 100 : 0}
-            {@const isHovered = hoveredTrendPoint === pt}
+            {const heightPct = $derived(Math.max(8, Math.round((pt.requests / maxTrendRequests) * 100)))}
+            {const cachedRatio = $derived(pt.requests > 0 ? (pt.cachedRequests / pt.requests) * 100 : 0)}
+            {const isHovered = $derived(hoveredTrendPoint === pt)}
             <div
-              class="flex-1 min-w-[22px] h-full flex flex-col justify-end items-center group relative cursor-pointer"
+              class="flex-1 min-w-[22px] h-full flex flex-col justify-end items-center group relative"
+              role="img"
+              aria-label="{pt.timestamp.replace('T', ' ').replace(':00:00Z', ':00')}: {pt.requests} requests, {pt.cachedRequests} cached, {pt.cachedTokens.toLocaleString()} cached tokens"
               onmouseenter={() => (hoveredTrendPoint = pt)}
               onmouseleave={() => (hoveredTrendPoint = null)}
             >

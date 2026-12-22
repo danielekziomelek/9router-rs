@@ -299,8 +299,8 @@
           </p>
         {/if}
         {#each visiblePins as entry (entry.id)}
-          {@const pinActive = isNavLinkActive(entry.id, activeTab)}
-          {@const pinBadge = badgeFor(entry.id)}
+          {const pinActive = $derived(isNavLinkActive(entry.id, activeTab))}
+          {const pinBadge = $derived(badgeFor(entry.id))}
           <a
             href={TAB_ROUTES[entry.id]}
             onclick={(e) => handleNav(entry.id, e)}
@@ -342,8 +342,7 @@
            wrote one draws every group the way it always did. A folded group
            keeps the row the operator is on visible, so the page they are
            looking at never disappears under a fold. -->
-      {@const groupOpen =
-        !group.label || iconRail || !collapsedGroups.has(`group:${group.id}`)}
+      {const groupOpen = $derived(!group.label || iconRail || !collapsedGroups.has(`group:${group.id}`))}
       <div class="{group.label ? 'pt-3 mt-2' : ''} space-y-0.5">
         {#if group.label && !iconRail}
           <!-- A labelled group folds like an accordion does, so an operator on
@@ -367,16 +366,15 @@
         {/if}
 
         {#each group.entries as entry (entry.id)}
-          {@const entryActive =
-            entry.kind === 'accordion'
+          {const entryActive = $derived(entry.kind === 'accordion'
               ? entry.children.some((child) => isNavLinkActive(child.id, activeTab))
-              : isNavLinkActive(entry.id, activeTab)}
+              : isNavLinkActive(entry.id, activeTab))}
           {#if groupOpen || entryActive}
           {#if entry.kind === 'accordion'}
-            {@const isOpen = openAccordions.has(entry.id)}
-            {@const accordionActive = entry.children.some((child) =>
+            {const isOpen = $derived(openAccordions.has(entry.id))}
+            {const accordionActive = $derived(entry.children.some((child) =>
               isNavLinkActive(child.id, activeTab)
-            )}
+            ))}
             <button
               type="button"
               onclick={() => toggleAccordion(entry.id)}
@@ -402,7 +400,7 @@
             {#if isOpen && !iconRail}
               <div class="pl-4 space-y-0.5">
                 {#each entry.children as child (child.id)}
-                  {@const childActive = isNavLinkActive(child.id, activeTab)}
+                  {const childActive = $derived(isNavLinkActive(child.id, activeTab))}
                   <a
                     href={TAB_ROUTES[child.id]}
                     onclick={(e) => handleNav(child.id, e)}
@@ -423,8 +421,8 @@
               </div>
             {/if}
           {:else}
-            {@const active = isNavLinkActive(entry.id, activeTab)}
-            {@const badge = badgeFor(entry.id)}
+            {const active = $derived(isNavLinkActive(entry.id, activeTab))}
+            {const badge = $derived(badgeFor(entry.id))}
             <a
               href={TAB_ROUTES[entry.id]}
               onclick={(e) => handleNav(entry.id, e)}

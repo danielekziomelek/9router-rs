@@ -294,8 +294,8 @@
 
     {#if modelType === 'llm'}
       <div>
-        <label class="text-sm font-medium mb-1.5 block">Capabilities</label>
-        <div class="flex flex-wrap gap-4">
+        <span class="text-sm font-medium mb-1.5 block" id="add-custom-model-capabilities">Capabilities</span>
+        <div class="flex flex-wrap gap-4" role="group" aria-labelledby="add-custom-model-capabilities">
           {#each Object.entries(CAPACITY_META) as [key, meta]}
             <div class="flex items-center gap-2">
               <Toggle
@@ -316,8 +316,8 @@
       </div>
 
       <div>
-        <label class="text-sm font-medium mb-1.5 block">Token limits (optional)</label>
-        <div class="grid gap-3 sm:grid-cols-2">
+        <span class="text-sm font-medium mb-1.5 block" id="add-custom-model-token-limits">Token limits (optional)</span>
+        <div class="grid gap-3 sm:grid-cols-2" role="group" aria-labelledby="add-custom-model-token-limits">
           <div>
             <label class="text-xs text-text-muted mb-1 block" for="add-custom-model-ctx">Context window</label>
             <input

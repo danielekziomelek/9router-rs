@@ -5,7 +5,7 @@
  * show the reading it had. These helpers are pure and run without a DOM, so
  * they are testable directly — the same seam the bulk-enable fix used.
  */
-import { describe, expect, it } from 'bun:test'
+import { describe, expect, it } from 'vite-plus/test'
 import { filterQuotasByVisibility, getHiddenQuotaRows } from './visibility'
 import type { ProviderConnectionLike, QuotaEntry, QuotaVisibility } from './types'
 import {

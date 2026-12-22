@@ -1,5 +1,5 @@
 import assert from 'node:assert'
-import { afterEach, describe, it } from 'node:test'
+import { afterEach, describe, it, vi } from 'vite-plus/test'
 
 type Listener = (event: FakeInstallEvent) => void
 type ListenerRegistry = Record<string, Listener[]>
@@ -20,7 +20,7 @@ interface GlobalStubs {
 
 const STUBBED_GLOBALS = ['window', 'navigator', 'document'] as const
 
-// bun test runs every file in one process, so a stubbed window that outlives
+// A stubbed window that outlives
 // this file breaks whatever reads it next: client.ts evaluates
 // `window.location.pathname` inside handleUnauthorized, and a stub without
 // `location` throws there - the 401 listener never fires and its test hangs
@@ -60,8 +60,12 @@ function harness(standalone: boolean) {
       for (const fn of listeners[type] || []) fn(event)
     },
     // Fresh module instance per case: pwa.ts keeps the deferred event in module
-    // state, so a shared instance would leak between tests.
-    load: () => import(`./pwa.ts?case=${Math.random()}`),
+    // state, so a shared instance would leak between tests. (Bun took a
+    // ?case= query import; vite's transform rejects variable specifiers.)
+    load: async () => {
+      vi.resetModules()
+      return import('./pwa')
+    },
   }
 }
 

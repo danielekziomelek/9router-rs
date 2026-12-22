@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test'
+import { describe, expect, it } from 'vite-plus/test'
 import { TAB_ROUTES } from './router'
 import {
   ALWAYS_VISIBLE_NAV_IDS,
@@ -19,6 +19,7 @@ import {
   normalizeNavOrder,
   orderedNavGroups,
   setNavVisible,
+  UNSUPPORTED_NAV_IDS,
   type NavEntry,
 } from './nav'
 
@@ -35,6 +36,11 @@ const groupIds = (groups = NAV_GROUPS): string[] =>
 
 const renderedIds = (hidden: unknown, order: unknown = []): string[] =>
   groupIds(orderedNavGroups(hidden, order))
+
+// 9router-rs divergence (see UNSUPPORTED_NAV_IDS in nav.ts): surfaces whose
+// backend does not exist in this build are force-hidden whatever the stored
+// hide list says, so "show everything" renders NAV_ORDER minus those ids.
+const SUPPORTED_NAV_ORDER = NAV_ORDER.filter((id) => !UNSUPPORTED_NAV_IDS.includes(id))
 
 const MEDIA_CHILD_IDS = NAV_GROUPS.flatMap((group) =>
   group.entries.flatMap((entry) => (entry.kind === 'accordion' ? entry.children.map((c) => c.id) : []))
@@ -87,7 +93,8 @@ describe('default visibility', () => {
 
   it('treats an explicit empty list as "show everything"', () => {
     expect(normalizeHiddenNav({ hidden: [] })).toEqual([])
-    expect(renderedIds({ hidden: [] })).toEqual(NAV_ORDER)
+    // Everything this build supports; unsupported surfaces stay force-hidden.
+    expect(renderedIds({ hidden: [] })).toEqual(SUPPORTED_NAV_ORDER)
   })
 
   it('blocks the default-hidden tab until the operator restores it', () => {
@@ -101,10 +108,11 @@ describe('default visibility', () => {
 
 describe('visibility filtering', () => {
   it('removes only the hidden link', () => {
-    const ids = renderedIds({ hidden: ['quota'] })
-    expect(ids).not.toContain('quota')
+    const ids = renderedIds({ hidden: ['analytics'] })
+    expect(ids).not.toContain('analytics')
     expect(ids).toContain('endpoint')
-    expect(ids).toContain('media-video')
+    expect(ids).toContain('combos')
+    expect(ids).toEqual(SUPPORTED_NAV_ORDER.filter((id) => id !== 'analytics'))
   })
 
   it('removes an accordion with its children', () => {
@@ -118,10 +126,14 @@ describe('visibility filtering', () => {
   it('drops an accordion whose children are all hidden', () => {
     const ids = renderedIds({ hidden: MEDIA_CHILD_IDS })
     expect(ids).not.toContain('media-providers')
-    expect(ids).toContain('proxy-pools')
+    // proxy-pools upstream; force-hidden here, so a supported System row.
+    expect(ids).toContain('model-breakers')
   })
 
-  it('keeps an accordion that still has one visible child', () => {
+  it('drops the media accordion even with a child left unhidden', () => {
+    // Upstream this keeps the accordion with its one visible child. Here the
+    // whole Media Providers surface is unsupported, so no stored hide list
+    // can resurrect it — the force-hide wins over the operator's list.
     const groups = orderedNavGroups(
       { hidden: MEDIA_CHILD_IDS.filter((id) => id !== 'media-video') },
       []
@@ -129,14 +141,14 @@ describe('visibility filtering', () => {
     const accordion = groups
       .flatMap((group) => group.entries)
       .find((entry) => entry.kind === 'accordion')
-    expect(accordion?.kind).toBe('accordion')
-    expect(accordion?.kind === 'accordion' && accordion.children.map((c) => c.id)).toEqual(['media-video'])
+    expect(accordion).toBeUndefined()
+    expect(renderedIds({ hidden: [] })).not.toContain('media-video')
   })
 
   it('ignores ids it cannot address and lower-cases the rest', () => {
     expect(normalizeHiddenNav({ hidden: ['QUOTA', 'not-an-entry', 7, 'quota'] })).toEqual(['quota'])
     expect(normalizeHiddenNav({ hidden: 'quota' })).toEqual([...DEFAULT_HIDDEN_NAV_IDS])
-    expect(renderedIds({ hidden: ['not-an-entry'] })).toEqual(NAV_ORDER)
+    expect(renderedIds({ hidden: ['not-an-entry'] })).toEqual(SUPPORTED_NAV_ORDER)
   })
 })
 
@@ -171,12 +183,17 @@ describe('route guard', () => {
 
   it('treats a hidden accordion as hiding its children', () => {
     expect(isNavHidden('media-video', { hidden: ['media-providers'] })).toBe(true)
-    expect(isNavHidden('media-video', { hidden: ['media-tts'] })).toBe(false)
+    // Upstream unhiding the accordion unblocks the child; here the media
+    // surface is unsupported, so the child stays blocked either way.
+    expect(isNavHidden('media-video', { hidden: ['media-tts'] })).toBe(true)
+    expect(isNavHidden('media-video', { hidden: [] })).toBe(true)
   })
 
   it('never blocks the login page or an entry nobody hid', () => {
     expect(isNavHidden('login', { hidden: ['login'] })).toBe(false)
-    expect(isNavHidden('quota', { hidden: [] })).toBe(false)
+    // quota upstream; force-hidden here (unsupported), so a supported entry.
+    expect(isNavHidden('quota', { hidden: [] })).toBe(true)
+    expect(isNavHidden('combos', { hidden: [] })).toBe(false)
     expect(isNavHidden('endpoint', undefined)).toBe(false)
   })
 })

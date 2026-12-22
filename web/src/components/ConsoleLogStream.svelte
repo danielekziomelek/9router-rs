@@ -122,8 +122,8 @@
          page is "how many of these went wrong". -->
     <div class="flex flex-wrap items-center gap-1.5">
       {#each LEVEL_ORDER as level (level)}
-        {@const meta = LEVEL_META[level]}
-        {@const muted = mutedLevels.has(level)}
+        {const meta = $derived(LEVEL_META[level])}
+        {const muted = $derived(mutedLevels.has(level))}
         <button
           type="button"
           aria-pressed={!muted}
@@ -221,8 +221,8 @@
     {:else}
       <div class="divide-y divide-border-subtle/60">
         {#each visible as entry (entry.seq)}
-          {@const meta = LEVEL_META[entry.level]}
-          {@const parts = splitTag(entry.line)}
+          {const meta = $derived(LEVEL_META[entry.level])}
+          {const parts = $derived(splitTag(entry.line))}
           <div class="flex items-baseline gap-3 px-3 py-1 hover:bg-surface-3/40">
             <time class="shrink-0 tabular-nums text-[11px] text-text-muted">{formatClock(entry.time)}</time>
             <span class="w-8 shrink-0 text-[11px] font-bold {meta.text}">{meta.label}</span>

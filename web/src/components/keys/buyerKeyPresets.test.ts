@@ -3,7 +3,7 @@
 // that a preset carries a restriction at all, that an unknown id degrades to the
 // default instead of producing an unrestricted key, and that the stamped expiry
 // is 30 days out rather than "now" (a key that expires the moment it is minted).
-import { describe, expect, it } from 'bun:test'
+import { describe, expect, it } from 'vite-plus/test'
 import {
   applyBuyerPreset,
   BUYER_PRESETS,

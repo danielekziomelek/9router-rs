@@ -1744,11 +1744,11 @@
       {#if compatibleRows.length > 0}
         <div class="flex flex-col gap-3">
           {#each filteredRows as row (row.id)}
-            {@const level = resolveThinkingSuffix(row.id)}
-            {@const fullModelId = `${displayAlias()}/${row.id}${level ? `(${level})` : ''}`}
-            {@const tStatus = compatibleTestResults[row.id]}
-            {@const tError = compatibleTestErrors[row.id]}
-            {@const isTestingRow = compatibleTesting[row.id]}
+            {const level = $derived(resolveThinkingSuffix(row.id))}
+            {const fullModelId = $derived(`${displayAlias()}/${row.id}${level ? `(${level})` : ''}`)}
+            {const tStatus = $derived(compatibleTestResults[row.id])}
+            {const tError = $derived(compatibleTestErrors[row.id])}
+            {const isTestingRow = $derived(compatibleTesting[row.id])}
             <div class="flex items-start gap-3 p-3 rounded-lg border {tStatus === 'ok' ? 'border-green-500/40' : tStatus === 'blocked' ? 'border-amber-500/40' : tStatus === 'error' ? 'border-red-500/40' : 'border-border'} hover:bg-sidebar/50">
               <input
                 type="checkbox"
@@ -1961,8 +1961,8 @@
     {/if}
 
     {#if activeModelTestError}
-      {@const isBlockedSeverity = checkAllSummary?.severity === 'blocked'}
-      {@const blockedCount = getBlockedModelIds(modelTestStatuses).length}
+      {const isBlockedSeverity = $derived(checkAllSummary?.severity === 'blocked')}
+      {const blockedCount = $derived(getBlockedModelIds(modelTestStatuses).length)}
       <div class="mb-3 flex items-start gap-2.5 rounded-lg border {isBlockedSeverity ? 'border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400' : 'border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-400'} p-3 text-xs">
         <span class="material-symbols-outlined shrink-0 text-base">{isBlockedSeverity ? 'schedule' : 'error'}</span>
         <div class="flex-1 font-medium leading-relaxed flex items-center justify-between gap-2 flex-wrap">
@@ -2016,14 +2016,14 @@
     <!-- Models flex-wrap list matching upstream -->
     <div class="flex flex-wrap gap-3">
       {#each gridModels as model (model.id)}
-        {@const level = resolveThinkingSuffix(model.id)}
-        {@const fullModelId = `${displayAlias()}/${model.id}${level ? `(${level})` : ''}`}
-        {@const rowCaps = modelCaps[model.id] ?? model.caps}
-        {@const testStatus = modelTestStatuses[model.id]}
-        {@const isTestingThis = testStatus === 'testing'}
-        {@const probeStale = testStatus === 'ok' && isRowProbeStale(model.id)}
-        {@const liveOutcome = liveOutcomeFor(model.id)}
-        {@const isSessionActive = checkIsActiveSession(model.id)}
+        {const level = $derived(resolveThinkingSuffix(model.id))}
+        {const fullModelId = $derived(`${displayAlias()}/${model.id}${level ? `(${level})` : ''}`)}
+        {const rowCaps = $derived(modelCaps[model.id] ?? model.caps)}
+        {const testStatus = $derived(modelTestStatuses[model.id])}
+        {const isTestingThis = $derived(testStatus === 'testing')}
+        {const probeStale = $derived(testStatus === 'ok' && isRowProbeStale(model.id))}
+        {const liveOutcome = $derived(liveOutcomeFor(model.id))}
+        {const isSessionActive = $derived(checkIsActiveSession(model.id))}
         <div
           class="group min-w-0 w-full max-w-full rounded-lg border px-3 py-2 {probeStale ? 'border-amber-500/40' : testStatus === 'ok' ? 'border-green-500/40' : testStatus === 'blocked' ? 'border-amber-500/40' : testStatus === 'error' ? 'border-red-500/40' : 'border-border'} hover:bg-sidebar/50 transition-colors sm:w-auto"
         >

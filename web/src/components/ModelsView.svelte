@@ -402,7 +402,7 @@
         class="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-border bg-surface"
       >
         {#if selectedGroup}
-          {@const status = statusOf(selectedGroup)}
+          {const status = $derived(statusOf(selectedGroup))}
           <div
             class="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 border-b border-border bg-surface-2/40 px-3 py-2"
           >

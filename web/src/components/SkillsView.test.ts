@@ -7,7 +7,7 @@
  * the assertions run against the compiled module and the endpoint source, the
  * way AddCustomModelModal.test.ts does.
  */
-import { describe, expect, it } from 'bun:test'
+import { describe, expect, it } from 'vite-plus/test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { compile } from 'svelte/compiler'

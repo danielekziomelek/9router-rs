@@ -81,7 +81,7 @@ export interface ProviderConnectionLike {
   name?: string | null
   email?: string | null
   displayName?: string | null
-  isActive?: number | boolean
+  isActive?: number | boolean | null
   testStatus?: string | null
   providerSpecificData?: { authMethod?: string; region?: string; profileArn?: string; [key: string]: unknown }
 }

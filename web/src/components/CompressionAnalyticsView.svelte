@@ -395,10 +395,12 @@
     {:else}
       <div class="h-48 w-full flex items-end gap-1.5 pt-4 pb-1 overflow-x-auto">
         {#each stats.trend as b}
-          {@const heightPct = Math.max(8, Math.round((b.tokensSaved / maxTrendTokens) * 100))}
-          {@const isHovered = hoveredTrendHour === b}
+          {const heightPct = $derived(Math.max(8, Math.round((b.tokensSaved / maxTrendTokens) * 100)))}
+          {const isHovered = $derived(hoveredTrendHour === b)}
           <div
-            class="flex-1 min-w-[22px] h-full flex flex-col justify-end items-center group relative cursor-pointer"
+            class="flex-1 min-w-[22px] h-full flex flex-col justify-end items-center group relative"
+            role="img"
+            aria-label="{b.hour.replace('T', ' ').replace(':00:00Z', ':00')}: {b.count} runs, {b.tokensSaved.toLocaleString()} tokens saved"
             onmouseenter={() => (hoveredTrendHour = b)}
             onmouseleave={() => (hoveredTrendHour = null)}
           >
