@@ -18,6 +18,16 @@
 
 ### Added
 
+- Combo failover execution + same-model retry enforcement:
+  `combo/<name>` requests walk members in order (else
+  closest-shape failover), 429/5xx retries with
+  Retry-After/backoff inside the stored retry budget, cooldown
+  parks, capability/envelope/stream-error failover and security
+  gates, ported from bansos-router-go under rust-anything
+  (3055/3055 exact, gate passed, fuzz 219/219 + 219/219 +
+  2389/2389 + 2400/2400), landed as `router-server::failover`.
+  Sandbox probe: Zen 429 failed over to Kilo 200.
+
 - Storage/config foundation: `<data_dir>/config.json` load and
   normalization ported from bansos-router-go under rust-anything
   (2441/2441 exact, gate passed, fuzz 172/172 + 177/177 +

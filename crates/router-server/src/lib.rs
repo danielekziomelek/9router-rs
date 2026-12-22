@@ -10,7 +10,9 @@
 //! whole, then translated on a blocking thread; the translation
 //! itself is the recorded translator sub-unit B behavior.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub mod failover;
 use std::sync::Mutex;
 
 use axum::body::Body;
@@ -41,6 +43,7 @@ struct AppState {
     kilo_config: KiloConfig,
     kilo_pacer: tokio::sync::Mutex<KiloPacer>,
     stored: router_core::config_store::StoredConfig,
+    cooldowns: Mutex<failover::Cooldowns>,
     config_invalid: bool,
     config_file: std::path::PathBuf,
 }
@@ -69,6 +72,7 @@ pub fn app(config: &Config) -> Router {
         kilo_pacer: tokio::sync::Mutex::new(KiloPacer::new(kilo_config.pace_ms)),
         kilo_config,
         stored: config.stored.clone(),
+        cooldowns: Mutex::new(failover::Cooldowns::new()),
         config_invalid: config.config_invalid,
         config_file: router_core::config_store::config_file(&config.data_dir),
     });
@@ -232,9 +236,8 @@ async fn models(State(state): State<std::sync::Arc<AppState>>) -> Json<Value> {
         .iter()
         .map(|m| json!({ "id": m.id, "object": "model", "owned_by": m.source }))
         .collect();
-    // Stored combos are listed as combo/<name>; failover
-    // execution is a later unit, so requesting one still errors
-    // as an unknown model today.
+    // Stored combos are listed as combo/<name> and execute with
+    // member-order failover in the forward path.
     for combo in &state.stored.combos {
         data.push(json!({
             "id": router_core::config_store::combo_id(&combo.name),
@@ -276,6 +279,7 @@ fn error_response(status: i64, typ: &str, message: &str, retry_after_ms: i64) ->
 struct UpstreamReply {
     status: u16,
     content_type: Option<String>,
+    headers: BTreeMap<String, String>,
     body: Vec<u8>,
     model_id: String,
     responses_wire: bool,
@@ -284,10 +288,17 @@ struct UpstreamReply {
 struct ForwardError {
     status: i64,
     message: String,
+    typ: String,
+    retry_after_ms: i64,
 }
 
 fn forward_error(status: i64, message: String) -> ForwardError {
-    ForwardError { status, message }
+    ForwardError {
+        status,
+        message,
+        typ: String::new(),
+        retry_after_ms: 0,
+    }
 }
 
 async fn chat_completions(
@@ -316,7 +327,7 @@ async fn chat_completions(
                     });
             reply_response(status, content_type.as_deref(), body)
         }
-        Err(e) => error_response(e.status, "", &e.message, 0),
+        Err(e) => error_response(e.status, &e.typ, &e.message, e.retry_after_ms),
     }
 }
 
@@ -331,7 +342,12 @@ fn reply_response(status: u16, content_type: Option<&str>, body: Vec<u8>) -> Res
     response
 }
 
-/// Resolve the model and forward one chat-shaped body to its lane.
+/// Resolve the model/combo and forward one chat-shaped body with
+/// same-model retry (429/5xx, Retry-After/backoff within the
+/// stored retry budget) and failover (combo order, else
+/// closest-shape pick), per bansos `forward`. Decision cores are
+/// recorded in `porting/units/combo-failover`.
+#[allow(clippy::too_many_lines)] // attempt driver mirrors bansos forward
 async fn forward_chat(
     state: &std::sync::Arc<AppState>,
     caller_headers: &HeaderMap,
@@ -343,12 +359,346 @@ async fn forward_chat(
         .unwrap_or("big-pickle")
         .to_string();
     let catalog = fetch_catalog(state).await;
-    let Some(model) = catalog.iter().find(|m| m.id == requested).cloned() else {
+    let combo = failover::find_combo(&state.stored.combos, &requested, |id| {
+        failover::resolve_model(&catalog, id).is_some()
+    })
+    .cloned();
+    let mut queue: Vec<ModelDef> = Vec::new();
+    if let Some(combo) = &combo {
+        queue = failover::combo_queue(combo, &catalog)
+            .map_err(|message| forward_error(400, message))?;
+    }
+    let model = if let Some(first) = queue.first() {
+        first.clone()
+    } else if let Some(found) = failover::resolve_model(&catalog, &requested) {
+        found.clone()
+    } else {
         return Err(forward_error(400, format!("unknown model: {requested}")));
     };
 
+    let security = &state.stored.security;
+    let allowed = failover::failover_allowed(
+        caller_headers
+            .get("x-bansos-no-failover")
+            .and_then(|v| v.to_str().ok()),
+        security,
+    );
+    let mut tried: BTreeSet<String> = BTreeSet::from([model.id.clone()]);
+    let (needs_tools, needs_vision, _, _) = failover::capability(parsed, &model);
+    for candidate in &catalog {
+        if failover::capability(parsed, candidate).2 {
+            tried.insert(candidate.id.clone());
+        }
+    }
+    let mut current = model.clone();
+    let mut transient: Option<ForwardError> = None;
+    let cooling = |state: &AppState| {
+        state
+            .cooldowns
+            .lock()
+            .map_or_else(|_| BTreeSet::new(), |mut c| c.cooling_ids(now_ms()))
+    };
+    let advance = |next: ModelDef, current: &mut ModelDef, tried: &mut BTreeSet<String>| {
+        tried.insert(next.id.clone());
+        *current = next;
+    };
+    if allowed && failover::capability(parsed, &current).2 {
+        let what = failover::capability(parsed, &current).3;
+        transient = Some(forward_error(
+            400,
+            format!("model {} does not support {what}", current.id),
+        ));
+        if let Some(next) = failover::select_failover(
+            &current,
+            &catalog,
+            &tried,
+            security,
+            true,
+            &queue,
+            &cooling(state),
+        ) {
+            advance(next, &mut current, &mut tried);
+        }
+    }
+    if allowed && current.id == model.id {
+        let remaining = state.cooldowns.lock().map_or(0, |mut c| {
+            if c.is_cooling_down(&current.id, now_ms()) {
+                c.remaining_ms(&current.id, now_ms())
+            } else {
+                0
+            }
+        });
+        if remaining > 0 {
+            let mut error = forward_error(
+                429,
+                "model is cooling down after a recent rate limit; retry shortly or pick another model"
+                    .to_string(),
+            );
+            error.retry_after_ms = remaining;
+            transient = Some(error);
+            if let Some(next) = failover::select_failover(
+                &current,
+                &catalog,
+                &tried,
+                security,
+                true,
+                &queue,
+                &cooling(state),
+            ) {
+                advance(next, &mut current, &mut tried);
+            }
+        }
+    }
+
+    let attempts = failover::max_attempts(queue.len());
+    for attempt in 0..=attempts {
+        if current.id != model.id || attempt > 0 {
+            tracing::warn!(
+                from = %model.id,
+                to = %current.id,
+                attempt,
+                status = transient.as_ref().map_or(0, |e| e.status),
+                "upstream rejected - fallback used"
+            );
+        }
+        if !failover::upstream_allowed(security, &current.source) {
+            let message = if security.allowed_upstreams.is_empty() {
+                "strict security mode blocks external LLM requests until security.allowedUpstreams explicitly permits a provider"
+                    .to_string()
+            } else {
+                format!(
+                    "upstream {:?} is not allowed by strict security policy",
+                    current.source
+                )
+            };
+            let mut error = forward_error(403, message);
+            error.typ = "security_policy_error".to_string();
+            return Err(error);
+        }
+
+        let mut reply = match send_once(state, caller_headers, &current, parsed.clone()).await {
+            Ok(reply) => reply,
+            Err(error) => {
+                transient = Some(forward_error(502, error.message));
+                match failover::select_failover(
+                    &current,
+                    &catalog,
+                    &tried,
+                    security,
+                    allowed,
+                    &queue,
+                    &cooling(state),
+                ) {
+                    Some(next) => {
+                        advance(next, &mut current, &mut tried);
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+        };
+
+        // Same-model retry on 429/5xx within the total wait budget.
+        let mut waited_ms: i64 = 0;
+        for retry in 0..state.stored.retry.max_retries {
+            let decision = failover::retry_decision(
+                allowed,
+                i64::from(reply.status),
+                reply.headers.get("x-should-retry").map(String::as_str),
+                reply.headers.get("retry-after").map_or("", String::as_str),
+                reply
+                    .headers
+                    .get("retry-after-ms")
+                    .map_or("", String::as_str),
+                retry,
+                waited_ms,
+                state.stored.retry.max_timeout_seconds,
+            );
+            let Some((retry_ms, wait_ms)) = decision else {
+                break;
+            };
+            tracing::warn!(
+                model = %current.id,
+                status = reply.status,
+                retry = retry + 1,
+                retry_ms,
+                "upstream transient failure, retrying same model after backoff"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(
+                u64::try_from(wait_ms).unwrap_or(0),
+            ))
+            .await;
+            waited_ms += retry_ms;
+            if let Ok(next_reply) = send_once(state, caller_headers, &current, parsed.clone()).await
+            {
+                reply = next_reply;
+            } else {
+                reply = UpstreamReply {
+                    status: 502,
+                    content_type: None,
+                    headers: BTreeMap::new(),
+                    body: Vec::new(),
+                    model_id: current.id.clone(),
+                    responses_wire: false,
+                };
+                break;
+            }
+        }
+
+        if reply.status >= 400 {
+            let (mut err_msg, err_code) = upstream_error_parts(&reply.body, security.strict());
+            if err_msg.is_empty() {
+                err_msg = format!("upstream returned HTTP {}", reply.status);
+            }
+            if err_code == "PAID_MODEL_AUTH_REQUIRED" {
+                let mut error = forward_error(
+                    401,
+                    format!(
+                        "{} is a paid {} model and needs a signed-in account with credits or a BYOK route (set KILO_API_KEY, or kiloApiKey + kiloModels in ~/.bansos/config.json, then restart). Anonymous access only covers free models, rate-limited per IP.",
+                        current.id, current.source
+                    ),
+                );
+                error.typ = "authentication_error".to_string();
+                return Err(error);
+            }
+            let Some(classified) = failover::transient_classify(
+                i64::from(reply.status),
+                &err_code,
+                &err_msg,
+                needs_tools,
+                needs_vision,
+                reply.headers.get("retry-after").map_or("", String::as_str),
+                reply
+                    .headers
+                    .get("retry-after-ms")
+                    .map_or("", String::as_str),
+            ) else {
+                return Err(forward_error(i64::from(reply.status), err_msg));
+            };
+            let wait_ms = state
+                .cooldowns
+                .lock()
+                .map_or(classified.wait_ms.max(0), |mut c| {
+                    c.apply_mark(&current.id, classified, now_ms())
+                });
+            let mut error = forward_error(i64::from(reply.status), err_msg);
+            error.retry_after_ms = wait_ms;
+            transient = Some(error);
+            match failover::select_failover(
+                &current,
+                &catalog,
+                &tried,
+                security,
+                allowed,
+                &queue,
+                &cooling(state),
+            ) {
+                Some(next) => {
+                    advance(next, &mut current, &mut tried);
+                    continue;
+                }
+                None => break,
+            }
+        }
+
+        if let Some(message) = failover::envelope_error(&reply.body, reply.content_type.as_deref())
+        {
+            transient = Some(forward_error(502, message));
+            match failover::select_failover(
+                &current,
+                &catalog,
+                &tried,
+                security,
+                allowed,
+                &queue,
+                &cooling(state),
+            ) {
+                Some(next) => {
+                    advance(next, &mut current, &mut tried);
+                    continue;
+                }
+                None => break,
+            }
+        }
+        let peeked = failover::peek_stream_error(&reply.body, reply.content_type.as_deref());
+        if !peeked.is_empty() {
+            transient = Some(forward_error(502, peeked));
+            match failover::select_failover(
+                &current,
+                &catalog,
+                &tried,
+                security,
+                allowed,
+                &queue,
+                &cooling(state),
+            ) {
+                Some(next) => {
+                    advance(next, &mut current, &mut tried);
+                    continue;
+                }
+                None => break,
+            }
+        }
+        return Ok(reply);
+    }
+    match transient {
+        Some(error) => Err(error),
+        None => Err(forward_error(
+            502,
+            "no upstream candidates left".to_string(),
+        )),
+    }
+}
+
+/// Error message/code extraction from an upstream error body
+/// (strict security suppresses the upstream message text).
+fn upstream_error_parts(body: &[u8], strict: bool) -> (String, String) {
+    // Status is filled by the caller; the default message needs it,
+    // so this returns the extracted parts only.
+    let mut err_msg = String::new();
+    let mut err_code = String::new();
+    if let Ok(parsed) = router_translator::value::Value::parse(&String::from_utf8_lossy(body)) {
+        if let Some(code) = parsed
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(|c| c.as_str())
+        {
+            err_code = code.to_string();
+        }
+        if err_code.is_empty()
+            && let Some(code) = parsed.get("error_type").and_then(|c| c.as_str())
+        {
+            err_code = code.to_string();
+        }
+        if !strict {
+            if let Some(message) = parsed
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(|m| m.as_str())
+            {
+                err_msg = message.to_string();
+            } else if let Some(message) = parsed.get("message").and_then(|m| m.as_str()) {
+                err_msg = message.to_string();
+            } else if !body.is_empty() {
+                err_msg = String::from_utf8_lossy(&body[..body.len().min(256)]).into_owned();
+            }
+        }
+    } else if !strict && !body.is_empty() {
+        err_msg = String::from_utf8_lossy(&body[..body.len().min(256)]).into_owned();
+    }
+    (err_msg, err_code)
+}
+
+/// One attempt against one model's lane (Zen executor with its
+/// fingerprint rotation, or paced Kilo).
+async fn send_once(
+    state: &std::sync::Arc<AppState>,
+    caller_headers: &HeaderMap,
+    model: &ModelDef,
+    parsed: router_translator::value::Value,
+) -> Result<UpstreamReply, ForwardError> {
     if model.source == "kilo" {
-        return kilo_chat(state, &model, parsed.clone()).await;
+        return kilo_chat(state, model, parsed.clone()).await;
     }
 
     let caller: BTreeMap<String, Vec<String>> = caller_headers
@@ -382,7 +732,7 @@ async fn forward_chat(
         zen_rotation_disabled(&std::env::var("ROUTER_ZEN_ROTATION").unwrap_or_default());
 
     let plan = attempt_plan(
-        parsed,
+        &parsed,
         &model.id,
         &model.wire_api,
         model.max_tokens,
@@ -451,6 +801,7 @@ async fn forward_chat(
             Ok(UpstreamReply {
                 status: outcome.status,
                 content_type: outcome.headers.get("content-type").cloned(),
+                headers: outcome.headers.clone(),
                 body: outcome.body,
                 model_id: model.id.clone(),
                 responses_wire: plan.responses_wire,
@@ -509,12 +860,22 @@ async fn kilo_chat(
                 .get("content-type")
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
+            let resp_headers: BTreeMap<String, String> = upstream
+                .headers()
+                .iter()
+                .filter_map(|(k, v)| {
+                    v.to_str()
+                        .ok()
+                        .map(|v| (k.as_str().to_lowercase(), v.to_string()))
+                })
+                .collect();
             match upstream.bytes().await {
                 Ok(bytes) => {
                     tracing::info!(model = %model.id, status, "kilo attempt finished");
                     Ok(UpstreamReply {
                         status,
                         content_type,
+                        headers: resp_headers,
                         body: bytes.to_vec(),
                         model_id: model.id.clone(),
                         responses_wire: false,
@@ -1019,10 +1380,7 @@ async fn messages(
         Ok(Err(message)) => return anthropic_error_response(400, &message),
         Err(_) => return anthropic_error_response(500, "translation failed"),
     };
-    let catalog = fetch_catalog(&state).await;
-    if !catalog.iter().any(|m| m.id == model) {
-        return anthropic_error_response(400, &format!("unknown model: {model}"));
-    }
+    let _ = &model;
     let reply = match forward_chat(&state, &caller_headers, &chat_body).await {
         Ok(reply) => reply,
         Err(e) => {
@@ -1291,6 +1649,7 @@ mod tests {
         UpstreamReply {
             status,
             content_type: Some(content_type.to_string()),
+            headers: BTreeMap::new(),
             body: body.as_bytes().to_vec(),
             model_id: "big-pickle".to_string(),
             responses_wire,

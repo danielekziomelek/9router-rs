@@ -1,0 +1,235 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "/tmp/bansos-combo-failover-src",
+  "unit": "internal/server/",
+  "language": "go",
+  "kind": "ffi",
+  "crate_name": "combo-failover",
+  "exports": [
+    {
+      "name": "FailFindComboJSON",
+      "file": "internal/server/failover_record_export.go",
+      "line": 74,
+      "params": [
+        {
+          "name": "state",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string)",
+      "prototype": "func FailFindComboJSON(state string) string"
+    },
+    {
+      "name": "FailSelectJSON",
+      "file": "internal/server/failover_record_export.go",
+      "line": 119,
+      "params": [
+        {
+          "name": "state",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string)",
+      "prototype": "func FailSelectJSON(state string) string"
+    },
+    {
+      "name": "FailRetryJSON",
+      "file": "internal/server/failover_record_export.go",
+      "line": 147,
+      "params": [
+        {
+          "name": "state",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string)",
+      "prototype": "func FailRetryJSON(state string) string"
+    },
+    {
+      "name": "FailTransientJSON",
+      "file": "internal/server/failover_record_export.go",
+      "line": 192,
+      "params": [
+        {
+          "name": "state",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string)",
+      "prototype": "func FailTransientJSON(state string) string"
+    },
+    {
+      "name": "FailCapabilityJSON",
+      "file": "internal/server/failover_record_export.go",
+      "line": 251,
+      "params": [
+        {
+          "name": "state",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string)",
+      "prototype": "func FailCapabilityJSON(state string) string"
+    },
+    {
+      "name": "FailCooldownJSON",
+      "file": "internal/server/failover_record_export.go",
+      "line": 281,
+      "params": [
+        {
+          "name": "state",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string)",
+      "prototype": "func FailCooldownJSON(state string) string"
+    },
+    {
+      "name": "FailEnvelopeJSON",
+      "file": "internal/server/failover_record_export.go",
+      "line": 310,
+      "params": [
+        {
+          "name": "state",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string)",
+      "prototype": "func FailEnvelopeJSON(state string) string"
+    },
+    {
+      "name": "FailPeekJSON",
+      "file": "internal/server/failover_record_export.go",
+      "line": 340,
+      "params": [
+        {
+          "name": "state",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string)",
+      "prototype": "func FailPeekJSON(state string) string"
+    },
+    {
+      "name": "FailAllowedJSON",
+      "file": "internal/server/failover_record_export.go",
+      "line": 358,
+      "params": [
+        {
+          "name": "state",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string)",
+      "prototype": "func FailAllowedJSON(state string) string"
+    },
+    {
+      "name": "FailMaxAttemptsJSON",
+      "file": "internal/server/failover_record_export.go",
+      "line": 376,
+      "params": [
+        {
+          "name": "state",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "(string)",
+      "prototype": "func FailMaxAttemptsJSON(state string) string"
+    }
+  ],
+  "classes": [],
+  "js_only": [
+    {
+      "name": "New",
+      "file": "internal/server/server.go",
+      "line": 118,
+      "reason": "uses the type `Options`, which is not a struct of plain fields declared in this file"
+    },
+    {
+      "name": "DetectHarness",
+      "file": "internal/server/server.go",
+      "line": 358,
+      "reason": "takes or returns a pointer (`*http.Request`)"
+    }
+  ]
+}
