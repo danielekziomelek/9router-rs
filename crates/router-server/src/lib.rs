@@ -238,7 +238,6 @@ fn routes(cfg: &mut web::ServiceConfig) {
     // (2MiB) plus multipart overhead for the 2MiB logo cap;
     // actix's own default is 256KiB.
     cfg.app_data(web::PayloadConfig::new(2 * 1024 * 1024 + 256 * 1024));
-    route!(cfg, "/healthz", get healthz);
     route!(cfg, "/api/providers", get providers);
     // 9router-go healthH: GET + OPTIONS preflight only.
     for path in ["/health", "/health/", "/api/health", "/api/health/"] {
@@ -450,17 +449,6 @@ async fn trace(
         "request"
     );
     Ok(response)
-}
-
-/// Own liveness route (neither 9router-go nor bansos): name +
-/// version for device probes and lifecycle checks. The public
-/// contract route is `/health` (9router-go shape, below).
-async fn healthz() -> Json<Value> {
-    Json(json!({
-        "status": "ok",
-        "name": "9router-rs",
-        "version": env!("CARGO_PKG_VERSION"),
-    }))
 }
 
 async fn require_login() -> Json<Value> {
@@ -2963,7 +2951,6 @@ async fn forward_chat(
     let client = dashboard::detect_harness(
         caller_headers
             .get("x-9router-client")
-            .or_else(|| caller_headers.get("x-bansos-client"))
             .and_then(|v| v.to_str().ok()),
         caller_headers
             .get(header::USER_AGENT)
@@ -3129,7 +3116,6 @@ async fn forward_chat_inner(
     let allowed = failover::failover_allowed(
         caller_headers
             .get("x-9router-no-failover")
-            .or_else(|| caller_headers.get("x-bansos-no-failover"))
             .and_then(|v| v.to_str().ok()),
         security,
     );
@@ -4414,12 +4400,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn healthz_is_ok() {
-        let (status, _) = call(&Config::default(), "GET", "/healthz", None).await;
-        assert_eq!(status, StatusCode::OK);
-    }
-
-    #[tokio::test]
     async fn providers_expose_stored_config_without_key() {
         let mut config = Config::default();
         let (stored, invalid) = router_core::config_store::load_from_bytes(Some(
@@ -4457,6 +4437,10 @@ mod tests {
         assert!(text.contains(r#""stall""#), "{text}");
         let (status, _) = call(&config, "OPTIONS", "/health", None).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
+        // /healthz dropped 2026-12-22 (neither 9router-go nor
+        // bansos; Jayden: drop everything not reliable to 9router).
+        let (status, _) = call(&config, "GET", "/healthz", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
         let (status, _) = call(&config, "POST", "/health", None).await;
         assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
         // Removed with the actix migration (dashboard uses

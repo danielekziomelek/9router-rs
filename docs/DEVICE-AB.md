@@ -84,7 +84,7 @@ chmod +x 9router-rs-bin; and ./9router-rs-bin doctor
 9router-rs stop
 cp 9router-rs-bin $PREFIX/bin/9router-rs
 env ROUTER_PORT=20129 9router-rs start --bg
-curl -s localhost:20129/healthz; echo
+curl -s localhost:20129/health; echo
 ```
 
 Keep the previous known-good binary for rollback. Provenance:

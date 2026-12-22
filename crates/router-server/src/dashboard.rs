@@ -169,8 +169,7 @@ fn go_lower(text: &str) -> String {
 }
 
 /// `DetectHarness`: names the calling client for activity from
-/// the `x-9router-client` claim (legacy `x-bansos-client`
-/// accepted), else the user agent.
+/// the `x-9router-client` claim, else the user agent.
 #[must_use]
 pub fn detect_harness(claimed: Option<&str>, user_agent: Option<&str>) -> String {
     let claimed = go_lower(claimed.unwrap_or_default().trim());
@@ -181,7 +180,7 @@ pub fn detect_harness(claimed: Option<&str>, user_agent: Option<&str>) -> String
     let has = |needle: &str| ua.contains(needle);
     if has("oh-my-pi") || has("omp/") || has("omp ") || ua == "omp" {
         "omp"
-    } else if ua.starts_with("pi/") || has("pi/") || has("pi-coding-agent") || has("pi-bansos") {
+    } else if ua.starts_with("pi/") || has("pi/") || has("pi-coding-agent") {
         "pi"
     } else if has("claude-code") || has("claude_code") || has("claude-cli") || has("anthropic") {
         "claude-code"

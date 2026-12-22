@@ -27,7 +27,9 @@
   Bansos audit: a Kilo error no longer points at
   `~/.bansos/config.json`, dead bansos state-dir helpers are
   gone, and retry/client/failover headers use `x-9router-*`
-  names (legacy `x-bansos-*` inbound spellings still accepted).
+  names; legacy `x-bansos-*` inbound spellings and the own
+  `/healthz` route are dropped (neither is in 9router-go;
+  probes use `/health`).
 - State now defaults to `~/.9router-rs` instead of a relative
   `./data`, so `start --bg` / `stop` / `status` agree on the pid
   file with no env setup. Before, `stop` without the

@@ -21,7 +21,7 @@ and links stay in the README; structure and config are our own.
   being asked.
 - **Verify locally before CI.** `cargo fmt --check`, clippy pedantic with
   `-D warnings`, `cargo test` (nextest where available), and run the
-  binary (`doctor`, `serve` + `/healthz`) before pushing. CI confirms; it
+  binary (`doctor`, `serve` + `/health`) before pushing. CI confirms; it
   does not debug.
 - **No CI cache storage, no per-commit builds.** Workflows are manual
   dispatch / tag only, failures report in the run summary, never as
