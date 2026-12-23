@@ -335,9 +335,16 @@ pub fn settings_write(raw: &Map<String, Value>, body: &str) -> WriteOutcome {
             entry.insert("enabled".to_string(), json!(enabled));
         }
         if let Some(level) = level.and_then(|v| v.as_str().map(str::to_string)) {
+            // Caveman wenyan levels pass through (T1a);
+            // every other plugin keeps lite/full/ultra.
             let level = match level.as_str() {
                 "minimal" | "lite" => "lite",
                 "aggressive" | "ultra" => "ultra",
+                "wenyan-lite" | "wenyan" | "wenyan-full" | "wenyan-ultra"
+                    if plugin == "caveman" =>
+                {
+                    level.as_str()
+                }
                 _ => "full",
             };
             entry.insert("level".to_string(), json!(level));

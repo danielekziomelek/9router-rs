@@ -37,6 +37,9 @@ futures-core = "0.3.34"
 # bundled SQLite so Termux needs no system library; the Android
 # build-time PATH shim is documented in docs/PORTING.md.
 rusqlite = { version = "0.44.0", features = ["bundled"] }
+# T1a tokensaver (2026-12-23, latest on crates.io): Go RE2
+# pattern parity for caveman filler/bypass matchers.
+regex = "1.13.2"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order", "raw_value"] }
 thiserror = "2.0.21"

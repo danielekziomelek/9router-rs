@@ -28,6 +28,21 @@
   hy4-flash-free vision on. Real cache predated the unit
   (modalities 0 limits 0, fresh) — live synced
   modalities populate on next sync, not yet claimed.
+- Token saver style prompts (unit T1a): the Caveman,
+  Ponytail and ADHD dashboard toggles now actually inject
+  their system prompts (lite/full/ultra, caveman wenyan and
+  Indonesian variants included), in that order, once per
+  request, with per-key/per-model caveman scopes, the
+  auto-clarity bypass for security/destructive/detail
+  requests, optional caveman input-prompt compression
+  (English + Indonesian filler, preserve keywords), and the
+  `X-9Router-Token-Saver: off` per-request opt-out.
+  `POST /api/tokensaver/caveman/test` powers the dashboard
+  preview/test (sample text is never logged). RTK
+  compression is the next unit (T1b); until it lands, its
+  dashboard test/filter endpoints answer an explicit
+  dashboard-gated 501 naming RTK/T1b instead of 404. Caveman wenyan levels now persist
+  instead of silently reverting to full.
 
 - Dashboard login + bind revisit (unit 1a-iii): a fresh
   install gets a loopback-only setup wizard (set a

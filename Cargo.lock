@@ -1317,6 +1317,7 @@ dependencies = [
  "actix-web",
  "argon2",
  "futures-core",
+ "regex",
  "router-core",
  "router-providers",
  "router-translator",

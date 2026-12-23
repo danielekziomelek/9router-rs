@@ -34,6 +34,7 @@ pub mod dashboard_writes;
 pub mod failover;
 pub mod health;
 pub mod keys;
+pub mod tokensaver;
 pub mod web_ui;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -345,6 +346,15 @@ fn route_table(cfg: &mut web::ServiceConfig) {
     route!(cfg, "/api/combos/{id}/smart/preview", post api_combo_preview);
     route!(cfg, "/api/combos/{id}/smart/load", post api_combo_load);
     route!(cfg, "/api/playground/chat", post api_playground_chat);
+    // T1a tokensaver: caveman test/preview; RTK test/filters
+    // are explicit 501 named gaps until the T1b engine lands
+    // (dashboard-gated like caveman/test, never bare 404).
+    route!(cfg, "/api/tokensaver/caveman/test", post api_caveman_test);
+    route!(cfg, "/api/tokensaver/caveman/test/", post api_caveman_test);
+    route!(cfg, "/api/tokensaver/rtk/test", post api_rtk_test);
+    route!(cfg, "/api/tokensaver/rtk/test/", post api_rtk_test);
+    route!(cfg, "/api/tokensaver/rtk/filters", get api_rtk_filters);
+    route!(cfg, "/api/tokensaver/rtk/filters/", get api_rtk_filters);
     route!(cfg, "/api/system/restart", post api_system_restart);
     route!(cfg, "/api/provider-nodes", get api_provider_nodes, post api_gap_custom);
     route!(cfg, "/api/provider-nodes/", get api_provider_nodes);
@@ -2214,6 +2224,34 @@ async fn api_combo_reconcile(State(state): State, uri: Uri) -> Response {
             &candidate_ids(&state),
         ),
     )
+}
+
+/// `POST /api/tokensaver/caveman/test` (T1a): dashboard-gated
+/// like every `/api/*` route (session once login is on, CSRF
+/// on mutation); the sample text is answered, never logged.
+async fn api_caveman_test(body: String) -> Response {
+    let (status, value) = tokensaver::caveman_test(&body);
+    reply_response(
+        status,
+        Some("application/json"),
+        value.to_string().into_bytes(),
+    )
+}
+
+/// `POST /api/tokensaver/rtk/test` (T1a gap): dashboard-gated
+/// like caveman/test (session once login is on, CSRF on
+/// mutation, client key never grants); the payload rides the
+/// route table cap via the `String` extractor and is dropped
+/// unread — never logged, persisted or echoed. Explicit 501
+/// in Go's error envelope until the T1b RTK engine lands.
+async fn api_rtk_test(_body: String) -> Response {
+    envelope_error_response(501, tokensaver::RTK_GAP)
+}
+
+/// `GET /api/tokensaver/rtk/filters` (T1a gap): same named
+/// 501 as `rtk/test`, dashboard-gated, until T1b.
+async fn api_rtk_filters() -> Response {
+    envelope_error_response(501, tokensaver::RTK_GAP)
 }
 
 /// Playground: validate + rebuild, then forward through the
@@ -4623,7 +4661,7 @@ async fn forward_chat(
             upstream: source_of(&requested),
         })
     });
-    let result = forward_chat_inner(state, caller_headers, parsed).await;
+    let result = forward_chat_inner(state, caller_headers, parsed, identity).await;
     let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
     if let Ok(mut store) = state.activity.lock() {
         store.end_request(flight);
@@ -5375,6 +5413,7 @@ async fn forward_chat_inner(
     state: &std::sync::Arc<AppState>,
     caller_headers: &CallerHeaders,
     parsed: &router_translator::value::Value,
+    identity: Option<&keys::AuthIdentity>,
 ) -> Result<UpstreamReply, ForwardError> {
     let requested = parsed
         .get("model")
@@ -5388,6 +5427,54 @@ async fn forward_chat_inner(
     })
     .cloned();
     let mut body = parsed.clone();
+    // T1a style savers (Go applyTokenSavers persona order),
+    // once per request before combo custom-prompt prefixing;
+    // the X-9Router-Token-Saver opt-out header skips them.
+    let bypass = caller_headers
+        .get("x-9router-token-saver")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(tokensaver::token_saver_bypass_value);
+    if !bypass {
+        let stored = stored_snapshot(state);
+        let raw = raw_config_map(&stored);
+        let scopes = tokensaver::resolve_caveman_scopes(raw.get("cavemanScopes"));
+        let (caveman_enabled, caveman_level) = tokensaver::caveman_scoped(
+            &scopes,
+            stored.plugins.caveman.enabled,
+            &stored.plugins.caveman.level,
+            identity.map_or("", |identity| identity.id.as_str()),
+            &requested,
+        );
+        let raw_str = |key: &str| {
+            raw.get(key)
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+        };
+        let cfg = tokensaver::StyleSavers {
+            caveman_enabled,
+            caveman_level,
+            caveman_language: raw_str("cavemanLanguage").unwrap_or_else(|| "en".to_string()),
+            caveman_auto_clarity: raw
+                .get("cavemanAutoClarity")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            caveman_input_mode: raw
+                .get("cavemanInputMode")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            caveman_preserve_keywords: raw_str("cavemanPreserveKeywords").unwrap_or_default(),
+            ponytail_enabled: stored.plugins.ponytail.enabled,
+            ponytail_level: stored.plugins.ponytail.level.clone(),
+            adhd_enabled: stored.plugins.adhd.enabled,
+            adhd_level: stored.plugins.adhd.level.clone(),
+        };
+        // This lane's bodies are chat-shaped by here (Anthropic
+        // and Responses lowered upstream), so the chat injector
+        // is the live one; the Claude-slot injector is recorded
+        // for the native shape.
+        body = tokensaver::apply_style_savers(&body, &cfg, false);
+    }
     let Some(combo) = &combo else {
         return attempt_driver(
             state,
@@ -8100,6 +8187,199 @@ mod tests {
         assert!(raw.contains("SameSite=Lax"), "{raw}");
         assert!(raw.contains("Path=/"), "{raw}");
         raw.split(';').next().expect("pair").to_string()
+    }
+
+    /// T1a gate-blocker fix: RTK test/filters are explicit
+    /// dashboard-gated 501 named gaps (Go error envelope,
+    /// message naming RTK/T1b), never bare 404 or fake
+    /// success. Auth-off and session-authorized callers get
+    /// the 501; login-on without a session (client key
+    /// included) is gated like caveman/test; cross-origin
+    /// POST is CSRF-refused; wrong methods are the router's
+    /// 405; the sample is never echoed (the handler drops
+    /// the capped payload unread and the trace log carries
+    /// method/path/status only).
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // gate fixture table
+    async fn rtk_gap_routes_dashboard_gated_501() {
+        let lo = "127.0.0.1:12345";
+        let parse = |text: &str| serde_json::from_str::<Value>(text).expect("json");
+        let sample = r#"{"text":"RTK-SAMPLE-MARKER-7f3a"}"#;
+        let assert_gap = |status: StatusCode, text: &str| {
+            assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{text}");
+            let view = parse(text);
+            assert_eq!(view["error"]["message"], json!(tokensaver::RTK_GAP));
+            assert_eq!(view["error"]["type"], json!("invalid_request_error"));
+            assert_eq!(view["error"]["code"], json!("not_implemented"));
+            assert!(!text.contains("RTK-SAMPLE-MARKER"), "{text}");
+        };
+
+        // Login off (explicit skip): both routes 501, slash
+        // spellings included; caveman/test still answers.
+        let dir = std::env::temp_dir().join(format!(
+            "rtk-gap-off-test-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let config = Config {
+            data_dir: dir.clone(),
+            ..Config::default()
+        };
+        let state = build_state(&config);
+        let (status, text, _) = call_state(
+            &state,
+            "POST",
+            "/api/setup",
+            Some(r#"{"skipPassword":true}"#),
+            None,
+            &[],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        for (method, uri, body) in [
+            ("POST", "/api/tokensaver/rtk/test", Some(sample)),
+            ("POST", "/api/tokensaver/rtk/test/", Some(sample)),
+            ("GET", "/api/tokensaver/rtk/filters", None),
+            ("GET", "/api/tokensaver/rtk/filters/", None),
+        ] {
+            let (status, text, _) = call_state(&state, method, uri, body, None, &[], lo).await;
+            assert_gap(status, &text);
+        }
+        let (status, text, _) = call_state(
+            &state,
+            "POST",
+            "/api/tokensaver/caveman/test",
+            Some(r#"{"text":"","mode":"preview"}"#),
+            None,
+            &[],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        // Wrong methods: router 405, not the 501 gap.
+        for (method, uri, body) in [
+            ("GET", "/api/tokensaver/rtk/test", None),
+            ("POST", "/api/tokensaver/rtk/filters", Some("{}")),
+            ("DELETE", "/api/tokensaver/rtk/filters", None),
+        ] {
+            let (status, text, _) = call_state(&state, method, uri, body, None, &[], lo).await;
+            assert_eq!(
+                status,
+                StatusCode::METHOD_NOT_ALLOWED,
+                "{method} {uri}: {text}"
+            );
+            assert!(!text.contains("RTK-SAMPLE-MARKER"), "{text}");
+        }
+        // Payload cap (route-table 2MiB + 256KiB): oversized
+        // sample is refused before the handler, never echoed.
+        let oversized = "x".repeat(2 * 1024 * 1024 + 512 * 1024);
+        let (status, text, _) = call_state(
+            &state,
+            "POST",
+            "/api/tokensaver/rtk/test",
+            Some(&oversized),
+            None,
+            &[],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Login on: no session and client-key callers gated
+        // (401 like caveman/test), cross-origin POST CSRF
+        // 403, session caller reaches the 501.
+        let dir = std::env::temp_dir().join(format!(
+            "rtk-gap-on-test-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let config = Config {
+            data_dir: dir.clone(),
+            ..Config::default()
+        };
+        let state = build_state(&config);
+        let (status, text, set_cookie) = call_state(
+            &state,
+            "POST",
+            "/api/setup",
+            Some(r#"{"password":"wizard-password-1"}"#),
+            None,
+            &[],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let session = cookie_pair(&set_cookie);
+        for (method, uri, body) in [
+            ("POST", "/api/tokensaver/rtk/test", Some(sample)),
+            ("GET", "/api/tokensaver/rtk/filters", None),
+            ("POST", "/api/tokensaver/caveman/test", Some(sample)),
+        ] {
+            let (status, text, _) = call_state(&state, method, uri, body, None, &[], lo).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}: {text}");
+            assert!(!text.contains("RTK-SAMPLE-MARKER"), "{text}");
+        }
+        // Client API key never grants the dashboard routes.
+        let (status, text, _) = call_state(
+            &state,
+            "POST",
+            "/api/keys",
+            Some(r#"{"name":"rtk-gap"}"#),
+            Some(&session),
+            &[],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let secret = parse(&text)["key"].as_str().expect("secret").to_string();
+        let bearer = format!("Bearer {secret}");
+        for (method, uri, body) in [
+            ("POST", "/api/tokensaver/rtk/test", Some(sample)),
+            ("GET", "/api/tokensaver/rtk/filters", None),
+        ] {
+            let (status, text, _) = call_state(
+                &state,
+                method,
+                uri,
+                body,
+                None,
+                &[("authorization", &bearer)],
+                lo,
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}: {text}");
+            assert!(!text.contains("RTK-SAMPLE-MARKER"), "{text}");
+            assert!(!text.contains(&secret), "{text}");
+        }
+        // CSRF: cross-origin POST refused even with session.
+        let (status, text, _) = call_state(
+            &state,
+            "POST",
+            "/api/tokensaver/rtk/test",
+            Some(sample),
+            Some(&session),
+            &[("origin", "http://evil.example")],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
+        assert!(!text.contains("RTK-SAMPLE-MARKER"), "{text}");
+        // Session-authorized: both routes the named 501.
+        for (method, uri, body) in [
+            ("POST", "/api/tokensaver/rtk/test", Some(sample)),
+            ("GET", "/api/tokensaver/rtk/filters", None),
+        ] {
+            let (status, text, _) =
+                call_state(&state, method, uri, body, Some(&session), &[], lo).await;
+            assert_gap(status, &text);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 1a-iii gate enumeration: fresh wizard state, setup,

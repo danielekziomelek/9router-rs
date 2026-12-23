@@ -780,8 +780,18 @@ pub fn normalize_plugins(raw: Option<&Json>) -> PluginsConfig {
         let enabled = entry
             .and_then(|value| value.get_field_folded("enabled"))
             .is_some_and(|value| *value == Json::Bool(true));
+        // Caveman also carries the wenyan levels the dashboard
+        // offers (T1a); dropping them silently rewrote the
+        // operator's pick to full.
         let level = match entry.and_then(|value| value.get_field_folded("level")) {
-            Some(Json::String(level)) if matches!(level.as_str(), "lite" | "full" | "ultra") => {
+            Some(Json::String(level))
+                if matches!(level.as_str(), "lite" | "full" | "ultra")
+                    || (key == "caveman"
+                        && matches!(
+                            level.as_str(),
+                            "wenyan-lite" | "wenyan" | "wenyan-full" | "wenyan-ultra"
+                        )) =>
+            {
                 level.clone()
             }
             _ => "full".to_string(),
@@ -917,6 +927,12 @@ fn apply_flat_plugins(object: &Json, plugins: &mut PluginsConfig) {
                 (true, "standard") => "full".to_string(),
                 (true, "aggressive") => "ultra".to_string(),
                 (_, "lite" | "full" | "ultra") => level.clone(),
+                // Caveman wenyan levels (T1a dashboard parity).
+                (false, "wenyan-lite" | "wenyan" | "wenyan-full" | "wenyan-ultra")
+                    if level_key == "cavemanLevel" =>
+                {
+                    level.clone()
+                }
                 _ => plugin.level.clone(),
             };
         }
@@ -2053,5 +2069,18 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn caveman_wenyan_level_survives_flat_and_nested() {
+        // T1a: dashboard wenyan levels must not normalize to full.
+        let (flat, _) = load_from_bytes(Some(
+            br#"{"cavemanEnabled":true,"cavemanLevel":"wenyan-ultra","ponytailLevel":"wenyan"}"#,
+        ));
+        assert_eq!(flat.plugins.caveman.level, "wenyan-ultra");
+        assert_eq!(flat.plugins.ponytail.level, "full");
+        let (nested, _) = load_from_bytes(Some(
+            br#"{"plugins":{"caveman":{"enabled":true,"level":"wenyan-lite"}}}"#,
+        ));
+        assert_eq!(nested.plugins.caveman.level, "wenyan-lite");
     }
 }
