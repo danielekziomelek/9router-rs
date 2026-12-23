@@ -4,6 +4,10 @@
 
 ### Fixed
 
+- Responses stream `output_index` matches Go/JS reuse
+  (message choice index, tool tool-call index, both commonly
+  0); terminal output still keeps every item in order.
+  Blank-name history calls drop per item with no empty turn.
 - Responses stream: Markdown openers split across chunks emit
   in one piece (hold-back), tool items announce only once id
   and name are both known, and unparseable tool arguments

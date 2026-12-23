@@ -1932,6 +1932,30 @@ mod tests {
     }
 
     #[test]
+    fn blank_name_history_drops_per_item_no_empty_turn() {
+        // Pax acceptance / decolua #444 @44e0aa4: a blank-name
+        // history call drops per item; sibling calls and turns
+        // survive, and no empty tool_calls assistant turn is
+        // flushed (Go/JS create the turn before the blank
+        // check — that quirk is deliberately not copied).
+        let body = parse(
+            r#"{"model":"m","input":[{"role":"user","content":"hi"},{"type":"function_call","call_id":"c1","name":"alpha","arguments":"{}"},{"type":"function_call","call_id":"c2","name":"  ","arguments":"{}"},{"type":"function_call","call_id":"c3","name":"beta","arguments":"{}"},{"type":"function_call_output","call_id":"c1","output":"x"}]}"#,
+        );
+        let out = parse_responses_turn(&body).to_json_string();
+        assert!(out.contains(r#""name":"alpha""#), "{out}");
+        assert!(out.contains(r#""name":"beta""#), "{out}");
+        assert!(!out.contains("c2"), "{out}");
+        // Blank-only history: no assistant turn at all.
+        let body = parse(
+            r#"{"model":"m","input":[{"role":"user","content":"hi"},{"type":"function_call","call_id":"c9","name":"","arguments":"{}"}]}"#,
+        );
+        let out = parse_responses_turn(&body).to_json_string();
+        assert!(!out.contains("toolCalls"), "{out}");
+        assert!(!out.contains("c9"), "{out}");
+        assert!(out.contains(r#""content":"hi""#), "{out}");
+    }
+
+    #[test]
     fn reasoning_extraction() {
         let message = parse(r#"{"reasoning":"thinking...\n\nThe answer is 42"}"#);
         assert_eq!(extract_reasoning_text(&message), "42");

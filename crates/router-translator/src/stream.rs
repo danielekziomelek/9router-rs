@@ -1053,7 +1053,14 @@ pub struct ResponsesEncoder {
     finished: bool,
     response_id: String,
     created_at: i64,
-    next_index: i64,
+    /// Go/JS index reuse: message and reasoning items carry
+    /// the choice index, tool items the tool-call index —
+    /// both are commonly 0 (Jayden parity decision
+    /// 2026-12-23, decolua openai-responses.js idx/tcIdx).
+    /// Terminal `response.output` still keeps every item in
+    /// emission order (Pax acceptance: no index-keyed
+    /// overwrite dropping the message).
+    choice_index: i64,
     message: Option<RespTextItem>,
     reasoning: Option<RespTextItem>,
     /// Go `ReasoningBuf`: every reasoning delta ever emitted,
@@ -1090,7 +1097,7 @@ impl ResponsesEncoder {
             finished: false,
             response_id: format!("resp_{}{}", now_base36(), base36_of(seq)),
             created_at: now_milli() / 1000,
-            next_index: 0,
+            choice_index: 0,
             message: None,
             reasoning: None,
             reasoning_buf: String::new(),
@@ -1232,6 +1239,9 @@ impl ResponsesEncoder {
         {
             self.response_id = format!("resp_{id}");
         }
+        if is_num(&get(&choice, "index")) {
+            self.choice_index = int_num(&get(&choice, "index"));
+        }
         let mut out = self.open();
         let delta = choice_delta(&choice);
         if let Some(s) = as_str(&get(&choice, "finish_reason"))
@@ -1310,8 +1320,7 @@ impl ResponsesEncoder {
                         && !call.call_id.is_empty()
                 });
                 if announce {
-                    let output_index = self.next_index;
-                    self.next_index += 1;
+                    let output_index = index;
                     let custom = self
                         .calls
                         .get(&index)
@@ -1468,8 +1477,7 @@ impl ResponsesEncoder {
             if !call.bridged {
                 continue;
             }
-            let output_index = self.next_index;
-            self.next_index += 1;
+            let output_index = *index;
             let custom = self
                 .calls
                 .get(index)
@@ -1665,13 +1673,12 @@ impl ResponsesEncoder {
         }
         let item = RespTextItem {
             id: format!("rs_{}", base36_rand(10)),
-            output_index: self.next_index,
+            output_index: self.choice_index,
             // Orphan </think> text buffered before the item
             // opened is part of Go's ReasoningBuf at close.
             text: self.reasoning_buf.clone(),
             closed: false,
         };
-        self.next_index += 1;
         let out = vec![
             self.frame(
                 "response.output_item.added",
@@ -1790,20 +1797,19 @@ impl ResponsesEncoder {
     /// (close flush routes here so held bytes cannot re-hold).
     fn emit_text_verbatim(&mut self, text: &str) -> Vec<String> {
         let mut out = Vec::new();
-        if self.message.as_ref().is_some_and(|m| m.closed) {
-            if text.is_empty() {
-                return out;
-            }
-            self.message = None;
+        if self.message.as_ref().is_some_and(|m| m.closed) && text.is_empty() {
+            return out;
         }
+        // Text after a tool call reuses the closed message
+        // item/index (Go MsgItemAdded[idx] stays set; no fresh
+        // item, no second done) — parity decision 2026-12-23.
         if self.message.is_none() {
             let item = RespTextItem {
                 id: format!("msg_{}", base36_rand(10)),
-                output_index: self.next_index,
+                output_index: self.choice_index,
                 text: String::new(),
                 closed: false,
             };
-            self.next_index += 1;
             out.push(self.frame(
                 "response.output_item.added",
                 &obj(vec![
@@ -3207,6 +3213,77 @@ mod tests {
             r#"{"tool_calls":[{"index":0,"id":"call_4","function":{"name":"alpha","arguments":"123"}}]}"#,
         ]);
         assert!(joined.contains("response.completed"), "{joined}");
+    }
+
+    #[test]
+    fn responses_output_index_reuse_keeps_terminal_items() {
+        // Jayden parity decision 2026-12-23 ("Parity: revert
+        // reuse, keep fail-closed"): message carries the choice
+        // index, tool the tool-call index — both 0 here (Go
+        // responses_message/toolcall @82f140b; decolua
+        // openai-responses.js idx/tcIdx @44e0aa4). Pax
+        // acceptance: terminal response.output keeps BOTH
+        // items in order, no index-keyed overwrite.
+        let mut enc = ResponsesEncoder::new("m", None);
+        let mut frames = enc.push(&chunk(r#"{"content":"answer"}"#, "null"));
+        frames.extend(enc.push(&chunk(
+            r#"{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"alpha","arguments":"{}"}}]}"#,
+            "null",
+        )));
+        frames.extend(enc.finish());
+        let joined = frames.concat();
+        // Message added/delta/done and tool added/delta/done
+        // all carry output_index 0; none carries 1.
+        assert!(
+            joined.matches(r#""output_index":0"#).count() >= 6,
+            "{joined}"
+        );
+        assert!(!joined.contains(r#""output_index":1"#), "{joined}");
+        // Terminal output: message first, function_call second.
+        let terminal = joined
+            .split("response.completed")
+            .last()
+            .expect("terminal frame");
+        let msg_at = terminal.find(r#""type":"message""#).expect("message kept");
+        let tool_at = terminal
+            .find(r#""type":"function_call""#)
+            .expect("tool kept");
+        assert!(msg_at < tool_at, "{terminal}");
+        assert!(terminal.contains(r#""text":"answer""#), "{terminal}");
+        // Reasoning also reuses the choice index, and text
+        // after a tool call reuses the closed message item
+        // (no fresh item, no second message done).
+        let mut enc = ResponsesEncoder::new("m", None);
+        let mut frames = enc.push(&chunk(
+            r#"{"reasoning_content":"think","content":"before"}"#,
+            "null",
+        ));
+        frames.extend(enc.push(&chunk(
+            r#"{"tool_calls":[{"index":0,"id":"call_2","function":{"name":"alpha","arguments":"{}"}}]}"#,
+            "null",
+        )));
+        frames.extend(enc.push(&chunk(r#"{"content":"after"}"#, "null")));
+        frames.extend(enc.finish());
+        let joined = frames.concat();
+        assert!(!joined.contains(r#""output_index":1"#), "{joined}");
+        assert_eq!(
+            joined
+                .matches(r#""type":"response.output_text.done""#)
+                .count(),
+            1,
+            "{joined}"
+        );
+        assert!(joined.contains(r#""delta":"after""#), "{joined}");
+        let terminal = joined
+            .split("response.completed")
+            .last()
+            .expect("terminal frame");
+        for kind in ["reasoning", "message", "function_call"] {
+            assert!(
+                terminal.contains(&format!(r#""type":"{kind}""#)),
+                "{kind} kept: {terminal}"
+            );
+        }
     }
 
     #[test]
