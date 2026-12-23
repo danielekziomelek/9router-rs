@@ -1361,8 +1361,14 @@ const CANONICAL_KEYS: &[&str] = &[
 
 /// Legacy-import state for `doctor`: whether the one-way
 /// import already ran (marker present) and how many numbered
-/// backups sit in the data dir. Backups are never overwritten
-/// or pruned by the importer; the count only grows.
+/// backups sit in the data dir. Retention bound (Pax
+/// critique): at most [`LEGACY_BACKUP_RETENTION`] backups are
+/// kept — they are credential-bearing, stale secrets must not
+/// accumulate; older ones are pruned after a successful
+/// import, newest kept.
+/// Max legacy-import backups retained (newest kept).
+pub const LEGACY_BACKUP_RETENTION: usize = 3;
+
 #[must_use]
 pub fn legacy_import_state(data_dir: &Path) -> (bool, usize) {
     let migrated = data_dir.join(".bansos-imported").exists();
@@ -1455,6 +1461,34 @@ pub fn import_legacy_bansos_config(data_dir: &Path, home: Option<&Path>) -> Vec<
             legacy.display(),
             canonical.display()
         ));
+        // Retention: prune oldest beyond bound (numbered
+        // suffix order; unsuffixed is oldest).
+        let mut backups: Vec<(u64, std::path::PathBuf)> = std::fs::read_dir(data_dir)
+            .map_or_default(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter_map(|entry| {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        let rest = name.strip_prefix("config.json.bansos-backup")?;
+                        let order = if rest.is_empty() {
+                            1
+                        } else {
+                            rest.strip_prefix('.')?.parse::<u64>().ok()?
+                        };
+                        Some((order, entry.path()))
+                    })
+                    .collect()
+            });
+        backups.sort();
+        while backups.len() > LEGACY_BACKUP_RETENTION {
+            let (_, oldest) = backups.remove(0);
+            if std::fs::remove_file(&oldest).is_ok() {
+                logs.push(format!(
+                    "pruned legacy backup {} (retention {LEGACY_BACKUP_RETENTION})",
+                    oldest.display()
+                ));
+            }
+        }
     }
     logs
 }

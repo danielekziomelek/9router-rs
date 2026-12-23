@@ -3184,11 +3184,27 @@ async fn forward_chat_inner(
             })
             .unwrap_or(1);
         if !failover::strategy_honoured(&strategy) {
-            tracing::warn!(
-                combo = %combo.name,
-                strategy = %strategy,
-                "combo strategy stored but not honoured yet; executing stored order"
-            );
+            // Warn once per combo+strategy per process (Pax
+            // critique): per-request warnings flood logs on
+            // every chat. Count repeats; first warning names
+            // strategy + fallback taken (stored order).
+            static WARNED: Mutex<Option<BTreeMap<(String, String), u64>>> = Mutex::new(None);
+            let (first, count) = WARNED.lock().map_or((true, 1), |mut guard| {
+                let map = guard.get_or_insert_with(BTreeMap::new);
+                let entry = map
+                    .entry((combo.name.clone(), strategy.clone()))
+                    .or_insert(0);
+                *entry += 1;
+                (*entry == 1, *entry)
+            });
+            if first {
+                tracing::warn!(
+                    combo = %combo.name,
+                    strategy = %strategy,
+                    count,
+                    "combo strategy stored but not honoured yet; fallback: executing stored order (warned once per combo+strategy)"
+                );
+            }
         }
         queue = failover::order_queue(
             queue,

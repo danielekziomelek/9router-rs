@@ -36,7 +36,9 @@
   resurrects from legacy, and `doctor` reports migrated
   state + backup count. Combo strategies that are stored
   but not honoured yet (fusion/smart/…) now log a warning
-  per request instead of silently executing stored order.
+  once per combo+strategy (with fallback named) instead of
+  silently executing stored order. Legacy-import backups are
+  retention-bounded to the 3 newest.
 
 
 - Kilo non-stream SSE fold keeps tool calls verbatim;
