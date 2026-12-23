@@ -7723,6 +7723,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn caveman_levels_round_trip_put_restart() {
+        // Device nit c8aabd9: PUT cavemanLevel=full after
+        // wenyan-ultra, restart read wenyan-ultra back. Every
+        // level must survive PUT -> persist -> reload (the
+        // restart read), with inputMode flipping alongside.
+        let dir = std::env::temp_dir().join(format!("caveman-level-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let seed = br#"{"cavemanEnabled":true,"cavemanLevel":"wenyan-ultra"}"#;
+        std::fs::write(dir.join("config.json"), seed).expect("seed writes");
+        let (stored, invalid) = router_core::config_store::load_from_bytes(Some(seed));
+        assert!(!invalid);
+        let config = Config {
+            data_dir: dir.clone(),
+            stored,
+            ..Config::default()
+        };
+        for (index, level) in [
+            "wenyan-ultra",
+            "full",
+            "lite",
+            "ultra",
+            "wenyan-lite",
+            "wenyan",
+            "wenyan-full",
+            "full",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let input_mode = index % 2 == 0;
+            let body = json!({
+                "cavemanEnabled": true,
+                "cavemanLevel": level,
+                "cavemanInputMode": input_mode,
+            })
+            .to_string();
+            let (status, _) = call(&config, "PUT", "/api/settings", Some(&body)).await;
+            assert_eq!(status, StatusCode::OK, "PUT {level}");
+            // Restart read: reload the persisted file fresh.
+            let persisted = std::fs::read(dir.join("config.json")).expect("persisted");
+            let (reloaded, invalid) = router_core::config_store::load_from_bytes(Some(&persisted));
+            assert!(!invalid, "reload {level}");
+            assert_eq!(reloaded.plugins.caveman.level, *level, "level {level}");
+            assert!(reloaded.plugins.caveman.enabled, "enabled {level}");
+            let restarted = Config {
+                data_dir: dir.clone(),
+                stored: reloaded,
+                ..Config::default()
+            };
+            let (status, text) = call(&restarted, "GET", "/api/settings", None).await;
+            assert_eq!(status, StatusCode::OK);
+            let view: Value = serde_json::from_str(&text).expect("settings json");
+            assert_eq!(view["cavemanLevel"], json!(level), "view {level}");
+            assert_eq!(
+                view["cavemanInputMode"],
+                json!(input_mode),
+                "inputMode {level}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     #[allow(clippy::too_many_lines)] // one boot-contract pass over every read
     async fn dashboard_api_reads() {
         async fn get(config: &Config, uri: &str) -> (StatusCode, Value) {

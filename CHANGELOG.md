@@ -4,6 +4,17 @@
 
 ### Fixed
 
+- Caveman level persistence: switching level (e.g.
+  `wenyan-ultra` back to `full`) now persists across
+  restart. The settings write landed in nested
+  `plugins` while the stale flat `cavemanLevel` from
+  the previous save stayed in raw config, and persist's
+  canonical-wins flat expansion shadowed the new level;
+  written toggle fields now drop their stale flat twins
+  (all plugin toggles, wholesale `plugins` updates too).
+  Fixture round-trips every caveman level
+  PUT → persist → reload with `cavemanInputMode`
+  flipping alongside.
 - Catalog cache-schema resync: installs whose
   models.dev cache predates modalities/limits (pricing
   rows only, empty `models`/`providers`) now heal on
@@ -76,9 +87,8 @@
   2026-12-23: defaults off, caveman/test compress
   16→8 tokens (50% saved), RTK 501×2, wenyan persists,
   caveman/bypass/input-mode chats 200, sample absent
-  from log. Known nit: switching level back to `full`
-  did not persist across restart (read back
-  `wenyan-ultra`) — under investigation.
+  from log. (The level-switch-back persistence nit
+  found in that batch is fixed above.)
 
 - Dashboard login + bind revisit (unit 1a-iii): a fresh
   install gets a loopback-only setup wizard (set a

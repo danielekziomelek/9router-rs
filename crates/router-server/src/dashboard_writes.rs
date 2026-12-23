@@ -321,6 +321,31 @@ pub fn settings_write(raw: &Map<String, Value>, body: &str) -> WriteOutcome {
         }
     }
     let mut next = raw.clone();
+    // A written toggle must not leave its stale flat key in
+    // raw: persist expands nested `plugins` to flat only
+    // when the flat key is absent (C1 canonical-wins), so a
+    // leftover flat `cavemanLevel=wenyan-ultra` shadowed a
+    // later PUT `full` and the restart read wenyan back
+    // (device nit c8aabd9). Drop the flat twin (any case,
+    // the loader folds) for each field actually written;
+    // untouched fields keep their flat value as effective.
+    let drop_flat = |next: &mut Map<String, Value>, key: &str| {
+        next.retain(|existing, _| !existing.eq_ignore_ascii_case(key));
+    };
+    // Same shadowing via a wholesale nested `plugins`
+    // update: fields it carries supersede their flat twins.
+    if let Some(plugins) = updates.get("plugins").and_then(Value::as_object) {
+        for (enabled_key, level_key, plugin) in PLUGIN_TOGGLES {
+            if let Some(entry) = plugins.get(plugin).and_then(Value::as_object) {
+                if entry.contains_key("enabled") {
+                    drop_flat(&mut next, enabled_key);
+                }
+                if entry.contains_key("level") {
+                    drop_flat(&mut next, level_key);
+                }
+            }
+        }
+    }
     // Plugin toggles land in raw `plugins` (the overlay
     // source), not as flat keys the view would shadow.
     for (enabled_key, level_key, plugin) in PLUGIN_TOGGLES {
@@ -328,6 +353,12 @@ pub fn settings_write(raw: &Map<String, Value>, body: &str) -> WriteOutcome {
         let level = updates.remove(level_key);
         if enabled.is_none() && level.is_none() {
             continue;
+        }
+        if enabled.as_ref().is_some_and(Value::is_boolean) {
+            drop_flat(&mut next, enabled_key);
+        }
+        if level.as_ref().is_some_and(Value::is_string) {
+            drop_flat(&mut next, level_key);
         }
         let plugins = raw_object_mut(&mut next, "plugins");
         let entry = raw_object_mut(plugins, plugin);
@@ -2354,6 +2385,17 @@ mod tests {
             toggle.raw.expect("persisted")["plugins"]["rtk"],
             json!({ "enabled": true, "level": "ultra" })
         );
+        // Written fields drop their stale flat twins (else
+        // persist's canonical-wins expansion shadows the new
+        // nested value); untouched fields keep theirs.
+        let stale =
+            raw(r#"{"cavemanEnabled":true,"CavemanLevel":"wenyan-ultra","ponytailLevel":"lite"}"#);
+        let out = settings_write(&stale, r#"{"cavemanLevel":"full"}"#);
+        let next = out.raw.expect("persisted");
+        assert_eq!(next["plugins"]["caveman"]["level"], json!("full"));
+        assert!(next.get("CavemanLevel").is_none());
+        assert_eq!(next["cavemanEnabled"], json!(true));
+        assert_eq!(next["ponytailLevel"], json!("lite"));
     }
 
     #[test]
