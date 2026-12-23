@@ -980,9 +980,11 @@ fn responses_tools_to_internal(tools: &Value) -> Option<Value> {
                     }
                 }
                 "custom" => {
+                    // Go convertResponsesTool strips `functions.`
+                    // and drops blank names.
                     let name = as_str(&get(t, "name")).unwrap_or("").to_string();
-                    let name = name.as_str();
-                    if name.is_empty() {
+                    let name = name.strip_prefix("functions.").unwrap_or(&name);
+                    if name.trim().is_empty() {
                         continue;
                     }
                     let mut tool = obj(vec![mem("name", str_val(name))]);
@@ -1011,14 +1013,23 @@ fn responses_tools_to_internal(tools: &Value) -> Option<Value> {
                 }
                 "function" => {
                     // Flat or already-chat {function:{...}} shape.
-                    let inner = if is_obj(&get(t, "function")) {
+                    // (is_obj counts undefined as object; a missing
+                    // `function` member must stay flat.)
+                    let chat_shaped = matches!(get(t, "function"), Value::Object(_));
+                    let inner = if chat_shaped {
                         get(t, "function")
                     } else {
                         t.clone()
                     };
                     let name = as_str(&get(&inner, "name")).unwrap_or("").to_string();
-                    let name = name.as_str();
-                    if name.is_empty() {
+                    // Go strips `functions.` on flat declarations;
+                    // already-chat tools pass through verbatim.
+                    let name = if chat_shaped {
+                        name.as_str()
+                    } else {
+                        name.strip_prefix("functions.").unwrap_or(&name)
+                    };
+                    if name.trim().is_empty() {
                         continue;
                     }
                     let mut tool = obj(vec![mem("name", str_val(name))]);
@@ -1177,7 +1188,10 @@ fn responses_item_lacks_role(item: &Value) -> bool {
 }
 
 #[allow(clippy::too_many_lines)] // one recorded conversion pass
-fn responses_input_to_messages(input: &Value) -> Result<Vec<Value>, String> {
+/// Go `consumeItems` result: lowered messages plus the raw
+/// `additional_tools` declarations the input carried (appended
+/// after body tools by `applyTools`).
+fn responses_input_to_messages(input: &Value) -> Result<(Vec<Value>, Vec<Value>), String> {
     // Go `rejectResponsesMissingRole`: array form only, first
     // offending index named, before any conversion.
     if let Value::Array(input_items) = input {
@@ -1211,8 +1225,12 @@ fn responses_input_to_messages(input: &Value) -> Result<Vec<Value>, String> {
     };
 
     let mut messages: Vec<Value> = Vec::new();
-    // Reasoning items precede the assistant output they belong to.
+    let mut additional_tools: Vec<Value> = Vec::new();
+    // Reasoning items precede the assistant output they belong to;
+    // the encrypted blob rides along as continuity data (Go
+    // `reasoningEnc`, last non-empty wins), never as visible text.
     let mut thinking = String::new();
+    let mut encrypted = String::new();
     for item in &input_items {
         if !is_obj(item) && !is_arr(item) {
             return Err("unsupported responses input item".to_string());
@@ -1230,7 +1248,20 @@ fn responses_input_to_messages(input: &Value) -> Result<Vec<Value>, String> {
         {
             continue;
         }
+        if item_type == "additional_tools" {
+            // Go appends item.Tools verbatim; conversion (and
+            // nameless/hosted drops) happens with body tools.
+            if is_arr(&get(item, "tools")) {
+                additional_tools.extend(items(&get(item, "tools")));
+            }
+            continue;
+        }
         if item_type == "reasoning" {
+            if let Some(blob) = as_str(&get(item, "encrypted_content"))
+                && !blob.is_empty()
+            {
+                encrypted = blob.to_string();
+            }
             let text = reasoning_item_text(item);
             if !text.is_empty() {
                 if thinking.is_empty() {
@@ -1285,9 +1316,12 @@ fn responses_input_to_messages(input: &Value) -> Result<Vec<Value>, String> {
                 mem("name", str_val(&name)),
                 mem("arguments", str_val(&arguments)),
             ]);
-            let merge = messages
-                .last()
-                .is_some_and(|last| str_or(&get(last, "role"), "") == "assistant");
+            // Go flushAssistant: consecutive calls collapse into
+            // one assistant turn, but a call after an assistant
+            // message starts a new turn.
+            let merge = messages.last().is_some_and(|last| {
+                str_or(&get(last, "role"), "") == "assistant" && is_arr(&get(last, "toolCalls"))
+            });
             if merge {
                 let last = messages.last().cloned().unwrap_or(Value::Null);
                 let mut existing = if is_arr(&get(&last, "toolCalls")) {
@@ -1305,7 +1339,12 @@ fn responses_input_to_messages(input: &Value) -> Result<Vec<Value>, String> {
                     mem("content", str_val("")),
                 ]));
             }
-            claim_thinking(&mut messages, &mut thinking);
+            if !merge {
+                // Go attachReasoning runs only when the assistant
+                // turn is created; reasoning between calls of one
+                // turn stays buffered for the next assistant turn.
+                claim_thinking(&mut messages, &mut thinking, &mut encrypted);
+            }
             continue;
         }
 
@@ -1314,6 +1353,8 @@ fn responses_input_to_messages(input: &Value) -> Result<Vec<Value>, String> {
         };
         let content = responses_content(&get(item, "content")).map_err(str::to_string)?;
         if role == "tool" {
+            thinking.clear();
+            encrypted.clear();
             let call_id = as_str(&get(item, "tool_call_id"))
                 .unwrap_or("unknown")
                 .to_string();
@@ -1334,23 +1375,38 @@ fn responses_input_to_messages(input: &Value) -> Result<Vec<Value>, String> {
             mem("content", content),
         ]));
         if is_assistant {
-            claim_thinking(&mut messages, &mut thinking);
+            claim_thinking(&mut messages, &mut thinking, &mut encrypted);
+        } else {
+            // Go discardReasoning: a non-assistant turn drops the
+            // buffered reasoning instead of inheriting it later.
+            thinking.clear();
+            encrypted.clear();
         }
     }
-    Ok(messages)
+    Ok((messages, additional_tools))
 }
 
-fn claim_thinking(messages: &mut [Value], thinking: &mut String) {
-    if thinking.is_empty() {
+fn claim_thinking(messages: &mut [Value], thinking: &mut String, encrypted: &mut String) {
+    if thinking.is_empty() && encrypted.is_empty() {
         return;
     }
     let idx = messages.len() - 1;
-    let claimed = match as_str(&get(&messages[idx], "thinking")) {
-        Some(existing) if !existing.is_empty() => format!("{existing}\n{thinking}"),
-        _ => thinking.clone(),
-    };
-    messages[idx] = with(&messages[idx].clone(), "thinking", str_val(&claimed));
-    thinking.clear();
+    if !thinking.is_empty() {
+        let claimed = match as_str(&get(&messages[idx], "thinking")) {
+            Some(existing) if !existing.is_empty() => format!("{existing}\n{thinking}"),
+            _ => thinking.clone(),
+        };
+        messages[idx] = with(&messages[idx].clone(), "thinking", str_val(&claimed));
+        thinking.clear();
+    }
+    if !encrypted.is_empty() {
+        messages[idx] = with(
+            &messages[idx].clone(),
+            "encryptedContent",
+            str_val(encrypted),
+        );
+        encrypted.clear();
+    }
 }
 
 /// Validate a Responses request turn and convert its input to
@@ -1368,8 +1424,8 @@ pub fn parse_responses_turn(body: &Value) -> Value {
     if !has(body, "input") {
         return err_result("missing required field: input");
     }
-    let messages = match responses_input_to_messages(&get(body, "input")) {
-        Ok(messages) => messages,
+    let (messages, additional_tools) = match responses_input_to_messages(&get(body, "input")) {
+        Ok(pair) => pair,
         Err(msg) => return err_result(&msg),
     };
     let mut value = obj(vec![mem("model", str_val(&model))]);
@@ -1377,7 +1433,16 @@ pub fn parse_responses_turn(body: &Value) -> Value {
         value = with(&value, "system", str_val(&system));
     }
     value = with(&value, "messages", Value::Array(messages));
+    // Go applyTools: body tools first, then additional_tools,
+    // converted together before the allowed_tools filter.
     let mut tools = responses_tools_to_internal(&get(body, "tools"));
+    if !additional_tools.is_empty()
+        && let Some(extra) = responses_tools_to_internal(&Value::Array(additional_tools))
+    {
+        let mut merged = tools.as_ref().map_or_default(items);
+        merged.extend(items(&extra));
+        tools = Some(Value::Array(merged));
+    }
     // Go allowed_tools: fail-closed filter + mode mapping.
     let choice = get(body, "tool_choice");
     let mut tool_choice: Option<Value> = None;

@@ -161,6 +161,18 @@ pub fn responses_turn_to_chat_body(parsed: &Value, supports_developer_role: bool
                     Value::from(str_field(m, "thinking")),
                 ));
             }
+            // Go attachReasoning: the encrypted continuity blob
+            // rides on the assistant message even with no visible
+            // reasoning text. The Zen transform strips it before
+            // the gate wire; other lanes carry it as Go does.
+            if member(m, "role").and_then(Value::as_str) == Some("assistant")
+                && !str_field(m, "encryptedContent").is_empty()
+            {
+                out.push(mem(
+                    "encrypted_content",
+                    Value::from(str_field(m, "encryptedContent")),
+                ));
+            }
             if let Some(Value::Array(tool_calls)) = member(m, "toolCalls") {
                 let calls: Vec<Value> = tool_calls
                     .iter()
@@ -396,6 +408,51 @@ mod tests {
                 .contains("allowed_tools matched no declared tool"),
             "{bad:?}"
         );
+    }
+
+    #[test]
+    fn tr2_additional_tools_and_encrypted_content() {
+        let lower = |body: &str| {
+            let turn = parse_responses_turn(&parse(body));
+            let value = turn.get("value").expect("value").clone();
+            responses_turn_to_chat_body(&value, false).to_json_string()
+        };
+        // Body tools first, then additional_tools (Go applyTools).
+        let out = lower(
+            r#"{"model":"m","tools":[{"type":"function","name":"from_body","parameters":{"type":"object"}}],"input":[{"type":"additional_tools","tools":[{"type":"function","name":"from_input","parameters":{"type":"object"}}]},{"type":"message","role":"user","content":"hi"}]}"#,
+        );
+        assert!(
+            out.find("from_body").unwrap() < out.find("from_input").unwrap(),
+            "{out}"
+        );
+        // Additional-only tools survive; allowed_tools can pin them.
+        let out = lower(
+            r#"{"model":"m","tool_choice":{"type":"allowed_tools","mode":"auto","tools":[{"type":"function","name":"only_input"}]},"input":[{"type":"additional_tools","tools":[{"type":"function","name":"only_input","parameters":{"type":"object"}}]},{"type":"message","role":"user","content":"hi"}]}"#,
+        );
+        assert!(out.contains("only_input"), "{out}");
+        // Encrypted blob attaches to the following assistant call,
+        // with the summary as reasoning_content.
+        let out = lower(
+            r#"{"model":"m","input":[{"type":"reasoning","summary":[{"type":"summary_text","text":"thinking hard"}],"encrypted_content":"blob"},{"type":"function_call","call_id":"c1","name":"alpha","arguments":"{}"}]}"#,
+        );
+        assert!(out.contains(r#""encrypted_content":"blob""#), "{out}");
+        assert!(
+            out.contains(r#""reasoning_content":"thinking hard""#),
+            "{out}"
+        );
+        // Blob alone is not visible text.
+        let out = lower(
+            r#"{"model":"m","input":[{"type":"reasoning","encrypted_content":"blob"},{"type":"message","role":"assistant","content":"answer"}]}"#,
+        );
+        assert!(out.contains(r#""encrypted_content":"blob""#), "{out}");
+        assert!(!out.contains("reasoning_content"), "{out}");
+        // A user turn in between discards the buffer (Go
+        // discardReasoning); it must not resurface later.
+        let out = lower(
+            r#"{"model":"m","input":[{"type":"reasoning","summary":[{"type":"summary_text","text":"t"}],"encrypted_content":"blob"},{"type":"message","role":"user","content":"next"},{"type":"message","role":"assistant","content":"answer"}]}"#,
+        );
+        assert!(!out.contains("blob"), "{out}");
+        assert!(!out.contains("reasoning_content"), "{out}");
     }
 
     #[test]

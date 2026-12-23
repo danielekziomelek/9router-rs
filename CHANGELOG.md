@@ -33,6 +33,13 @@
   counts (folded into the context total when the provider excluded
   them), and the 5m/1h cache split, in 9router-go's exact shape.
 
+- Responses `additional_tools` input items now merge into the
+  declared tools (body tools first), and reasoning
+  `encrypted_content` rides on the following assistant message
+  for continuity (stripped again on the Zen gate wire). Flat
+  function tools are no longer dropped, and `functions.`-prefixed
+  tool names are normalized like upstream.
+
 - Responses requests with a roleless message item are now refused
   locally with the exact `input[i].role` parameter named, instead
   of forwarding an empty role upstream; typeless items without
