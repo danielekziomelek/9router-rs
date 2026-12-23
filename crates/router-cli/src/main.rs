@@ -304,7 +304,8 @@ fn main() -> anyhow::Result<()> {
             println!(
                 "bind gate: {}",
                 match config.ensure_loopback_bind() {
-                    Ok(()) => "loopback only (auth off) — ok".to_string(),
+                    Ok(()) =>
+                        "loopback only — ok (non-loopback bind revisit is 1a-iii)".to_string(),
                     Err(err) => format!("REFUSED — {err}"),
                 }
             );

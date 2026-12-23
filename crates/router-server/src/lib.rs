@@ -180,6 +180,8 @@ struct AppState {
     /// of bricking the whole server.
     keys: Mutex<Option<keys::KeyStore>>,
     keys_error: Option<String>,
+    /// Per-IP failed-auth backoff (1a-ii; bounds in `keys`).
+    auth_backoff: Mutex<keys::AuthBackoff>,
     /// Smart-router session pins (`combo:session`, TTL/cap in
     /// `combo_exec::SmartSticky`).
     smart_sticky: Mutex<combo_exec::SmartSticky>,
@@ -241,6 +243,7 @@ fn build_state(config: &Config) -> std::sync::Arc<AppState> {
         activity: Mutex::new(activity::ActivityStore::open(&config.data_dir)),
         keys: Mutex::new(keys_store),
         keys_error,
+        auth_backoff: Mutex::new(keys::AuthBackoff::new()),
         smart_sticky: Mutex::new(combo_exec::SmartSticky::new()),
     })
 }
@@ -479,8 +482,12 @@ async fn not_found() -> Response {
 }
 
 /// Request tracing (the tower-http `TraceLayer` equivalent):
-/// one info line per completed request. No CORS layer existed
-/// before the migration, so none is added here.
+/// one info line per completed request. The path is logged
+/// without the query string, so a stream query key
+/// (`?key=…`) can never reach the log file or the dashboard
+/// console that tails it (Pax 1a-ii blocker; probe-grepped).
+/// No CORS layer existed before the migration, so none is
+/// added here.
 async fn trace(
     req: actix_web::dev::ServiceRequest,
     next: actix_web::middleware::Next<actix_web::body::BoxBody>,
@@ -1290,7 +1297,18 @@ async fn api_playground_chat(
         return error_response(400, "", "invalid request body", 0);
     };
     let started = std::time::Instant::now();
-    match forward_chat(&state, &caller_headers, &parsed, "playground", started).await {
+    // Dashboard playground: not a client-key surface (1a-iii
+    // session governs it); attribution is the local bucket.
+    match forward_chat(
+        &state,
+        &caller_headers,
+        &parsed,
+        "playground",
+        started,
+        None,
+    )
+    .await
+    {
         Ok(reply) => {
             let request = parsed.clone();
             let (status, content_type, body) =
@@ -1624,6 +1642,7 @@ async fn probe_model(state: &std::sync::Arc<AppState>, model: &str) -> Value {
             &parsed,
             "probe",
             started,
+            None,
         ),
     )
     .await;
@@ -2717,9 +2736,18 @@ async fn api_usage_dashboard(State(state): State) -> Json<Value> {
     ))
 }
 
-async fn api_usage_api_keys(uri: Uri) -> Json<Value> {
+async fn api_usage_api_keys(State(state): State, uri: Uri) -> Json<Value> {
     let period = dashboard::query_get(uri.query(), "period");
+    let (events, _) = activity_snapshot(&state, now_ms());
+    let live = state
+        .keys
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(keys::KeyStore::live_labels))
+        .unwrap_or_default();
     Json(dashboard_usage::usage_api_keys_view(
+        &events,
+        &live,
         &period,
         now_ms(),
         &activity::Tz::local(),
@@ -3199,7 +3227,157 @@ fn to_header_map(headers: &BTreeMap<String, String>) -> wreq::header::HeaderMap 
     map
 }
 
-async fn models(State(state): State) -> Json<Value> {
+/// Engine lane for the 401 envelope: `OpenAI` shape for
+/// chat/models, Anthropic shape for messages, Responses shape
+/// (param/retryable) for responses. Messages are Go's
+/// `RequireApiKey` strings verbatim on every lane.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AuthLane {
+    OpenAi,
+    Anthropic,
+    Responses,
+}
+
+fn auth_refusal(
+    lane: AuthLane,
+    status: u16,
+    message: &str,
+    retry_after_secs: Option<u64>,
+) -> Response {
+    let mut response = match lane {
+        AuthLane::Anthropic => anthropic_error_response(status, message),
+        AuthLane::OpenAi => {
+            let (typ, code) = match status {
+                401 => ("authentication_error", "invalid_api_key"),
+                429 => ("rate_limit_error", "rate_limit_exceeded"),
+                503 => ("api_error", "service_unavailable"),
+                _ => ("api_error", "internal_server_error"),
+            };
+            reply_response(
+                status,
+                Some("application/json"),
+                json!({"error": {"message": message, "type": typ, "code": code}})
+                    .to_string()
+                    .into_bytes(),
+            )
+        }
+        AuthLane::Responses => {
+            let (typ, code) = match status {
+                401 => ("authentication_error", "invalid_api_key"),
+                429 => ("rate_limit_error", "rate_limit_exceeded"),
+                503 => ("api_error", "service_unavailable"),
+                _ => ("api_error", "internal_server_error"),
+            };
+            reply_response(
+                status,
+                Some("application/json"),
+                json!({"error": {
+                    "message": message, "type": typ, "param": null,
+                    "code": code, "retryable": status == 429 || status == 503,
+                }})
+                .to_string()
+                .into_bytes(),
+            )
+        }
+    };
+    if let Some(secs) = retry_after_secs
+        && let Ok(value) = header::HeaderValue::from_str(&secs.to_string())
+    {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    response
+}
+
+/// 1a-ii enforcement gate for one engine request. Stored
+/// count > 0 enforces with no loopback exemption; zero stored
+/// keys is auth off (`Ok(None)`, local-no-key attribution).
+/// A keys store that could not open (corrupt/unreadable DB)
+/// fails closed with a named 503 — never open. Failed
+/// attempts feed the per-IP backoff (429 + `Retry-After`
+/// past the threshold); a correct key always works and
+/// clears the window. The presented secret is never logged,
+/// echoed, or recorded; failed auth carries no `apiKeyId`.
+fn authenticate(
+    state: &AppState,
+    req: &HttpRequest,
+    lane: AuthLane,
+    stream_request: bool,
+) -> Result<Option<keys::AuthIdentity>, Box<Response>> {
+    let header = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok());
+    let presented = keys::extract_presented(
+        header("authorization"),
+        header("x-api-key"),
+        req.uri().query(),
+        stream_request,
+    );
+    let verdict = match state.keys.lock() {
+        Ok(mut guard) => match guard.as_mut() {
+            Some(store) => store.authenticate(presented.as_deref(), now_ms()),
+            // Absent DB opens empty at boot (auth off); a
+            // store that failed to open is corrupt/unreadable
+            // and fails closed.
+            None => keys::AuthVerdict::StoreDown,
+        },
+        Err(_) => keys::AuthVerdict::StoreDown,
+    };
+    let peer = req
+        .peer_addr()
+        .map_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), |a| {
+            a.ip()
+        });
+    match verdict {
+        keys::AuthVerdict::Off => Ok(None),
+        keys::AuthVerdict::Allowed(identity) => {
+            if let Ok(mut backoff) = state.auth_backoff.lock() {
+                backoff.record_success(peer);
+            }
+            Ok(Some(identity))
+        }
+        keys::AuthVerdict::StoreDown => Err(Box::new(auth_refusal(
+            lane,
+            503,
+            keys::MSG_STORE_DOWN,
+            None,
+        ))),
+        refusal => {
+            let retry = state
+                .auth_backoff
+                .lock()
+                .ok()
+                .and_then(|mut backoff| backoff.record_failure(peer, now_ms()));
+            // Count-only attribution: no apiKeyId, no secret.
+            tracing::warn!(
+                peer = %peer,
+                backoff = retry.is_some(),
+                "client-key authentication failed"
+            );
+            let message = refusal.refusal_message().unwrap_or(keys::MSG_INVALID);
+            match retry {
+                Some(secs) => Err(Box::new(auth_refusal(
+                    lane,
+                    429,
+                    keys::MSG_BACKOFF,
+                    Some(secs),
+                ))),
+                None => Err(Box::new(auth_refusal(lane, 401, message, None))),
+            }
+        }
+    }
+}
+
+/// Whether a chat-shaped request body asks for streaming
+/// (the only turns a query-string key may authenticate).
+fn body_stream_flag(body: &str) -> bool {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|value| value.get("stream").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
+async fn models(req: HttpRequest, State(state): State) -> Response {
+    if let Err(refusal) = authenticate(&state, &req, AuthLane::OpenAi, false) {
+        return *refusal;
+    }
     let models = fetch_catalog(&state).await;
     let user = pricing_snapshot(&state);
     let synced = synced_snapshot(&state);
@@ -3235,7 +3413,7 @@ async fn models(State(state): State) -> Json<Value> {
         }
         data.push(object);
     }
-    Json(json!({ "object": "list", "data": data }))
+    Json(json!({ "object": "list", "data": data })).into_response()
 }
 
 fn error_response(status: i64, typ: &str, message: &str, retry_after_ms: i64) -> Response {
@@ -3324,15 +3502,29 @@ fn forward_error_for(model: &ModelDef, status: i64, message: String) -> ForwardE
 }
 
 async fn chat_completions(
+    req: HttpRequest,
     State(state): State,
     caller_headers: CallerHeaders,
     body: String,
 ) -> Response {
     let started = std::time::Instant::now();
+    let identity = match authenticate(&state, &req, AuthLane::OpenAi, body_stream_flag(&body)) {
+        Ok(identity) => identity,
+        Err(refusal) => return *refusal,
+    };
     let Some(parsed) = parse_request_body(&body) else {
         return error_response(400, "", "invalid request body", 0);
     };
-    match forward_chat(&state, &caller_headers, &parsed, "chat", started).await {
+    match forward_chat(
+        &state,
+        &caller_headers,
+        &parsed,
+        "chat",
+        started,
+        identity.as_ref(),
+    )
+    .await
+    {
         Ok(reply) => {
             // CPU-bound wire translation (responses decode, tool
             // filter) off the async workers.
@@ -3406,7 +3598,18 @@ async fn forward_chat(
     parsed: &router_translator::value::Value,
     kind: &str,
     started: std::time::Instant,
+    identity: Option<&keys::AuthIdentity>,
 ) -> Result<UpstreamReply, ForwardError> {
+    let (api_key_id, api_key_name, api_key_display) = identity.map_or_else(
+        || (String::new(), String::new(), String::new()),
+        |identity| {
+            (
+                identity.id.clone(),
+                identity.name.clone(),
+                identity.display.clone(),
+            )
+        },
+    );
     let requested = parsed
         .get("model")
         .and_then(|m| m.as_str())
@@ -3460,6 +3663,9 @@ async fn forward_chat(
                     status: leg.status.clone(),
                     status_code: leg.status_code,
                     client: client.clone(),
+                    api_key_id: api_key_id.clone(),
+                    api_key_name: api_key_name.clone(),
+                    api_key_display: api_key_display.clone(),
                     ..activity::Input::default()
                 },
                 now_ms(),
@@ -3495,6 +3701,9 @@ async fn forward_chat(
                             requested.clone()
                         },
                         client,
+                        api_key_id: api_key_id.clone(),
+                        api_key_name: api_key_name.clone(),
+                        api_key_display: api_key_display.clone(),
                     },
                     now_ms(),
                 );
@@ -3520,6 +3729,9 @@ async fn forward_chat(
                         status: "error".to_string(),
                         status_code: Some(error.status),
                         client,
+                        api_key_id,
+                        api_key_name,
+                        api_key_display,
                         ..activity::Input::default()
                     },
                     now_ms(),
@@ -5426,8 +5638,17 @@ fn transform_anthropic_reply(
 
 /// `POST /v1/messages`: Anthropic request -> chat forward ->
 /// Anthropic reply.
-async fn messages(State(state): State, caller_headers: CallerHeaders, body: String) -> Response {
+async fn messages(
+    req: HttpRequest,
+    State(state): State,
+    caller_headers: CallerHeaders,
+    body: String,
+) -> Response {
     let started = std::time::Instant::now();
+    let identity = match authenticate(&state, &req, AuthLane::Anthropic, body_stream_flag(&body)) {
+        Ok(identity) => identity,
+        Err(refusal) => return *refusal,
+    };
     // Go seeds (len(body)+3)/4 as the terminal-usage input
     // fallback (chat_messages.go @82f140b).
     let prompt_estimate = i64::try_from(body.len().div_ceil(4)).unwrap_or(0);
@@ -5463,7 +5684,15 @@ async fn messages(State(state): State, caller_headers: CallerHeaders, body: Stri
         Err(_) => return anthropic_error_response(500, "translation failed"),
     };
     let _ = &model;
-    let reply = match forward_chat(&state, &caller_headers, &chat_body, "anthropic", started).await
+    let reply = match forward_chat(
+        &state,
+        &caller_headers,
+        &chat_body,
+        "anthropic",
+        started,
+        identity.as_ref(),
+    )
+    .await
     {
         Ok(reply) => reply,
         Err(e) => {
@@ -5608,8 +5837,17 @@ fn transform_responses_reply(
 
 /// `POST /v1/responses`: Responses turn -> chat forward -> Responses
 /// reply.
-async fn responses(State(state): State, caller_headers: CallerHeaders, body: String) -> Response {
+async fn responses(
+    req: HttpRequest,
+    State(state): State,
+    caller_headers: CallerHeaders,
+    body: String,
+) -> Response {
     let started = std::time::Instant::now();
+    let identity = match authenticate(&state, &req, AuthLane::Responses, body_stream_flag(&body)) {
+        Ok(identity) => identity,
+        Err(refusal) => return *refusal,
+    };
     let parsed = tokio::task::spawn_blocking(move || {
         let value = TtValue::parse(&body).map_err(|_| "invalid JSON body".to_string())?;
         let envelope = router_translator::responses::parse_responses_turn(&value);
@@ -5656,7 +5894,15 @@ async fn responses(State(state): State, caller_headers: CallerHeaders, body: Str
     let Ok(chat_body) = chat_body else {
         return responses_err_body(500, "translation failed");
     };
-    let reply = match forward_chat(&state, &caller_headers, &chat_body, "responses", started).await
+    let reply = match forward_chat(
+        &state,
+        &caller_headers,
+        &chat_body,
+        "responses",
+        started,
+        identity.as_ref(),
+    )
+    .await
     {
         Ok(reply) => reply,
         Err(e) => return responses_forward_error(e.status, &e.message),
@@ -6613,6 +6859,191 @@ mod tests {
                 .is_some_and(|models| models.iter().any(|m| m == "combo/fast")),
             "{text}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// 1a-ii route enumeration: every enforced engine route
+    /// 401s without a key once one is stored (loopback peer —
+    /// no exemption), health stays public, lane envelopes and
+    /// Go messages are exact, query keys work only on stream
+    /// turns, and a good key passes (models 200; chat-shaped
+    /// lanes prove auth by reaching body validation, no
+    /// upstream call).
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // route enumeration table
+    async fn enforcement_route_enumeration() {
+        let dir = std::env::temp_dir().join(format!("enforcement-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let config = Config {
+            data_dir: dir.clone(),
+            ..Config::default()
+        };
+        // No keys: models open (auth off).
+        let (status, _) = call(&config, "GET", "/v1/models", None).await;
+        assert_eq!(status, StatusCode::OK);
+        // Seed one key directly in the store.
+        let secret = format!("sk-{}", "ab".repeat(32));
+        {
+            let mut store = keys::KeyStore::open(&dir).expect("keys store");
+            let created = keys::apply_op(
+                &mut store,
+                "create",
+                "",
+                r#"{"name":"Probe"}"#,
+                "2026-12-23T00:00:00Z",
+                &|| {
+                    Ok((
+                        "11111111-2222-4333-8444-555555555555".to_string(),
+                        format!("sk-{}", "ab".repeat(32)),
+                    ))
+                },
+            );
+            assert_eq!(created.status, 200);
+        }
+        // Health public minimal, both spellings.
+        for uri in ["/health", "/api/health"] {
+            let (status, _) = call(&config, "GET", uri, None).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+        }
+        // Every enforced route, no key: 401 + Go missing message.
+        for (method, uri, body) in [
+            ("GET", "/v1/models", None),
+            (
+                "POST",
+                "/v1/chat/completions",
+                Some(r#"{"model":"m","messages":[]}"#),
+            ),
+            (
+                "POST",
+                "/v1/messages",
+                Some(r#"{"model":"m","messages":[]}"#),
+            ),
+            (
+                "POST",
+                "/v1/responses",
+                Some(r#"{"model":"m","input":"hi"}"#),
+            ),
+            ("POST", "/responses", Some(r#"{"model":"m","input":"hi"}"#)),
+        ] {
+            let (status, text) = call(&config, method, uri, body).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}: {text}");
+            assert!(text.contains("Authentication required."), "{uri}: {text}");
+            assert!(!text.contains(&secret), "{uri}");
+        }
+        // Lane envelopes: messages is Anthropic-shaped,
+        // responses carries param/retryable, chat/models OpenAI.
+        let (_, text) = call(&config, "POST", "/v1/messages", Some("{}")).await;
+        assert!(text.contains(r#""type":"error""#), "{text}");
+        assert!(text.contains("authentication_error"), "{text}");
+        let (_, text) = call(&config, "POST", "/v1/responses", Some("{}")).await;
+        assert!(text.contains(r#""param":null"#), "{text}");
+        assert!(text.contains("invalid_api_key"), "{text}");
+        let (_, text) = call(&config, "GET", "/v1/models", None).await;
+        assert!(text.contains("invalid_api_key"), "{text}");
+        // Bad key: invalid, indistinguishable from rotated.
+        let app = actix_web::test::init_service(
+            App::new()
+                .app_data(web::Data::new(build_state(&config)))
+                .configure(routes),
+        )
+        .await;
+        let request = actix_web::test::TestRequest::get()
+            .uri("/v1/models")
+            .peer_addr("127.0.0.1:12345".parse().expect("peer"))
+            .insert_header(("authorization", "Bearer sk-wrong"))
+            .to_request();
+        let response = actix_web::test::call_service(&app, request).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let text =
+            String::from_utf8(actix_web::test::read_body(response).await.to_vec()).expect("utf8");
+        assert!(text.contains("Invalid API key."), "{text}");
+        // x-goog-api-key rejected (missing, Go parity).
+        let request = actix_web::test::TestRequest::get()
+            .uri("/v1/models")
+            .peer_addr("127.0.0.1:12345".parse().expect("peer"))
+            .insert_header(("x-goog-api-key", secret.as_str()))
+            .to_request();
+        let response = actix_web::test::call_service(&app, request).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        // Good key: models 200 via Bearer and via X-API-Key.
+        for (name, value) in [
+            ("authorization", format!("Bearer {secret}")),
+            ("x-api-key", secret.clone()),
+        ] {
+            let request = actix_web::test::TestRequest::get()
+                .uri("/v1/models")
+                .peer_addr("127.0.0.1:12345".parse().expect("peer"))
+                .insert_header((name, value.as_str()))
+                .to_request();
+            let response = actix_web::test::call_service(&app, request).await;
+            assert_eq!(response.status(), StatusCode::OK, "{name}");
+        }
+        // Non-stream query key rejected; stream query key
+        // passes auth (400 body validation proves it, and the
+        // secret is not echoed).
+        let uri = format!("/v1/chat/completions?key={secret}");
+        let (status, text) = call(
+            &config,
+            "POST",
+            &uri,
+            Some(r#"{"model":"m","messages":[],"stream":false}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+        assert!(!text.contains(&secret), "{text}");
+        let uri = format!("/v1/messages?key={secret}");
+        let (status, text) = call(
+            &config,
+            "POST",
+            &uri,
+            Some(r#"{"model":"m","stream":true}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert!(!text.contains(&secret), "{text}");
+        let uri = format!("/v1/responses?apiKey={secret}");
+        let (status, text) = call(
+            &config,
+            "POST",
+            &uri,
+            Some(r#"{"stream":true,"input":"hi"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        // Dashboard keys CRUD still loopback-guarded, client
+        // key grants no dashboard access change (unchanged
+        // until 1a-iii): list works from loopback harness.
+        let (status, text) = call(&config, "GET", "/api/keys", None).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert!(!text.contains(&secret), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Corrupt keys DB at boot: /v1 fails closed 503, health
+    /// still answers, nothing opens.
+    #[tokio::test]
+    async fn corrupt_keys_db_fails_closed() {
+        let dir = std::env::temp_dir().join(format!("enforcement-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(dir.join("keys.sqlite3"), b"not a database").expect("seed corrupt");
+        let config = Config {
+            data_dir: dir.clone(),
+            ..Config::default()
+        };
+        for (method, uri, body) in [
+            ("GET", "/v1/models", None),
+            ("POST", "/v1/chat/completions", Some("{}")),
+            ("POST", "/v1/messages", Some("{}")),
+            ("POST", "/v1/responses", Some("{}")),
+            ("POST", "/responses", Some("{}")),
+        ] {
+            let (status, text) = call(&config, method, uri, body).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}: {text}");
+            assert!(text.contains("fail-closed"), "{uri}: {text}");
+        }
+        let (status, _) = call(&config, "GET", "/health", None).await;
+        assert_eq!(status, StatusCode::OK);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

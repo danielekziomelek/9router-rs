@@ -18,7 +18,7 @@
 //! | `status: "error"` | one daily error increment (`byProvider`/`byModel` requests+errors), one `requestDetails` error row; no history row, no tokens |
 //! | `upstream: "zen"` / `"kilo"` | provider + connection `opencode` / `kilocode` (the synthetic keyless-lane connections); other upstreams pass through with no connection |
 //! | `kind: "chat"` / `"responses"` / `"anthropic"` | endpoint `/v1/chat/completions` / `/v1/responses` / `/v1/messages`, protocol `OpenAI-Chat` / `OpenAI-Chat` / `Claude-Messages` |
-//! | no client key, no bodies, free lanes | `byApiKey` is the single `local-no-key` bucket; detail `request.messages` is `[]`, `response.content` is `""`; `cost` is the priced activity cost (0 for free/unpriced) |
+//! | client key attribution (1a-ii) | events carry `apiKeyId` + name/display snapshots; `byApiKey` buckets per key id (deleted keys keep their snapshot label), no-key events stay the `local-no-key` bucket; detail `request.messages` is `[]`, `response.content` is `""`; `cost` is the priced activity cost (0 for free/unpriced) |
 //!
 //! Consequences inherited from the originals, kept deliberately:
 //! a daily stats window (`<n>d`, `all`) reads the most recent
@@ -29,8 +29,8 @@
 //! `<n>h`) counts errors once, from the detail rows. Daily
 //! buckets carry no `lastUsed`; raw buckets do. Cache and
 //! compression analytics have no store here, so those views
-//! serve the recorded empty shapes; the per-client-key usage
-//! view is likewise empty (no client keys exist to group by).
+//! serve the recorded empty shapes. The per-client-key usage
+//! view groups the same events by `apiKeyId` (1a-ii).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -357,7 +357,7 @@ struct StatsFold {
     by_provider: BTreeMap<String, Bucket>,
     by_model: BTreeMap<String, (String, String, Bucket)>,
     by_account: BTreeMap<String, (String, String, String, String, Bucket)>,
-    by_api_key: BTreeMap<String, (String, String, Bucket)>,
+    by_api_key: BTreeMap<String, (String, String, String, String, String, Bucket)>,
     by_endpoint: BTreeMap<String, (String, String, String, Bucket)>,
     /// Daily byAccount label model per (UTC day, connection):
     /// the stored day row names its first success model, and
@@ -378,6 +378,7 @@ fn model_key(model: &str, provider: &str) -> String {
 /// and the daily success writer agree on these buckets, except
 /// the daily byAccount bucket is keyed by connection alone —
 /// see `fold_daily`).
+#[allow(clippy::too_many_lines)] // five breakdown folds
 fn fold_success(fold: &mut StatsFold, event: &Event, daily: bool) {
     let provider = provider_of(&event.upstream);
     if !provider.is_empty() {
@@ -437,12 +438,45 @@ fn fold_success(fold: &mut StatsFold, event: &Event, daily: bool) {
                 .add_success(event);
         }
     }
-    // No client keys exist: every request is the local bucket.
-    let key = format!("local-no-key|{}|{provider}", event.model);
+    // Per-client-key bucket (1a-ii): keyed events group by
+    // key id with the serve-time name/display snapshot (a
+    // deleted key keeps its label); no-key events are the
+    // local bucket, byte-identical to the pre-1a-ii shape.
+    let (bucket_id, masked, key_name) = if event.api_key_id.is_empty() {
+        (
+            "local-no-key".to_string(),
+            "local-no-key".to_string(),
+            "Local (No Key)".to_string(),
+        )
+    } else {
+        (
+            event.api_key_id.clone(),
+            if event.api_key_display.is_empty() {
+                event.api_key_id.clone()
+            } else {
+                event.api_key_display.clone()
+            },
+            if event.api_key_name.is_empty() {
+                "Deleted key".to_string()
+            } else {
+                event.api_key_name.clone()
+            },
+        )
+    };
+    let key = format!("{bucket_id}|{}|{provider}", event.model);
     fold.by_api_key
         .entry(key)
-        .or_insert_with(|| (event.model.clone(), provider.to_string(), Bucket::default()))
-        .2
+        .or_insert_with(|| {
+            (
+                event.model.clone(),
+                provider.to_string(),
+                masked,
+                key_name,
+                bucket_id,
+                Bucket::default(),
+            )
+        })
+        .5
         .add_success(event);
     let endpoint = endpoint_of(&event.kind);
     if !endpoint.is_empty() {
@@ -783,17 +817,19 @@ pub fn usage_stats_view(
     let by_api_key: Map<String, Value> = if views.api_key {
         fold.by_api_key
             .iter()
-            .map(|(key, (raw_model, provider, bucket))| {
-                let mut item = bucket_json(bucket, daily, false);
-                let last_used = item.remove("lastUsed").unwrap_or_else(|| json!(""));
-                item.insert("rawModel".to_string(), json!(raw_model));
-                item.insert("provider".to_string(), json!(provider));
-                item.insert("apiKeyMasked".to_string(), json!("local-no-key"));
-                item.insert("keyName".to_string(), json!("Local (No Key)"));
-                item.insert("apiKeyKey".to_string(), json!("local-no-key"));
-                item.insert("lastUsed".to_string(), last_used);
-                (key.clone(), Value::Object(item))
-            })
+            .map(
+                |(key, (raw_model, provider, masked, key_name, bucket_id, bucket))| {
+                    let mut item = bucket_json(bucket, daily, false);
+                    let last_used = item.remove("lastUsed").unwrap_or_else(|| json!(""));
+                    item.insert("rawModel".to_string(), json!(raw_model));
+                    item.insert("provider".to_string(), json!(provider));
+                    item.insert("apiKeyMasked".to_string(), json!(masked));
+                    item.insert("keyName".to_string(), json!(key_name));
+                    item.insert("apiKeyKey".to_string(), json!(bucket_id));
+                    item.insert("lastUsed".to_string(), last_used);
+                    (key.clone(), Value::Object(item))
+                },
+            )
             .collect()
     } else {
         Map::new()
@@ -1664,21 +1700,125 @@ pub fn request_detail_view(events: &[Event], id: &str) -> (u16, Value) {
 
 // ---------- GET /api/usage/api-keys ----------
 
-/// `GET /api/usage/api-keys?period=`: no client keys exist in
-/// this router, so the breakdown is empty and the totals zero;
-/// the period label echoes the analytics window resolution.
-pub fn usage_api_keys_view(period: &str, now_ms: i64, tz: &Tz) -> Value {
+/// `GET /api/usage/api-keys?period=` (Go
+/// `HandleGetUsageByAPIKey`): per-client-key buckets over the
+/// analytics window, grouped by the event's `apiKeyId`.
+/// `live` is the current key table `(id, name, display,
+/// active)`; a bucket whose id is no longer live is a deleted
+/// key and keeps its serve-time name/display snapshot with
+/// `active: false` (Go reports "Deleted key"; the snapshot
+/// name is kept here so the bucket stays identifiable — a
+/// stated superset). No-key events are Go's "No client key"
+/// bucket. Error events count requests+errors with no tokens,
+/// matching the daily fold. Sorted by cost, then requests
+/// (Go `sortUsageByAPIKey`).
+#[allow(clippy::too_many_lines)] // Go item shape
+pub fn usage_api_keys_view(
+    events: &[Event],
+    live: &[(String, String, String, bool)],
+    period: &str,
+    now_ms: i64,
+    tz: &Tz,
+) -> Value {
     let window = resolve_analytics_window(period, now_ms, tz);
+    let cutoff = window.cutoff_ms.unwrap_or(i64::MIN);
+    #[allow(clippy::items_after_statements)]
+    #[derive(Default)]
+    struct Row {
+        name: String,
+        display: String,
+        bucket: Bucket,
+    }
+    let mut rows: BTreeMap<String, Row> = BTreeMap::new();
+    for event in events.iter().filter(|e| e.timestamp >= cutoff) {
+        let row = rows.entry(event.api_key_id.clone()).or_default();
+        if row.name.is_empty() && !event.api_key_name.is_empty() {
+            row.name.clone_from(&event.api_key_name);
+        }
+        if row.display.is_empty() && !event.api_key_display.is_empty() {
+            row.display.clone_from(&event.api_key_display);
+        }
+        if is_ok(event) {
+            row.bucket.add_success(event);
+        } else {
+            row.bucket.requests += 1;
+            row.bucket.errors += 1;
+            row.bucket.last_used_ms = Some(
+                row.bucket
+                    .last_used_ms
+                    .map_or(event.timestamp, |last| last.max(event.timestamp)),
+            );
+        }
+    }
+    let mut keys: Vec<Value> = rows
+        .into_iter()
+        .map(|(id, row)| {
+            let live_row = live.iter().find(|(live_id, _, _, _)| *live_id == id);
+            let (name, key, display, active) = if id.is_empty() {
+                (
+                    "No client key".to_string(),
+                    "***".to_string(),
+                    String::new(),
+                    false,
+                )
+            } else if let Some((_, live_name, live_display, live_active)) = live_row {
+                (
+                    if live_name.is_empty() {
+                        row.name.clone()
+                    } else {
+                        live_name.clone()
+                    },
+                    row.display.clone(),
+                    live_display.clone(),
+                    *live_active,
+                )
+            } else {
+                (
+                    if row.name.is_empty() {
+                        "Deleted key".to_string()
+                    } else {
+                        row.name.clone()
+                    },
+                    row.display.clone(),
+                    row.display.clone(),
+                    false,
+                )
+            };
+            json!({
+                "id": id,
+                "name": name,
+                "key": key,
+                "keyDisplay": display,
+                "active": active,
+                "requests": row.bucket.requests,
+                "errors": row.bucket.errors,
+                "promptTokens": row.bucket.prompt_tokens,
+                "completionTokens": row.bucket.completion_tokens,
+                "cachedTokens": row.bucket.cached_tokens,
+                "cost": num(row.bucket.cost),
+                "lastUsed": row.bucket.last_used_ms.map_or_else(String::new, rfc3339_s),
+            })
+        })
+        .collect();
+    keys.sort_by(|a, b| {
+        let cost = |v: &Value| v["cost"].as_f64().unwrap_or(0.0);
+        let requests = |v: &Value| v["requests"].as_i64().unwrap_or(0);
+        cost(b)
+            .partial_cmp(&cost(a))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(requests(b).cmp(&requests(a)))
+    });
+    let total = |field: &str| -> i64 { keys.iter().filter_map(|k| k[field].as_i64()).sum() };
     json!({
         "period": window.label(period),
-        "keys": [],
+        "keys": keys,
         "totals": {
-            "requests": 0,
-            "errors": 0,
-            "promptTokens": 0,
-            "completionTokens": 0,
-            "cachedTokens": 0,
-            "cost": 0,
+            "requests": total("requests"),
+            "errors": total("errors"),
+            "promptTokens": total("promptTokens"),
+            "completionTokens": total("completionTokens"),
+            "cachedTokens": total("cachedTokens"),
+            "cost": num(keys.iter().filter_map(|k| k["cost"].as_f64()).sum()),
         },
     })
 }
@@ -2288,14 +2428,17 @@ mod tests {
         assert_eq!(connection_usage_view("").0, 400);
         assert_eq!(connection_usage_view("codex-1").0, 404);
 
-        let keys = usage_api_keys_view("7d", now(), &tz);
+        let keys = usage_api_keys_view(&[], &[], "7d", now(), &tz);
         assert_eq!(keys["period"], json!("7d"));
         assert_eq!(keys["keys"], json!([]));
         assert_eq!(
-            usage_api_keys_view("all", now(), &tz)["period"],
+            usage_api_keys_view(&[], &[], "all", now(), &tz)["period"],
             json!("all")
         );
-        assert_eq!(usage_api_keys_view("", now(), &tz)["period"], json!(""));
+        assert_eq!(
+            usage_api_keys_view(&[], &[], "", now(), &tz)["period"],
+            json!("")
+        );
 
         let cache = cache_stats_view(Some("30d"), None, None, now(), &tz);
         assert_eq!(cache["promptCache"]["period"], json!("30d"));
@@ -2319,5 +2462,54 @@ mod tests {
         assert!(compression.get("bySkipReason").is_none());
         let legacy = compression_analytics_view(None, Some("all"), now(), &tz);
         assert_eq!(legacy["period"], json!("all"));
+    }
+    #[test]
+    fn usage_by_key_buckets_live_deleted_and_local() {
+        let tz = Tz::fixed(0);
+        let mut keyed = event(1, now(), "zen", "big-pickle", "ok");
+        keyed.api_key_id = "key-1".to_string();
+        keyed.api_key_name = "Buyer A".to_string();
+        keyed.api_key_display = "sk-a•••1234".to_string();
+        keyed.cost = 0.5;
+        let mut deleted = event(2, now(), "zen", "big-pickle", "ok");
+        deleted.api_key_id = "key-gone".to_string();
+        deleted.api_key_name = "Buyer Gone".to_string();
+        deleted.api_key_display = "sk-g•••9999".to_string();
+        let local = event(3, now(), "zen", "big-pickle", "ok");
+        let mut failed = event(4, now(), "zen", "big-pickle", "error");
+        failed.api_key_id = "key-1".to_string();
+        let events = vec![keyed, deleted, local, failed];
+        let live = vec![(
+            "key-1".to_string(),
+            "Buyer A".to_string(),
+            "sk-a•••1234".to_string(),
+            true,
+        )];
+        let view = usage_api_keys_view(&events, &live, "all", now(), &tz);
+        let keys = view["keys"].as_array().expect("keys");
+        assert_eq!(keys.len(), 3, "{view}");
+        let by_id = |id: &str| keys.iter().find(|k| k["id"] == id).expect("bucket");
+        assert_eq!(by_id("key-1")["requests"], json!(2));
+        assert_eq!(by_id("key-1")["errors"], json!(1));
+        assert_eq!(by_id("key-1")["active"], json!(true));
+        assert_eq!(by_id("key-1")["name"], json!("Buyer A"));
+        // Deleted key: history retained, snapshot label, inactive.
+        assert_eq!(by_id("key-gone")["name"], json!("Buyer Gone"));
+        assert_eq!(by_id("key-gone")["active"], json!(false));
+        assert_eq!(by_id("key-gone")["keyDisplay"], json!("sk-g•••9999"));
+        assert_eq!(by_id("")["name"], json!("No client key"));
+        assert_eq!(view["totals"]["requests"], json!(4));
+        // Stats byApiKey: keyed bucket keyed by id, local intact.
+        let stats = usage_stats_view(&events, &[], "24h", None, now(), &tz);
+        let by_key = &stats["byApiKey"];
+        assert_eq!(
+            by_key["key-1|big-pickle|opencode"]["keyName"],
+            json!("Buyer A"),
+            "{by_key}"
+        );
+        assert_eq!(
+            by_key["local-no-key|big-pickle|opencode"]["apiKeyMasked"],
+            json!("local-no-key")
+        );
     }
 }

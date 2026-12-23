@@ -4,6 +4,37 @@
 
 ### Added
 
+- Client API key enforcement (unit 1a-ii): once any key is
+  stored, the engine lanes (`GET /v1/models`,
+  `POST /v1/chat/completions`, `POST /v1/messages`,
+  `POST /v1/responses`, `POST /responses`) require it — no
+  loopback exemption — while `/health` stays public and the
+  dashboard is unchanged until login lands (1a-iii). With
+  zero stored keys auth stays off, so existing installs are
+  never locked out, and deleting the last key reopens the
+  lanes; a toggled-off key keeps enforcement on and answers
+  inactive. Keys are accepted via `Authorization: Bearer`
+  or `X-API-Key`, and via `?key=`/`?apiKey=` only on
+  streaming turns (the secret is never logged — request
+  traces carry the path without the query string). A
+  corrupt or unreadable keys database fails closed with a
+  named 503 instead of opening the lanes. Revocation is
+  immediate (database lookup every request, no cache).
+  Repeated failed attempts from one IP back off with
+  429 + `Retry-After` after 10 failures in 60 seconds,
+  while a correct key from that IP always works. Usage is
+  attributed per key: activity events carry the key id and
+  a name snapshot (deleted keys keep a labeled history
+  bucket), the usage-by-key view is real, and
+  `usedCount`/`lastUsedAt` update coalesced (one write per
+  5 seconds per key, never through the credential backup).
+  The two silent state changes warn explicitly: deleting
+  the last key returns a `warning` that auth is now off
+  (plus an audit log line), toggling off the last active
+  key returns a `warning` that `/v1` will 401, and
+  `doctor` mirrors the no-active-key state. The dashboard
+  does not surface these warnings yet (1a-iii).
+
 - Client API keys, storage + dashboard CRUD (unit 1a-i;
   enforcement is 1a-ii): keys now live in their own
   `<data_dir>/keys.sqlite3` (0600, WAL), separate from the

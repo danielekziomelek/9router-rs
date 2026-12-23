@@ -98,6 +98,19 @@ pub struct Event {
     pub failover_from: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub client: String,
+    /// Client API key id that authenticated the request
+    /// (1a-ii); empty for local/no-key and pre-1a-ii events.
+    /// Failed auth records no event at all, so this is never
+    /// set from an unverified presentation.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub api_key_id: String,
+    /// Key name snapshot at serve time, so a deleted key's
+    /// history bucket stays labeled.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub api_key_name: String,
+    /// Masked key display snapshot (`sk-a•••1234`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub api_key_display: String,
 }
 
 /// A completed request to record; the store owns id and timestamp
@@ -122,6 +135,9 @@ pub struct Input {
     pub tool_calls: Option<i64>,
     pub failover_from: String,
     pub client: String,
+    pub api_key_id: String,
+    pub api_key_name: String,
+    pub api_key_display: String,
 }
 
 /// A live in-flight request (`activity.InFlight`).
@@ -751,6 +767,9 @@ impl ActivityStore {
             tool_calls: input.tool_calls,
             failover_from: input.failover_from,
             client: input.client,
+            api_key_id: input.api_key_id,
+            api_key_name: input.api_key_name,
+            api_key_display: input.api_key_display,
         };
         self.next_id += 1;
         self.recent.push(event.clone());
@@ -1507,6 +1526,8 @@ fn insert_event_db(conn: &rusqlite::Connection, event: &Event) -> rusqlite::Resu
         "toolCalls": event.tool_calls,
         "failoverFrom": event.failover_from,
         "client": event.client,
+        "apiKeyId": event.api_key_id,
+        "apiKeyName": event.api_key_name,
     })
     .to_string();
     let stamp = rfc3339_ms(event.timestamp);
@@ -1514,7 +1535,7 @@ fn insert_event_db(conn: &rusqlite::Connection, event: &Event) -> rusqlite::Resu
         "INSERT OR IGNORE INTO usageHistory(id,timestamp,provider,model,connectionId,\
          apiKey,endpoint,promptTokens,completionTokens,cost,status,tokens,meta,\
          clientKey,sessionTag,tags) \
-         VALUES(?1,?2,?3,?4,'','',?5,?6,?7,?8,?9,?10,?11,'','','')",
+         VALUES(?1,?2,?3,?4,'','',?5,?6,?7,?8,?9,?10,?11,?12,'','')",
         rusqlite::params![
             event.id,
             stamp,
@@ -1527,6 +1548,7 @@ fn insert_event_db(conn: &rusqlite::Connection, event: &Event) -> rusqlite::Resu
             event.status,
             tokens,
             meta,
+            event.api_key_display,
         ],
     )?;
     let data = go_marshal(event).unwrap_or_else(|| "{}".to_string());
