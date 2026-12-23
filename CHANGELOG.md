@@ -33,7 +33,21 @@
   (plus an audit log line), toggling off the last active
   key returns a `warning` that `/v1` will 401, and
   `doctor` mirrors the no-active-key state. The dashboard
-  does not surface these warnings yet (1a-iii).
+  does not surface these warnings yet (1a-iii). Device
+  PASS 2026-12-23 (Termux): CI run 51312287192, artifact
+  sha256:881e7367… attestation verified on device; health
+  ok, doctor bind loopback ok / keys none; no-keys models
+  200, create 200, no-key 401 on all five lanes, health
+  200, bad key 401, good-key models/chat 200, stream
+  query-key 200, secret absent from responses and log,
+  usage bucket `probe-1aii` active (2 requests);
+  toggle-off-last warning + doctor WARNING (0 active) +
+  401 inactive, toggle-on no warning, rotate old 401 /
+  new 200, delete-last warning (auth off) + models 200
+  with deleted history retained inactive; corrupt-DB leg
+  (backup taken first) health 200 / models 503 / doctor
+  ERROR, restored health/models 200, doctor keys none,
+  final health ok.
 
 - Client API keys, storage + dashboard CRUD (unit 1a-i;
   enforcement is 1a-ii): keys now live in their own
