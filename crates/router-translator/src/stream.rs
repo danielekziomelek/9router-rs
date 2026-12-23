@@ -402,6 +402,162 @@ fn frame_payloads(frame: &str) -> Vec<String> {
     payloads
 }
 
+/// Go `maxPendingJSON` (`usage.go:67` @`82f140b`): a single held
+/// split-JSON fragment is capped at `1 MiB`.
+pub const MAX_PENDING_JSON: usize = 1 << 20;
+
+/// Outcome of feeding one SSE `data:` payload to
+/// [`PendingJsonRejoiner`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum PendingJson {
+    /// A complete payload, ready to parse.
+    Complete(String),
+    /// Truncated JSON prefix held for its continuation (Go
+    /// `pendingJSON`): emit nothing for this frame.
+    Held,
+    /// Named failure: malformed (not a truncated prefix) or the
+    /// held fragment reached [`MAX_PENDING_JSON`]. The fragment is
+    /// dropped; the caller skips the frame. Go returns an unmarshal
+    /// error here; the handler lanes skip-and-continue, so the
+    /// failure is named in the variant instead of silent.
+    Dropped(&'static str),
+}
+
+/// Split-JSON SSE rejoin (Go `pendingJSON`,
+/// `response_stream.go:68-92` @`82f140b`): some upstreams split one
+/// JSON object across multiple SSE events. A payload that fails to
+/// parse as a truncated prefix is held and prepended to the next
+/// payload; a malformed payload or one at/over the cap is dropped
+/// with a named reason. One rejoiner per stream (Go keys by
+/// session; the encoder lanes are already per-request).
+#[derive(Debug, Default)]
+pub struct PendingJsonRejoiner {
+    pending: String,
+}
+
+impl PendingJsonRejoiner {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, data: &str) -> PendingJson {
+        let joined = if self.pending.is_empty() {
+            data.to_string()
+        } else {
+            let mut j = std::mem::take(&mut self.pending);
+            j.push_str(data);
+            j
+        };
+        if Value::parse(&joined).is_ok() {
+            return PendingJson::Complete(joined);
+        }
+        if !is_truncated_json_prefix(&joined) {
+            return PendingJson::Dropped("malformed stream chunk JSON");
+        }
+        if joined.len() >= MAX_PENDING_JSON {
+            return PendingJson::Dropped("split-JSON fragment exceeded `1 MiB` cap");
+        }
+        self.pending = joined;
+        PendingJson::Held
+    }
+
+    /// End of stream with a fragment still held: named failure,
+    /// fragment dropped (Go prunes it stale; nothing is emitted).
+    pub fn finish(&mut self) -> Option<&'static str> {
+        if self.pending.is_empty() {
+            None
+        } else {
+            self.pending.clear();
+            Some("split-JSON fragment never completed")
+        }
+    }
+}
+
+/// Whether `text` is a valid JSON prefix cut mid-value (Go
+/// `isTruncatedJSON`: "unexpected end of JSON input"), as opposed
+/// to malformed data. Structural scan: bracket stack, string and
+/// escape state, partial `true`/`false`/`null` literals. A complete
+/// value, a bracket mismatch, or an invalid token is not truncated.
+#[must_use]
+pub fn is_truncated_json_prefix(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut stack: Vec<u8> = Vec::new();
+    let mut i = 0;
+    let mut saw_value = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\t' | b'\n' | b'\r' | b':' | b',' => i += 1,
+            b'{' | b'[' => {
+                stack.push(bytes[i]);
+                saw_value = true;
+                i += 1;
+            }
+            b'}' | b']' => {
+                let want = if bytes[i] == b'}' { b'{' } else { b'[' };
+                if stack.pop() != Some(want) {
+                    return false;
+                }
+                i += 1;
+            }
+            b'"' => {
+                saw_value = true;
+                i += 1;
+                let mut closed = false;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'\\' => i += 2,
+                        b'"' => {
+                            closed = true;
+                            i += 1;
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                if !closed {
+                    return true; // cut mid-string
+                }
+            }
+            b't' | b'f' | b'n' => {
+                saw_value = true;
+                let lit: &[u8] = match bytes[i] {
+                    b't' => b"true",
+                    b'f' => b"false",
+                    _ => b"null",
+                };
+                let rest = &bytes[i..];
+                if rest.len() < lit.len() {
+                    return lit.starts_with(rest);
+                }
+                if !rest.starts_with(lit) {
+                    return false;
+                }
+                i += lit.len();
+            }
+            b'-' | b'0'..=b'9' => {
+                saw_value = true;
+                while i < bytes.len()
+                    && matches!(bytes[i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+                {
+                    i += 1;
+                }
+            }
+            _ => return false,
+        }
+    }
+    saw_value && !stack.is_empty()
+}
+
+/// Buffered-sanitize bounds (Pax should-fix, DoS-shaped): tool
+/// argument fragments are buffered whole until `finish`, so one
+/// tool, all parallel tools, and the DSML buffer are each capped.
+/// Overflow is a named terminal failure (error frame at `finish`),
+/// never silent truncation of args a client would execute.
+pub const MAX_TOOL_ARG_BYTES: usize = 1 << 20;
+pub const MAX_TOTAL_ARG_BYTES: usize = 4 << 20;
+pub const MAX_DSML_BUFFER_BYTES: usize = 1 << 20;
+
 // ---------- Anthropic stream encoder ----------
 
 struct AnthTool {
@@ -617,6 +773,8 @@ pub struct AnthropicEncoder {
     /// Argument fragments per tool index, including fragments that
     /// arrive before the call registers (Go `ToolArgBuffers`).
     arg_buffers: HashMap<i64, String>,
+    arg_bytes_total: usize,
+    buffer_overflow: Option<&'static str>,
     input_tokens: i64,
     output_tokens: i64,
     cached_tokens: i64,
@@ -655,6 +813,8 @@ impl AnthropicEncoder {
             tool_calls: HashMap::new(),
             tool_order: Vec::new(),
             arg_buffers: HashMap::new(),
+            arg_bytes_total: 0,
+            buffer_overflow: None,
             input_tokens: 0,
             output_tokens: 0,
             cached_tokens: 0,
@@ -935,7 +1095,12 @@ impl AnthropicEncoder {
         let content_text = content_parts(&get(&delta, "content")).0;
         if !content_text.is_empty() {
             if self.dsml_buffered {
-                self.dsml_buffer.push_str(&content_text);
+                if self.dsml_buffer.len() + content_text.len() > MAX_DSML_BUFFER_BYTES {
+                    self.buffer_overflow
+                        .get_or_insert("DSML buffer exceeded `1 MiB` cap");
+                } else {
+                    self.dsml_buffer.push_str(&content_text);
+                }
             } else {
                 let combined = format!("{}{content_text}", self.dsml_buffer);
                 if let Some(at) = crate::dsml::any_open_index(&combined) {
@@ -1026,7 +1191,20 @@ impl AnthropicEncoder {
                 if let Some(args) = as_str(&get(&get(&tc, "function"), "arguments"))
                     && !args.is_empty()
                 {
-                    self.arg_buffers.entry(ti).or_default().push_str(args);
+                    let buf = self.arg_buffers.entry(ti).or_default();
+                    if buf.len() + args.len() > MAX_TOOL_ARG_BYTES
+                        || self.arg_bytes_total + args.len() > MAX_TOTAL_ARG_BYTES
+                    {
+                        // Abort mid-tool: drop further fragments,
+                        // finish() fails named instead of emitting
+                        // truncated args.
+                        self.buffer_overflow.get_or_insert(
+                            "tool argument buffer exceeded cap (1 MiB/tool, 4 MiB total)",
+                        );
+                    } else {
+                        buf.push_str(args);
+                        self.arg_bytes_total += args.len();
+                    }
                 }
             }
         }
@@ -1052,6 +1230,9 @@ impl AnthropicEncoder {
     pub fn finish(&mut self) -> Vec<String> {
         if self.finished {
             return Vec::new();
+        }
+        if let Some(reason) = self.buffer_overflow {
+            return self.fail(reason);
         }
         self.finished = true;
         if !self.started && !self.seeded && !self.saw_choice {
@@ -3785,5 +3966,73 @@ mod tests {
         let out = filter.rewrite_frame(frame);
         assert!(!out.contains("tool_calls\":[{"), "{out}");
         assert!(out.contains("\"finish_reason\":\"stop\""), "{out}");
+    }
+
+    #[test]
+    fn pending_json_rejoin_and_bounds() {
+        // Split at every byte of a chunk payload: held then complete,
+        // rejoined payload identical (Go pendingJSON semantics).
+        let payload = r#"{"id":"chatcmpl-1","model":"m","choices":[{"delta":{"content":"hi \"x\" true 12.5"},"finish_reason":"stop"}]}"#;
+        for cut in 1..payload.len() {
+            if !payload.is_char_boundary(cut) {
+                continue;
+            }
+            let mut r = PendingJsonRejoiner::new();
+            assert_eq!(r.push(&payload[..cut]), PendingJson::Held, "cut {cut}");
+            assert_eq!(
+                r.push(&payload[cut..]),
+                PendingJson::Complete(payload.to_string()),
+                "cut {cut}"
+            );
+        }
+        // Three-way split, malformed, mismatch, never-completed.
+        let mut r = PendingJsonRejoiner::new();
+        assert_eq!(r.push("{\"a\":"), PendingJson::Held);
+        assert_eq!(r.push("[1,"), PendingJson::Held);
+        assert_eq!(r.push("2]}"), PendingJson::Complete("{\"a\":[1,2]}".into()));
+        assert_eq!(
+            PendingJsonRejoiner::new().push("{nope}"),
+            PendingJson::Dropped("malformed stream chunk JSON")
+        );
+        assert_eq!(
+            PendingJsonRejoiner::new().push("{]"),
+            PendingJson::Dropped("malformed stream chunk JSON")
+        );
+        let mut r = PendingJsonRejoiner::new();
+        assert_eq!(r.push("{\"a\":1"), PendingJson::Held);
+        assert_eq!(r.finish(), Some("split-JSON fragment never completed"));
+        // Cap: fragment at/over 1 MiB dropped named, not held.
+        let big = format!("{{\"a\":\"{}\"", "x".repeat(MAX_PENDING_JSON));
+        assert_eq!(
+            PendingJsonRejoiner::new().push(&big),
+            PendingJson::Dropped("split-JSON fragment exceeded `1 MiB` cap")
+        );
+        assert!(!is_truncated_json_prefix("{}"));
+        assert!(!is_truncated_json_prefix(""));
+        assert!(is_truncated_json_prefix("{\"a\": tru"));
+    }
+
+    #[test]
+    fn buffered_arg_bounds_named_failure() {
+        let chunk = |args: &str| {
+            Value::parse(&format!(
+                r#"{{"id":"chatcmpl-1","model":"m","choices":[{{"delta":{{"tool_calls":[{{"index":0,"id":"c1","function":{{"name":"Bash","arguments":{}}}}}] }},"finish_reason":null}}]}}"#,
+                crate::value::Value::String(args.to_string()).to_json_string()
+            ))
+            .expect("chunk")
+        };
+        // Per-tool cap: abort mid-tool, finish fails named, no
+        // truncated input_json_delta emitted.
+        let mut enc = AnthropicEncoder::new("m", None);
+        enc.push(&chunk(&"x".repeat(MAX_TOOL_ARG_BYTES)));
+        enc.push(&chunk("more"));
+        let out = enc.finish().join("");
+        assert!(out.contains("tool argument buffer exceeded cap"), "{out}");
+        assert!(!out.contains("input_json_delta"), "{out}");
+        // Under cap still flushes sanitized delta.
+        let mut enc = AnthropicEncoder::new("m", None);
+        enc.push(&chunk("{\"command\":\"ls\"}"));
+        let out = enc.finish().join("");
+        assert!(out.contains("input_json_delta"), "{out}");
     }
 }

@@ -3823,8 +3823,8 @@ use router_translator::responses_endpoint::{
     err_body, responses_turn_to_chat_body, sse_error_message,
 };
 use router_translator::stream::{
-    AnthropicEncoder, ChatStreamDecoder, ChatToolCallFilter, ResponsesEncoder, SseFrameSplitter,
-    frame_data,
+    AnthropicEncoder, ChatStreamDecoder, ChatToolCallFilter, PendingJson, PendingJsonRejoiner,
+    ResponsesEncoder, SseFrameSplitter, frame_data,
 };
 use router_translator::value::Value as TtValue;
 
@@ -3949,6 +3949,7 @@ fn fold_chat_sse(body: &[u8], model_id: &str, tools: FoldTools<'_>) -> Result<Tt
     let mut usage: Option<TtValue> = None;
     let mut stream_err = String::new();
     let mut calls: std::collections::BTreeMap<i64, FoldCall> = std::collections::BTreeMap::new();
+    let mut rejoiner = PendingJsonRejoiner::new();
     for frame in split_frames(body) {
         let Some(data) = frame_data(&frame) else {
             continue;
@@ -3956,6 +3957,12 @@ fn fold_chat_sse(body: &[u8], model_id: &str, tools: FoldTools<'_>) -> Result<Tt
         if data == "[DONE]" {
             break;
         }
+        // Split-JSON rejoin (Go pendingJSON); held/dropped frames
+        // emit nothing, dropped carries its named reason in the
+        // translator variant.
+        let PendingJson::Complete(data) = rejoiner.push(&data) else {
+            continue;
+        };
         let Ok(chunk) = TtValue::parse(&data) else {
             continue;
         };
@@ -4251,6 +4258,7 @@ fn transform_anthropic_reply(
     let mut out = String::new();
     let mut started = false;
     let mut failed: Option<String> = None;
+    let mut rejoiner = PendingJsonRejoiner::new();
     for frame in split_frames(&body) {
         let Some(data) = frame_data(&frame) else {
             continue;
@@ -4258,6 +4266,9 @@ fn transform_anthropic_reply(
         if data == "[DONE]" {
             break;
         }
+        let PendingJson::Complete(data) = rejoiner.push(&data) else {
+            continue;
+        };
         let Ok(chunk) = TtValue::parse(&data) else {
             continue;
         };
@@ -4438,6 +4449,7 @@ fn transform_responses_reply(
     encoder.set_custom_tool_names(custom_tool_names);
     let mut out = String::new();
     let mut failed: Option<String> = None;
+    let mut rejoiner = PendingJsonRejoiner::new();
     for frame in split_frames(&body) {
         let Some(data) = frame_data(&frame) else {
             continue;
@@ -4445,6 +4457,9 @@ fn transform_responses_reply(
         if data == "[DONE]" {
             continue;
         }
+        let PendingJson::Complete(data) = rejoiner.push(&data) else {
+            continue;
+        };
         let Ok(chunk) = TtValue::parse(&data) else {
             continue;
         };

@@ -4,6 +4,13 @@
 
 ### Fixed
 
+- Split-JSON SSE chunks (one JSON object across multiple events)
+  are rejoined instead of dropped on Anthropic/Responses/fold
+  lanes, capped at 1 MiB with named drop reasons. Buffered tool
+  arguments are capped (1 MiB/tool, 4 MiB total, DSML 1 MiB);
+  overflow fails the stream with a named error instead of
+  emitting truncated arguments.
+
 - Anthropic streaming buffers tool arguments and emits one
   sanitized `input_json_delta` per tool at finish (no raw
   fragments), streams prose until a DSML marker then flushes
