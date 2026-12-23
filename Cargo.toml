@@ -35,7 +35,7 @@ futures-core = "0.3.34"
 # build-time PATH shim is documented in docs/PORTING.md.
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = { version = "1.0.157", features = ["preserve_order"] }
+serde_json = { version = "1.0.157", features = ["preserve_order", "raw_value"] }
 thiserror = "2.0.21"
 tokio = { version = "1.55.0", features = ["full"] }
 tracing = "0.1.45"

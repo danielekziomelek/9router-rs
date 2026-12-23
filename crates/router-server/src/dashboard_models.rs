@@ -38,7 +38,9 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use router_core::config_store::{Combo, combo_id};
-use router_core::pricing::{UserPricing, build_openrouter_pricing, canonical_provider};
+use router_core::pricing::{
+    SyncedPricing, UserPricing, build_openrouter_pricing, canonical_provider,
+};
 use router_providers::zen_catalog::ModelDef;
 use serde_json::{Map, Value, json};
 
@@ -425,8 +427,9 @@ pub(crate) fn model_pricing_value(
     provider: &str,
     model: &str,
     user: &UserPricing,
+    synced: &SyncedPricing,
 ) -> Option<Value> {
-    build_openrouter_pricing(provider, model, user)
+    build_openrouter_pricing(provider, model, user, synced)
         .and_then(|pricing| serde_json::to_value(pricing).ok())
 }
 
@@ -476,9 +479,10 @@ pub(crate) fn combo_pricing_value(
     combos: &[Combo],
     combo: &Combo,
     user: &UserPricing,
+    synced: &SyncedPricing,
 ) -> Option<Value> {
     let (provider, model) = first_leaf_seed(catalog, combos, combo, 0)?;
-    model_pricing_value(&provider, &model, user)
+    model_pricing_value(&provider, &model, user, synced)
 }
 
 /// `GET /api/models`: Go's all-mode list envelope
@@ -492,6 +496,7 @@ pub fn models_list_view(
     combos: &[Combo],
     raw: &Map<String, Value>,
     user: &UserPricing,
+    synced: &SyncedPricing,
 ) -> Value {
     let mut data = Vec::new();
     for (id, entry) in published(catalog, combos, raw) {
@@ -507,7 +512,7 @@ pub fn models_list_view(
                     object["context_length"] = json!(context);
                     object["max_completion_tokens"] = json!(output);
                 }
-                if let Some(pricing) = combo_pricing_value(catalog, combos, combo, user) {
+                if let Some(pricing) = combo_pricing_value(catalog, combos, combo, user, synced) {
                     object["pricing"] = pricing;
                 }
                 object
@@ -546,7 +551,7 @@ pub fn models_list_view(
                     object["thinking_levels"] = json!(levels);
                 }
                 if let Some(pricing) =
-                    model_pricing_value(&canonical_provider(&model.source), &model.id, user)
+                    model_pricing_value(&canonical_provider(&model.source), &model.id, user, synced)
                 {
                     object["pricing"] = pricing;
                 }
@@ -1483,6 +1488,7 @@ mod tests {
             &[combo("fast", &["iceman-free", "kilo-auto/free"])],
             &raw(json!({})),
             &UserPricing::empty(),
+            &SyncedPricing::empty(),
         );
         assert_eq!(view["object"], "list");
         assert_eq!(view["mode"], "all");

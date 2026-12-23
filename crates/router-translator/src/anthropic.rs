@@ -1432,6 +1432,7 @@ mod tests {
             "zen",
             "claude-sonnet-4.5",
             router_core::pricing::UserPricing::empty(),
+            router_core::pricing::SyncedPricing::empty_arc(),
         );
         let msg = openai_completion_to_anthropic_message_priced(&resp, &seed).to_json_string();
         // Flat cached wins over nested; input splits cached out.
@@ -1448,7 +1449,12 @@ mod tests {
         );
         // Free and unpriced omit cost exactly.
         for model in ["big-pickle", "no-such-model-xyz"] {
-            let seed = PricingSeed::new("zen", model, router_core::pricing::UserPricing::empty());
+            let seed = PricingSeed::new(
+                "zen",
+                model,
+                router_core::pricing::UserPricing::empty(),
+                router_core::pricing::SyncedPricing::empty_arc(),
+            );
             let msg = openai_completion_to_anthropic_message_priced(&resp, &seed).to_json_string();
             assert!(!msg.contains(r#""cost":"#), "{model}: {msg}");
         }

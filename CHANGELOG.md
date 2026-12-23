@@ -4,6 +4,33 @@
 
 ### Added
 
+- Synced-catalog pricing from models.dev: the router now
+  syncs list prices in the background (first pass 30s after
+  serve, then every 24h, ETag-aware, 50MiB cap, plain
+  non-lane client) into `<data_dir>/model-catalog.json`
+  (0600, atomic), loads the cache at boot, and resolves
+  overlay > provider table > free > synced > canonical >
+  patterns — free ids (`big-pickle`, `cline-free/…`) stay
+  zero even against a paid synced row, and a synced miss
+  falls through to the static tables with no invented rate.
+  Malformed/negative/incomplete rows drop and count instead
+  of failing the sync; failures keep the previous snapshot.
+  `doctor` labels the source: `pricing catalog: models.dev
+  cache … synced … (age …, fresh/stale) rows N malformed M
+  last error: …`, with absent/malformed/off explicit, plus
+  the keying truth on every line: synced prices the Zen
+  lane via models.dev `opencode` rows only — `kc`/
+  `kilocode` never reaches `kilo` rows (Go keying gap
+  preserved), so the Kilo lane is priced by the static
+  tables/overlay, not the synced catalog.
+  `ROUTER_CATALOG_SYNC=off` stops the refresh (a seeded
+  cache still prices). Pricing only: modalities/limits are
+  not synced, but a foreign cache's `models`/`providers`
+  sections survive every rewrite verbatim. Parse memory is
+  bounded (raw JSON slices, no whole-body DOM): 13.5MiB
+  peak on the live 7.4MB catalog, 68.3MiB at the 50MiB cap
+  scale.
+
 - A1 activity SQLite dual-write: usage history now also
   lands in a bundled-SQLite store
   (`activity/activity.sqlite3`, Go-named
@@ -41,9 +68,7 @@
   `cost`/`cost_details` stamp, activity/dashboard cost, and
   OpenRouter-shaped pricing on `/v1/models` + `/api/models`
   (combo inherits first leaf). Free/unpriced models omit
-  cost exactly; no rate is invented. The models.dev
-  synced-catalog layer is a named remainder — static tables
-  are a dated snapshot.
+  cost exactly; no rate is invented.
 
 ### Fixed
 

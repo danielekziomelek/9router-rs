@@ -310,6 +310,10 @@ fn main() -> anyhow::Result<()> {
             );
             println!("data dir: {}", config.data_dir.display());
             println!("{}", router_server::activity::doctor_line(&config.data_dir));
+            println!(
+                "{}",
+                router_server::catalog_sync::doctor_line(&config.data_dir)
+            );
             print_stored_config(&config);
             for provider in router_providers::descriptors() {
                 println!(

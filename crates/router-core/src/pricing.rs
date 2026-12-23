@@ -8,10 +8,14 @@
 //!
 //! Deliberate divergences, recorded in `docs/PORTING.md`:
 //!
-//! - The models.dev synced-catalog layer Go resolves between the
-//!   provider table and the free/canonical tables is not ported
-//!   in this unit; the static tables are a dated snapshot and
-//!   the sync layer is a named remainder. No rate is invented.
+//! - The models.dev synced-catalog layer (see
+//!   `pricing_synced`) resolves after the free check, not
+//!   before it as in Go: free wins over synced for
+//!   `big-pickle`-class ids, JS-aligned for `cline-free/`
+//!   (JS checks synced only when not free, cline-free only).
+//!   Overlay and the provider table still beat synced, as in
+//!   both. No rate is invented: a synced miss falls through
+//!   to the static tables exactly as before.
 //! - The user overlay is passed explicitly instead of Go's
 //!   process-global map, and lane spellings (`zen`/`oc`,
 //!   `kilo`/`kc`) canonicalize to `opencode`/`kilocode` so one
@@ -29,11 +33,19 @@
 //! negative standard rate).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::Serialize;
 
+#[path = "pricing_synced.rs"]
+mod synced;
 #[path = "pricing_tables.rs"]
 mod tables;
+
+pub use synced::{
+    CatalogCache, SyncedLongContext, SyncedPrice, SyncedPricing, catalog_base_id,
+    catalog_provider_keys, format_rfc3339_ms, parse_rfc3339_ms, resolve_alias,
+};
 
 use tables::{MODEL_PRICING, PATTERN_PRICING, PROVIDER_PRICING};
 
@@ -255,20 +267,35 @@ impl UserPricing {
 /// model, and the overlay snapshot taken when the turn was
 /// forwarded. One calculation feeds the Anthropic wire stamp
 /// and the activity ledger.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PricingSeed {
     pub provider: String,
     pub model: String,
     pub user: UserPricing,
+    /// Synced-catalog snapshot taken with the overlay; shared
+    /// (`Arc`) so seeding a turn never clones the price map.
+    pub synced: Arc<SyncedPricing>,
+}
+
+impl Default for PricingSeed {
+    fn default() -> Self {
+        Self {
+            provider: String::new(),
+            model: String::new(),
+            user: UserPricing::empty(),
+            synced: SyncedPricing::empty_arc(),
+        }
+    }
 }
 
 impl PricingSeed {
     #[must_use]
-    pub fn new(provider: &str, model: &str, user: UserPricing) -> Self {
+    pub fn new(provider: &str, model: &str, user: UserPricing, synced: Arc<SyncedPricing>) -> Self {
         Self {
             provider: canonical_provider(provider),
             model: model.to_string(),
             user,
+            synced,
         }
     }
 
@@ -281,7 +308,13 @@ impl PricingSeed {
         if self.provider.is_empty() || self.model.is_empty() {
             return None;
         }
-        estimate_cost_breakdown(&self.provider, &self.model, tokens, &self.user)
+        estimate_cost_breakdown(
+            &self.provider,
+            &self.model,
+            tokens,
+            &self.user,
+            &self.synced,
+        )
     }
 }
 
@@ -295,27 +328,38 @@ pub fn is_free_model(model: &str) -> bool {
     lower.starts_with("cline-free/") || lower == "big-pickle"
 }
 
-/// Go `GetPricingForModel` minus the synced-catalog layer
-/// (named remainder): user overlay, provider table, free
-/// namespace, canonical table (tail, then full id), ordered
-/// patterns; on a miss, one retry with the pricing suffix
-/// stripped (`[1m]`, codex `-review`).
+/// Go `GetPricingForModel` with the free check moved ahead
+/// of the synced layer (see the module divergences): user
+/// overlay, provider table, free namespace, synced catalog,
+/// canonical table (tail, then full id), ordered patterns;
+/// on a miss, one retry with the pricing suffix stripped
+/// (`[1m]`, codex `-review`), rerunning the whole chain.
 #[must_use]
-pub fn get_pricing(provider: &str, model: &str, user: &UserPricing) -> Option<ModelPricing> {
+pub fn get_pricing(
+    provider: &str,
+    model: &str,
+    user: &UserPricing,
+    synced: &SyncedPricing,
+) -> Option<ModelPricing> {
     if model.is_empty() {
         return None;
     }
-    if let Some(pricing) = resolve_exact(provider, model, user) {
+    if let Some(pricing) = resolve_exact(provider, model, user, synced) {
         return Some(pricing);
     }
     let stripped = strip_pricing_suffix(provider, model);
     if stripped != model && !stripped.is_empty() {
-        return resolve_exact(provider, &stripped, user);
+        return resolve_exact(provider, &stripped, user, synced);
     }
     None
 }
 
-fn resolve_exact(provider: &str, model: &str, user: &UserPricing) -> Option<ModelPricing> {
+fn resolve_exact(
+    provider: &str,
+    model: &str,
+    user: &UserPricing,
+    synced: &SyncedPricing,
+) -> Option<ModelPricing> {
     if let Some(pricing) = user.lookup(provider, model) {
         return Some(pricing);
     }
@@ -327,6 +371,9 @@ fn resolve_exact(provider: &str, model: &str, user: &UserPricing) -> Option<Mode
     }
     if is_free_model(model) {
         return Some(ModelPricing::default());
+    }
+    if let Some(pricing) = synced.lookup(provider, model) {
+        return Some(pricing);
     }
     let base = model.rsplit('/').next().unwrap_or(model);
     for key in [base, model] {
@@ -526,8 +573,9 @@ pub fn estimate_cost_breakdown(
     model: &str,
     tokens: TokenCounts,
     user: &UserPricing,
+    synced: &SyncedPricing,
 ) -> Option<(CostBreakdown, f64)> {
-    let pricing = get_pricing(provider, model, user)?;
+    let pricing = get_pricing(provider, model, user, synced)?;
     Some(calculate_cost_breakdown(tokens, pricing))
 }
 
@@ -578,6 +626,7 @@ pub fn build_openrouter_pricing(
     provider: &str,
     model: &str,
     user: &UserPricing,
+    synced: &SyncedPricing,
 ) -> Option<OpenRouterPricing> {
     let lower = model.to_lowercase();
     if is_free_model(model) || lower.ends_with("-free") || lower.ends_with(":free") {
@@ -593,7 +642,7 @@ pub fn build_openrouter_pricing(
             reasoning: None,
         });
     }
-    let pricing = get_pricing(provider, model, user)?;
+    let pricing = get_pricing(provider, model, user, synced)?;
     Some(OpenRouterPricing {
         prompt: format_per_token_price(pricing.input_per_1m),
         completion: format_per_token_price(pricing.output_per_1m),
@@ -644,55 +693,130 @@ mod tests {
     fn resolution_order_and_free() {
         let empty = UserPricing::empty();
         // Canonical exact.
-        let p = get_pricing("opencode", "claude-sonnet-4.5", &empty).expect("canonical");
+        let p = get_pricing(
+            "opencode",
+            "claude-sonnet-4.5",
+            &empty,
+            &SyncedPricing::empty(),
+        )
+        .expect("canonical");
         assert_eq!(p.input_per_1m, 3.0);
         // Tail after vendor prefix.
-        let p = get_pricing("kilocode", "anthropic/claude-sonnet-4.5", &empty).expect("tail");
+        let p = get_pricing(
+            "kilocode",
+            "anthropic/claude-sonnet-4.5",
+            &empty,
+            &SyncedPricing::empty(),
+        )
+        .expect("tail");
         assert_eq!(p.input_per_1m, 3.0);
         // Provider table beats canonical.
-        let p = get_pricing("gh", "gpt-5.3-codex", &empty).expect("provider");
+        let p =
+            get_pricing("gh", "gpt-5.3-codex", &empty, &SyncedPricing::empty()).expect("provider");
         assert_eq!(p.cache_creation_per_1m, 1.75);
         // Free namespace and known-free price at zero, priced.
         assert!(
-            get_pricing("opencode", "big-pickle", &empty)
+            get_pricing("opencode", "big-pickle", &empty, &SyncedPricing::empty())
                 .expect("big-pickle")
                 .is_zero()
         );
         assert!(
-            get_pricing("opencode", "cline-free/claude-sonnet-4.5", &empty)
-                .expect("cline-free")
-                .is_zero()
+            get_pricing(
+                "opencode",
+                "cline-free/claude-sonnet-4.5",
+                &empty,
+                &SyncedPricing::empty()
+            )
+            .expect("cline-free")
+            .is_zero()
         );
         // Unpriced stays unpriced.
-        assert!(get_pricing("opencode", "no-such-model-xyz", &empty).is_none());
-        assert!(get_pricing("opencode", "", &empty).is_none());
+        assert!(
+            get_pricing(
+                "opencode",
+                "no-such-model-xyz",
+                &empty,
+                &SyncedPricing::empty()
+            )
+            .is_none()
+        );
+        assert!(get_pricing("opencode", "", &empty, &SyncedPricing::empty()).is_none());
     }
 
     #[test]
     fn pattern_order_case_and_shadowing() {
         let empty = UserPricing::empty();
         // Earlier pattern wins: *-codex-high before codex-*.
-        let p = get_pricing("opencode", "GPT-5-CODEX-HIGH", &empty).expect("pattern");
+        let p = get_pricing(
+            "opencode",
+            "GPT-5-CODEX-HIGH",
+            &empty,
+            &SyncedPricing::empty(),
+        )
+        .expect("pattern");
         assert_eq!(p.input_per_1m, 8.0);
         // * crosses slashes.
-        let p = get_pricing("opencode", "vendor/claude-opus-9", &empty).expect("slash");
+        let p = get_pricing(
+            "opencode",
+            "vendor/claude-opus-9",
+            &empty,
+            &SyncedPricing::empty(),
+        )
+        .expect("slash");
         assert_eq!(p.input_per_1m, 5.0);
     }
 
     #[test]
     fn suffix_stripping() {
         let empty = UserPricing::empty();
-        assert!(get_pricing("opencode", "claude-sonnet-4.5[1m]", &empty).is_some());
-        assert!(get_pricing("opencode", " claude-sonnet-4.5 [1M] ", &empty).is_some());
-        assert!(get_pricing("cx", "gpt-5.3-codex-review", &empty).is_some());
-        assert!(get_pricing("codex", "gpt-5.3-codex[1m]-review", &empty).is_some());
+        assert!(
+            get_pricing(
+                "opencode",
+                "claude-sonnet-4.5[1m]",
+                &empty,
+                &SyncedPricing::empty()
+            )
+            .is_some()
+        );
+        assert!(
+            get_pricing(
+                "opencode",
+                " claude-sonnet-4.5 [1M] ",
+                &empty,
+                &SyncedPricing::empty()
+            )
+            .is_some()
+        );
+        assert!(
+            get_pricing(
+                "cx",
+                "gpt-5.3-codex-review",
+                &empty,
+                &SyncedPricing::empty()
+            )
+            .is_some()
+        );
+        assert!(
+            get_pricing(
+                "codex",
+                "gpt-5.3-codex[1m]-review",
+                &empty,
+                &SyncedPricing::empty()
+            )
+            .is_some()
+        );
         // The slash / codex-auto-review exceptions only stop
         // the suffix retry; patterns may still price those ids
         // on their own (codex-* here), exactly as in Go.
-        assert!(get_pricing("cx", "codex-auto-review", &empty).is_some());
+        assert!(get_pricing("cx", "codex-auto-review", &empty, &SyncedPricing::empty()).is_some());
         // -free is never stripped to a paid rate via suffix,
         // though a pattern may still price the id itself.
-        let p = get_pricing("opencode", "claude-sonnet-4.5-free", &empty);
+        let p = get_pricing(
+            "opencode",
+            "claude-sonnet-4.5-free",
+            &empty,
+            &SyncedPricing::empty(),
+        );
         assert!(p.is_none() || (p.expect("pattern").input_per_1m - 3.0).abs() < 1e-12);
     }
 
@@ -705,7 +829,8 @@ mod tests {
         );
         // Lane spellings all hit the same row.
         for provider in ["zen", "oc", "opencode", "OPENCODE"] {
-            let p = get_pricing(provider, "paid-model", &user).expect(provider);
+            let p = get_pricing(provider, "paid-model", &user, &SyncedPricing::empty())
+                .expect(provider);
             assert_eq!(p.input_per_1m, 2.0);
         }
         // Overlay beats the free check and canonical table.
@@ -715,7 +840,7 @@ mod tests {
             ModelPricing::new(1.0, 1.0, 0.0, 0.0, 0.0),
         );
         assert_eq!(
-            get_pricing("opencode", "big-pickle", &user)
+            get_pricing("opencode", "big-pickle", &user, &SyncedPricing::empty())
                 .expect("overlay free")
                 .input_per_1m,
             1.0
@@ -727,9 +852,14 @@ mod tests {
             ModelPricing::new(9.0, 9.0, 0.0, 0.0, 0.0),
         );
         assert_eq!(
-            get_pricing("minimax-cn", "vendor/minimax-m4", &user)
-                .expect("cn tail")
-                .input_per_1m,
+            get_pricing(
+                "minimax-cn",
+                "vendor/minimax-m4",
+                &user,
+                &SyncedPricing::empty()
+            )
+            .expect("cn tail")
+            .input_per_1m,
             9.0
         );
         // Zero and invalid rows drop.
@@ -783,7 +913,8 @@ mod tests {
     #[test]
     fn long_context_threshold_boundary() {
         let empty = UserPricing::empty();
-        let pricing = get_pricing("opencode", "gpt-6-sol", &empty).expect("tiered");
+        let pricing =
+            get_pricing("opencode", "gpt-6-sol", &empty, &SyncedPricing::empty()).expect("tiered");
         let at = TokenCounts {
             prompt_tokens: 272_000,
             ..TokenCounts::default()
@@ -801,18 +932,133 @@ mod tests {
     #[test]
     fn openrouter_format_and_free_zero() {
         let empty = UserPricing::empty();
-        let p = build_openrouter_pricing("anthropic", "claude-sonnet-4.5", &empty).expect("priced");
+        let p = build_openrouter_pricing(
+            "anthropic",
+            "claude-sonnet-4.5",
+            &empty,
+            &SyncedPricing::empty(),
+        )
+        .expect("priced");
         assert_eq!(p.prompt, "0.000003");
         assert_eq!(p.completion, "0.000015");
         assert_eq!(p.input_cache_read.as_deref(), Some("0.0000003"));
         assert_eq!(p.input, 3.0);
         assert_eq!(p.cached, Some(0.3));
-        let free = build_openrouter_pricing("opencode", "iceman-free", &empty).expect("free");
+        let free =
+            build_openrouter_pricing("opencode", "iceman-free", &empty, &SyncedPricing::empty())
+                .expect("free");
         assert_eq!(free.prompt, "0");
         assert_eq!(free.input, 0.0);
-        assert!(build_openrouter_pricing("opencode", "no-such-model-xyz", &empty).is_none());
+        assert!(
+            build_openrouter_pricing(
+                "opencode",
+                "no-such-model-xyz",
+                &empty,
+                &SyncedPricing::empty()
+            )
+            .is_none()
+        );
         assert_eq!(format_per_token_price(0.0), "0");
         assert_eq!(format_per_token_price(1.25), "0.00000125");
         assert_eq!(format_per_token_price(0.0028), "0.0000000028");
+    }
+
+    #[test]
+    fn synced_resolution_order() {
+        // Synced rows for: a canonical model, a provider-table
+        // model, both free ids, and a pattern-only model.
+        let synced = SyncedPricing::parse_models_dev(
+            br#"{
+              "opencode": {"models": {
+                "claude-sonnet-4.5": {"cost": {"input": 99, "output": 99}},
+                "big-pickle": {"cost": {"input": 5, "output": 5}},
+                "cline-free/claude-sonnet-4.5": {"cost": {"input": 6, "output": 6}},
+                "gpt-5-codex-high": {"cost": {"input": 7, "output": 7}},
+                "synced-only-x": {"cost": {"input": 1.5, "output": 2.5}}
+              }},
+              "gh": {"models": {
+                "gpt-5.3-codex": {"cost": {"input": 88, "output": 88}}
+              }}
+            }"#,
+            0,
+        )
+        .expect("synced parse");
+        let empty = UserPricing::empty();
+        // Synced beats canonical (99, not the table's 3) and
+        // patterns (7, not *-codex-high's 8).
+        assert_eq!(
+            get_pricing("opencode", "claude-sonnet-4.5", &empty, &synced)
+                .expect("synced canonical")
+                .input_per_1m,
+            99.0
+        );
+        assert_eq!(
+            get_pricing("opencode", "gpt-5-codex-high", &empty, &synced)
+                .expect("synced pattern")
+                .input_per_1m,
+            7.0
+        );
+        // Provider table beats synced (gh row, not 88).
+        assert_eq!(
+            get_pricing("gh", "gpt-5.3-codex", &empty, &synced)
+                .expect("provider beats synced")
+                .cache_creation_per_1m,
+            1.75
+        );
+        // Free beats synced: the deliberate Go divergence.
+        // big-pickle and cline-free/<paid> stay zero even
+        // with a paid synced row under the same base.
+        assert!(
+            get_pricing("opencode", "big-pickle", &empty, &synced)
+                .expect("big-pickle free")
+                .is_zero()
+        );
+        assert!(
+            get_pricing("opencode", "cline-free/claude-sonnet-4.5", &empty, &synced)
+                .expect("cline-free free")
+                .is_zero()
+        );
+        // Overlay beats synced.
+        let user = overlay(
+            "opencode",
+            "synced-only-x",
+            ModelPricing::new(3.0, 4.0, 0.0, 0.0, 0.0),
+        );
+        assert_eq!(
+            get_pricing("opencode", "synced-only-x", &user, &synced)
+                .expect("overlay beats synced")
+                .input_per_1m,
+            3.0
+        );
+        // Synced-only model prices; suffix retry reruns the
+        // chain into the synced layer; miss falls through.
+        assert_eq!(
+            get_pricing("oc", "synced-only-x", &empty, &synced)
+                .expect("synced only")
+                .input_per_1m,
+            1.5
+        );
+        assert_eq!(
+            get_pricing("opencode", "synced-only-x[1m]", &empty, &synced)
+                .expect("suffix retry synced")
+                .input_per_1m,
+            1.5
+        );
+        assert!(get_pricing("opencode", "no-such-model-xyz", &empty, &synced).is_none());
+        // Seed carries the snapshot into the estimate.
+        let seed = PricingSeed::new(
+            "zen",
+            "synced-only-x",
+            UserPricing::empty(),
+            std::sync::Arc::new(synced),
+        );
+        let (_, total) = seed
+            .estimate(TokenCounts {
+                prompt_tokens: 1_000_000,
+                completion_tokens: 1_000_000,
+                ..TokenCounts::default()
+            })
+            .expect("seed estimate");
+        assert!((total - 4.0).abs() < 1e-12);
     }
 }

@@ -22,6 +22,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 pub mod activity;
+pub mod catalog_sync;
 pub mod combo_exec;
 pub mod dashboard;
 pub mod dashboard_api;
@@ -152,6 +153,10 @@ struct AppState {
     /// parsed at boot and replaced on every persisted write so
     /// a settings change prices the next turn without restart.
     pricing: Mutex<router_core::pricing::UserPricing>,
+    /// Live models.dev synced-catalog pricing snapshot +
+    /// sync bookkeeping (`catalog_sync`); loaded from the
+    /// cache at boot, refreshed in the background.
+    synced: Mutex<catalog_sync::SyncedState>,
     /// Console log filter level set from the dashboard
     /// (`None` = derive from `RUST_LOG`).
     console_level: Mutex<Option<String>>,
@@ -211,6 +216,7 @@ fn build_state(config: &Config) -> std::sync::Arc<AppState> {
         kilo_config,
         stored: Mutex::new(config.stored.clone()),
         pricing: Mutex::new(pricing_overlay_from_raw(&raw_config_map(&config.stored))),
+        synced: Mutex::new(catalog_sync::load_cache(&config.data_dir)),
         console_level: Mutex::new(None),
         console_clear_epoch: Mutex::new(0),
         catalog_sync: Mutex::new((None, String::new())),
@@ -672,12 +678,26 @@ fn pricing_snapshot(state: &AppState) -> router_core::pricing::UserPricing {
     )
 }
 
+/// Shared synced-catalog snapshot (`Arc` clone; the price
+/// map itself is never copied per request).
+fn synced_snapshot(state: &AppState) -> std::sync::Arc<router_core::pricing::SyncedPricing> {
+    state.synced.lock().map_or_else(
+        |_| router_core::pricing::SyncedPricing::empty_arc(),
+        |g| g.pricing.clone(),
+    )
+}
+
 /// Pricing seed for a served turn: canonical provider from
-/// the lane source, served model id, live overlay snapshot.
-/// The same seed prices the Anthropic stamp and the activity
-/// ledger, so both read one calculation.
+/// the lane source, served model id, live overlay + synced
+/// snapshots. The same seed prices the Anthropic stamp and
+/// the activity ledger, so both read one calculation.
 fn pricing_seed(state: &AppState, source: &str, model: &str) -> router_core::pricing::PricingSeed {
-    router_core::pricing::PricingSeed::new(source, model, pricing_snapshot(state))
+    router_core::pricing::PricingSeed::new(
+        source,
+        model,
+        pricing_snapshot(state),
+        synced_snapshot(state),
+    )
 }
 
 /// Catalog ids per lane for the synthetic connections: Zen
@@ -2686,6 +2706,7 @@ async fn api_models_list(State(state): State) -> Json<Value> {
         &combos,
         &raw,
         &pricing_snapshot(&state),
+        &synced_snapshot(&state),
     ))
 }
 
@@ -3001,6 +3022,7 @@ fn to_header_map(headers: &BTreeMap<String, String>) -> wreq::header::HeaderMap 
 async fn models(State(state): State) -> Json<Value> {
     let models = fetch_catalog(&state).await;
     let user = pricing_snapshot(&state);
+    let synced = synced_snapshot(&state);
     let mut data: Vec<Value> = models
         .iter()
         .map(|m| {
@@ -3009,6 +3031,7 @@ async fn models(State(state): State) -> Json<Value> {
                 &router_core::pricing::canonical_provider(&m.source),
                 &m.id,
                 &user,
+                &synced,
             ) {
                 object["pricing"] = pricing;
             }
@@ -3025,7 +3048,8 @@ async fn models(State(state): State) -> Json<Value> {
             "object": "model",
             "owned_by": "combo",
         });
-        if let Some(pricing) = dashboard_models::combo_pricing_value(&models, &combos, combo, &user)
+        if let Some(pricing) =
+            dashboard_models::combo_pricing_value(&models, &combos, combo, &user, &synced)
         {
             object["pricing"] = pricing;
         }
@@ -5485,7 +5509,27 @@ pub fn serve(config: &Config) -> Result<(), router_core::Error> {
     health::start_stall_recorder();
     let state = build_state(config);
     let bind = config.bind;
+    let sync_state = state.clone();
     actix_web::rt::System::new().block_on(async move {
+        // models.dev pricing sync, off the request path: first
+        // pass 30s after boot, then 24h (Go cadence). The
+        // kill-switch stops the refresh only; a seeded cache
+        // still loads and prices.
+        if catalog_sync::sync_disabled() {
+            tracing::info!("pricing catalog sync off (ROUTER_CATALOG_SYNC=off)");
+        } else {
+            tokio::spawn(async move {
+                tokio::time::sleep(catalog_sync::FIRST_SYNC_DELAY).await;
+                loop {
+                    if let Err(error) =
+                        catalog_sync::sync_once(&sync_state.synced, &sync_state.data_dir).await
+                    {
+                        tracing::warn!(%error, "pricing catalog sync failed");
+                    }
+                    tokio::time::sleep(catalog_sync::SYNC_INTERVAL).await;
+                }
+            });
+        }
         let server = HttpServer::new(move || {
             App::new()
                 .app_data(web::Data::new(state.clone()))
@@ -5796,13 +5840,42 @@ mod tests {
         let map = raw.as_object().expect("object").clone();
         let overlay = pricing_overlay_from_raw(&map);
         // Lane spelling canonicalizes; valid row prices.
-        let priced =
-            router_core::pricing::get_pricing("oc", "paid-model", &overlay).expect("overlay row");
+        let priced = router_core::pricing::get_pricing(
+            "oc",
+            "paid-model",
+            &overlay,
+            &router_core::pricing::SyncedPricing::empty(),
+        )
+        .expect("overlay row");
         assert!((priced.input_per_1m - 2.0).abs() < 1e-12);
         // Negative/text/zero rows dropped, not fatal.
-        assert!(router_core::pricing::get_pricing("opencode", "bad-row", &overlay).is_none());
-        assert!(router_core::pricing::get_pricing("opencode", "text-row", &overlay).is_none());
-        assert!(router_core::pricing::get_pricing("opencode", "zero-row", &overlay).is_none());
+        assert!(
+            router_core::pricing::get_pricing(
+                "opencode",
+                "bad-row",
+                &overlay,
+                &router_core::pricing::SyncedPricing::empty()
+            )
+            .is_none()
+        );
+        assert!(
+            router_core::pricing::get_pricing(
+                "opencode",
+                "text-row",
+                &overlay,
+                &router_core::pricing::SyncedPricing::empty()
+            )
+            .is_none()
+        );
+        assert!(
+            router_core::pricing::get_pricing(
+                "opencode",
+                "zero-row",
+                &overlay,
+                &router_core::pricing::SyncedPricing::empty()
+            )
+            .is_none()
+        );
     }
 
     #[test]
