@@ -4201,6 +4201,7 @@ fn transform_anthropic_reply(
     reply: &UpstreamReply,
     chat_body: &TtValue,
     stream: bool,
+    prompt_estimate: i64,
 ) -> Result<(String, Vec<u8>), (u16, String)> {
     if !(200..300).contains(&reply.status) {
         let message = TtValue::parse_bytes(&reply.body)
@@ -4246,6 +4247,7 @@ fn transform_anthropic_reply(
     }
     let tools = zen_caller_tools(reply, chat_body);
     let mut encoder = AnthropicEncoder::new(&reply.model_id, tools);
+    encoder.set_prompt_estimate(prompt_estimate);
     let mut out = String::new();
     let mut started = false;
     let mut failed: Option<String> = None;
@@ -4292,6 +4294,9 @@ fn transform_anthropic_reply(
 /// Anthropic reply.
 async fn messages(State(state): State, caller_headers: CallerHeaders, body: String) -> Response {
     let started = std::time::Instant::now();
+    // Go seeds (len(body)+3)/4 as the terminal-usage input
+    // fallback (chat_messages.go @82f140b).
+    let prompt_estimate = i64::try_from(body.len().div_ceil(4)).unwrap_or(0);
     // CPU-bound parse/translation off the async workers.
     let parsed = tokio::task::spawn_blocking(move || {
         let value = TtValue::parse(&body).map_err(|_| "invalid JSON body".to_string())?;
@@ -4333,9 +4338,10 @@ async fn messages(State(state): State, caller_headers: CallerHeaders, body: Stri
         }
     };
     let status = reply.status;
-    let transformed =
-        tokio::task::spawn_blocking(move || transform_anthropic_reply(&reply, &chat_body, stream))
-            .await;
+    let transformed = tokio::task::spawn_blocking(move || {
+        transform_anthropic_reply(&reply, &chat_body, stream, prompt_estimate)
+    })
+    .await;
     match transformed {
         Ok(Ok((content_type, body))) => reply_response(status, Some(&content_type), body),
         Ok(Err((status, message))) => anthropic_error_response(status, &message),
@@ -4781,6 +4787,7 @@ mod tests {
             ),
             &chat_body,
             false,
+            0,
         )
         .expect("transform");
         assert_eq!(content_type, "application/json");
@@ -4793,6 +4800,7 @@ mod tests {
             &reply(200, "text/event-stream", chunk, false),
             &chat_body,
             true,
+            0,
         )
         .expect("transform stream");
         assert_eq!(content_type, "text/event-stream");

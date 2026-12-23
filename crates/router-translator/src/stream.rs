@@ -407,37 +407,230 @@ fn frame_payloads(frame: &str) -> Vec<String> {
 struct AnthTool {
     dropped: bool,
     id: Value,
+    /// Emitted (uncloaked) name: `proxy_` prefix and `_ide`
+    /// suffix stripped, Go `UncloakToolName` with no tool map.
     name: String,
-    args: String,
+    /// Name as it arrived, for caller-tools bridge lookup.
+    raw_name: String,
     has_translate: bool,
+    /// Content-block index for a visible tool; -1 while dropped
+    /// (bridged calls mint theirs at `finish`).
+    block_index: i64,
 }
 
-#[derive(Clone)]
-struct AnthBlock {
-    kind: &'static str,
-    index: i64,
-    tool_index: i64,
+/// Go `UncloakToolName(name, nil)` @ `82f140b`.
+fn uncloak_tool_name(name: &str) -> &str {
+    let name = name.strip_prefix("proxy_").unwrap_or(name);
+    name.strip_suffix("_ide").unwrap_or(name)
+}
+
+/// Go `SanitizeClaudeToolID` @ `82f140b`: ids outside
+/// `[a-zA-Z0-9_-]+` become `toolu_<sha256 hex prefix>`.
+fn sanitize_claude_tool_id(id: &str) -> String {
+    if id.is_empty()
+        || id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return id.to_string();
+    }
+    format!("toolu_{}", &sha256_hex(id.as_bytes())[..24])
+}
+
+/// SHA-256 hex digest (FIPS 180-4), hand-rolled: the translator
+/// crate stays dependency-light and this is its only hash.
+#[allow(
+    clippy::many_single_char_names,
+    clippy::too_many_lines,
+    clippy::chunks_exact_to_as_chunks,
+    clippy::format_collect
+)] // FIPS 180-4 notation, verbatim
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+    let bit_len = (data.len() as u64) * 8;
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for block in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, v) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(v);
+        }
+    }
+    h.iter().map(|v| format!("{v:08x}")).collect()
 }
 
 /// Translates `OpenAI` chat stream chunks into Anthropic SSE events
 /// (`message_start`, `content_block_*`, `message_delta`/`stop`).
+///
+/// Block lifecycle mirrors Go `TranslateOpenAIToClaudeStreamSession`
+/// and `EnsureStreamClosed` @ `82f140b` (TR6): tool argument
+/// fragments are buffered, never streamed; at `finish` each
+/// visible tool emits one sanitized `input_json_delta` then its
+/// `content_block_stop`, in first-seen order (Go iterates a map —
+/// deterministic order is the recorded improvement). Text is
+/// streamed until a DSML open marker, then buffered and flushed
+/// cleaned at `finish`; a trailing split-tag probe is held back
+/// and emitted as plain text if it never completes. Tool blocks
+/// stay open across interleaved text/thinking blocks, which mint
+/// fresh indices. Caller-tools bridging (Zen-scoped, no Go
+/// counterpart) is preserved: dropped calls flush after the
+/// visible tools, args sanitized under the bridged name.
 #[allow(clippy::struct_excessive_bools)] // mirrors the Go encoder state
 pub struct AnthropicEncoder {
     model: String,
+    /// Model was seeded at construction (Go `SeedStreamState`):
+    /// state exists before the first chunk, so a zero-choice
+    /// sidecar still opens the message. Unseeded, state is
+    /// created by the first choice chunk and sidecars are lost.
+    seeded: bool,
+    saw_choice: bool,
     tools: Option<CallerTools>,
     started: bool,
     finished: bool,
-    open: Option<AnthBlock>,
     next_index: i64,
-    saw_text: bool,
-    thinking_buffer: String,
+    thinking_started: bool,
+    thinking_index: i64,
+    text_started: bool,
+    text_closed: bool,
+    text_index: i64,
+    dsml_buffer: String,
+    dsml_buffered: bool,
     tool_calls: HashMap<i64, AnthTool>,
     tool_order: Vec<i64>,
+    /// Argument fragments per tool index, including fragments that
+    /// arrive before the call registers (Go `ToolArgBuffers`).
+    arg_buffers: HashMap<i64, String>,
     input_tokens: i64,
     output_tokens: i64,
+    cached_tokens: i64,
+    cache_creation_tokens: i64,
+    prompt_estimate: i64,
+    /// A usage object arrived at least once (Go `state.Usage`).
     saw_usage: bool,
+    /// Terminal usage frozen: Go emits the terminal at the
+    /// finish chunk when usage is known, else at the trailing
+    /// usage chunk; later usage never re-opens it.
+    usage_frozen: bool,
     stop_reason: String,
     raw_finish: String,
+    finish_seen: bool,
     final_stop: String,
 }
 
@@ -445,29 +638,56 @@ impl AnthropicEncoder {
     #[must_use]
     pub fn new(model: &str, tools: Option<CallerTools>) -> Self {
         Self {
+            seeded: !model.is_empty(),
+            saw_choice: false,
             model: model.to_string(),
             tools,
             started: false,
             finished: false,
-            open: None,
             next_index: 0,
-            saw_text: false,
-            thinking_buffer: String::new(),
+            thinking_started: false,
+            thinking_index: 0,
+            text_started: false,
+            text_closed: false,
+            text_index: 0,
+            dsml_buffer: String::new(),
+            dsml_buffered: false,
             tool_calls: HashMap::new(),
             tool_order: Vec::new(),
+            arg_buffers: HashMap::new(),
             input_tokens: 0,
             output_tokens: 0,
+            cached_tokens: 0,
+            cache_creation_tokens: 0,
+            prompt_estimate: 0,
             saw_usage: false,
+            usage_frozen: false,
             stop_reason: String::new(),
             raw_finish: String::new(),
+            finish_seen: false,
             final_stop: String::new(),
         }
     }
 
+    /// Seed the body-size prompt estimate (Go
+    /// `SeedStreamPromptEstimate`): stands in for terminal
+    /// `input_tokens` when the upstream reports no prompt count.
+    /// Non-positive is unknown and ignored.
+    pub fn set_prompt_estimate(&mut self, tokens: i64) {
+        if tokens > 0 {
+            self.prompt_estimate = tokens;
+        }
+    }
+
     /// Emit `message_start`. `push` and `finish` call it implicitly
-    /// (using the first chunk's id) when it was not called
-    /// explicitly.
+    /// (using the first chunk's id/model) when it was not called
+    /// explicitly. With no construction model it defers to the
+    /// first chunk so the chunk's model can echo (Go state created
+    /// from the chunk; a seeded model wins, as Go's handler seed).
     pub fn start(&mut self) -> Vec<String> {
+        if self.model.is_empty() {
+            return Vec::new();
+        }
         self.start_with_id(&Value::Undefined)
     }
 
@@ -476,12 +696,20 @@ impl AnthropicEncoder {
             return Vec::new();
         }
         self.started = true;
-        let mut id_str = now_base36();
-        if let Some(s) = as_str(id)
-            && !s.is_empty()
-        {
-            id_str = s.to_string();
-        }
+        // Go: cleanID strips the first `chatcmpl-`; empty or bare
+        // `chat` mints `msg_<nanos>`.
+        let raw = as_str(id).unwrap_or("");
+        let clean = raw.replacen("chatcmpl-", "", 1);
+        let id_str = if clean.is_empty() || clean == "chat" {
+            format!("msg_{}", now_base36())
+        } else {
+            clean
+        };
+        let model = if self.model.is_empty() {
+            "claude-3-5-sonnet"
+        } else {
+            &self.model
+        };
         vec![sse_event_frame(
             "message_start",
             &obj(vec![
@@ -489,17 +717,17 @@ impl AnthropicEncoder {
                 mem(
                     "message",
                     obj(vec![
-                        mem("id", str_val(&format!("msg_{id_str}"))),
+                        mem("id", str_val(&id_str)),
                         mem("type", str_val("message")),
                         mem("role", str_val("assistant")),
-                        mem("model", str_val(&self.model)),
+                        mem("model", str_val(model)),
                         mem("content", Value::Array(Vec::new())),
                         mem("stop_reason", Value::Null),
                         mem("stop_sequence", Value::Null),
                         mem(
                             "usage",
                             obj(vec![
-                                mem("input_tokens", Value::from(self.input_tokens)),
+                                mem("input_tokens", Value::from(0_i64)),
                                 mem("output_tokens", Value::from(0_i64)),
                             ]),
                         ),
@@ -509,6 +737,146 @@ impl AnthropicEncoder {
         )]
     }
 
+    /// Go usage capture: positive fields overwrite, zeros are
+    /// "not reported". Cached is flat `cached_tokens`, else
+    /// `prompt_tokens_details.cached_tokens` (`GetCachedTokens`).
+    fn capture_usage(&mut self, chunk: &Value) {
+        if self.usage_frozen {
+            return;
+        }
+        let usage = get(chunk, "usage");
+        // Not `is_obj`: that counts Undefined as an object.
+        if !matches!(usage, Value::Object(_)) {
+            return;
+        }
+        self.saw_usage = true;
+        if usage_int(&usage, "prompt_tokens") > 0 {
+            self.input_tokens = usage_int(&usage, "prompt_tokens");
+        }
+        if usage_int(&usage, "completion_tokens") > 0 {
+            self.output_tokens = usage_int(&usage, "completion_tokens");
+        }
+        let flat = usage_int(&usage, "cached_tokens");
+        let nested = usage_int(&get(&usage, "prompt_tokens_details"), "cached_tokens");
+        if flat > 0 {
+            self.cached_tokens = flat;
+        } else if nested > 0 {
+            self.cached_tokens = nested;
+        }
+        if usage_int(&usage, "cache_creation_input_tokens") > 0 {
+            self.cache_creation_tokens = usage_int(&usage, "cache_creation_input_tokens");
+        }
+    }
+
+    fn stop_thinking(&mut self, out: &mut Vec<String>) {
+        if !self.thinking_started {
+            return;
+        }
+        self.thinking_started = false;
+        out.push(block_stop_frame(self.thinking_index));
+    }
+
+    fn stop_text(&mut self, out: &mut Vec<String>) {
+        if !self.text_started || self.text_closed {
+            return;
+        }
+        self.text_closed = true;
+        self.text_started = false;
+        out.push(block_stop_frame(self.text_index));
+    }
+
+    /// Go `streamText`: stop thinking, open a text block if none
+    /// is open (a stopped block mints a fresh index), delta.
+    fn stream_text(&mut self, out: &mut Vec<String>, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.stop_thinking(out);
+        if !self.text_started {
+            self.text_index = self.next_index;
+            self.next_index += 1;
+            self.text_started = true;
+            self.text_closed = false;
+            out.push(block_start_frame(
+                self.text_index,
+                obj(vec![mem("type", str_val("text")), mem("text", str_val(""))]),
+            ));
+        }
+        out.push(delta_frame(
+            self.text_index,
+            obj(vec![
+                mem("type", str_val("text_delta")),
+                mem("text", str_val(text)),
+            ]),
+        ));
+    }
+
+    /// Go `flushDSML`: held split-tag probe goes out as plain
+    /// text; buffered DSML flushes cleaned prose (into the open
+    /// text block, or a fresh one when finish already stopped it)
+    /// plus `tool_use` blocks with `dsml-<index>` ids. DSML args
+    /// are emitted as extracted, unsanitized, delta only when
+    /// non-empty — exactly Go.
+    fn flush_dsml(&mut self, out: &mut Vec<String>) {
+        if !self.dsml_buffered {
+            if !self.dsml_buffer.is_empty() {
+                let held = std::mem::take(&mut self.dsml_buffer);
+                self.stream_text(out, &held);
+            }
+            return;
+        }
+        self.dsml_buffered = false;
+        let buffered = std::mem::take(&mut self.dsml_buffer);
+        let (cleaned, calls) = crate::dsml::extract_dsml_tool_calls(&buffered);
+        if !cleaned.is_empty() {
+            if !self.text_started {
+                self.text_index = self.next_index;
+                self.next_index += 1;
+                self.text_started = true;
+                self.text_closed = false;
+                out.push(block_start_frame(
+                    self.text_index,
+                    obj(vec![mem("type", str_val("text")), mem("text", str_val(""))]),
+                ));
+            }
+            out.push(delta_frame(
+                self.text_index,
+                obj(vec![
+                    mem("type", str_val("text_delta")),
+                    mem("text", str_val(&cleaned)),
+                ]),
+            ));
+            self.text_closed = true;
+            self.text_started = false;
+            out.push(block_stop_frame(self.text_index));
+        }
+        for call in calls {
+            let index = self.next_index;
+            self.next_index += 1;
+            self.stop_thinking(out);
+            self.stop_text(out);
+            out.push(block_start_frame(
+                index,
+                obj(vec![
+                    mem("type", str_val("tool_use")),
+                    mem("id", str_val(&format!("dsml-{index}"))),
+                    mem("name", str_val(&call.name)),
+                    mem("input", obj(Vec::new())),
+                ]),
+            ));
+            if !call.arguments.is_empty() {
+                out.push(delta_frame(
+                    index,
+                    obj(vec![
+                        mem("type", str_val("input_json_delta")),
+                        mem("partial_json", str_val(&call.arguments)),
+                    ]),
+                ));
+            }
+            out.push(block_stop_frame(index));
+        }
+    }
+
     /// Translate one `chat.completion.chunk` into Anthropic SSE
     /// frames.
     #[allow(clippy::too_many_lines)] // one recorded stream pass
@@ -516,56 +884,75 @@ impl AnthropicEncoder {
         if self.finished {
             return Vec::new();
         }
+        if !self.started && !self.seeded && first_choice(chunk).is_none() {
+            // Unseeded zero-choice sidecar: Go creates no state
+            // and drops the chunk (usage included).
+            return Vec::new();
+        }
+        if self.model.is_empty()
+            && let Some(model) = as_str(&get(chunk, "model"))
+            && !model.is_empty()
+        {
+            self.model = model.to_string();
+        }
         let mut out = self.start_with_id(&get(chunk, "id"));
-        apply_usage(
-            chunk,
-            &mut self.input_tokens,
-            &mut self.output_tokens,
-            &mut self.saw_usage,
-        );
+        self.capture_usage(chunk);
+        if self.finish_seen && self.saw_usage {
+            self.usage_frozen = true;
+        }
         let Some(choice) = first_choice(chunk) else {
             return out;
         };
+        self.saw_choice = true;
         let delta = choice_delta(&choice);
 
-        let mut reasoning_text = String::new();
-        if let Some(s) = as_str(&get(&delta, "reasoning"))
-            && !s.is_empty()
-        {
-            reasoning_text = s.to_string();
-        } else if let Some(s) = as_str(&get(&delta, "reasoning_content"))
-            && !s.is_empty()
-        {
-            reasoning_text = s.to_string();
-        }
+        let reasoning_text = extract_reasoning_text(&delta);
         if !reasoning_text.is_empty() {
-            self.thinking_buffer.push_str(&reasoning_text);
-            out.extend(self.ensure_open(
-                "thinking",
+            self.stop_text(&mut out);
+            if !self.thinking_started {
+                self.thinking_index = self.next_index;
+                self.next_index += 1;
+                self.thinking_started = true;
+                out.push(block_start_frame(
+                    self.thinking_index,
+                    obj(vec![
+                        mem("type", str_val("thinking")),
+                        mem("thinking", str_val("")),
+                    ]),
+                ));
+            }
+            out.push(delta_frame(
+                self.thinking_index,
                 obj(vec![
-                    mem("type", str_val("thinking")),
-                    mem("thinking", str_val("")),
+                    mem("type", str_val("thinking_delta")),
+                    mem("thinking", str_val(&reasoning_text)),
                 ]),
             ));
-            out.push(self.delta_frame(obj(vec![
-                mem("type", str_val("thinking_delta")),
-                mem("thinking", str_val(&reasoning_text)),
-            ])));
         }
 
-        if let Some(s) = as_str(&get(&delta, "content"))
-            && !s.is_empty()
-        {
-            self.saw_text = true;
-            let s = s.to_string();
-            out.extend(self.ensure_open(
-                "text",
-                obj(vec![mem("type", str_val("text")), mem("text", str_val(""))]),
-            ));
-            out.push(self.delta_frame(obj(vec![
-                mem("type", str_val("text_delta")),
-                mem("text", str_val(&s)),
-            ])));
+        // Content: stream prose, buffer from the first DSML open
+        // marker, hold back a trailing split-tag probe (Go §3).
+        let content_text = content_parts(&get(&delta, "content")).0;
+        if !content_text.is_empty() {
+            if self.dsml_buffered {
+                self.dsml_buffer.push_str(&content_text);
+            } else {
+                let combined = format!("{}{content_text}", self.dsml_buffer);
+                if let Some(at) = crate::dsml::any_open_index(&combined) {
+                    if at > 0 {
+                        self.stream_text(&mut out, &combined[..at]);
+                    }
+                    self.dsml_buffer = combined[at..].to_string();
+                    self.dsml_buffered = true;
+                } else {
+                    let (stream, hold) = crate::dsml::stream_split(&combined);
+                    let (stream, hold) = (stream.to_string(), hold.to_string());
+                    if !stream.is_empty() {
+                        self.stream_text(&mut out, &stream);
+                    }
+                    self.dsml_buffer = hold;
+                }
+            }
         }
 
         let tcs = get(&delta, "tool_calls");
@@ -576,97 +963,134 @@ impl AnthropicEncoder {
                 } else {
                     0
                 };
-                if !self.tool_calls.contains_key(&ti) {
-                    let Some(name) =
-                        as_str(&get(&get(&tc, "function"), "name")).map(str::to_string)
-                    else {
+                let raw_name = as_str(&get(&get(&tc, "function"), "name"))
+                    .unwrap_or("")
+                    .to_string();
+                let mut id = get(&tc, "id");
+                if !truthy(&id)
+                    && !self.tool_calls.contains_key(&ti)
+                    && !uncloak_tool_name(&raw_name).is_empty()
+                {
+                    // Id-less upstreams: mint on the first named
+                    // delta or the buffered args drop at finish.
+                    id = str_val(&format!(
+                        "call_{}_{}_{ti}",
+                        uncloak_tool_name(&raw_name),
+                        now_base36()
+                    ));
+                }
+                if truthy(&id) && !self.tool_calls.contains_key(&ti) {
+                    // New tool: a nameless (or cloak-only) first
+                    // delta registers nothing and buffers nothing.
+                    let name = uncloak_tool_name(&raw_name);
+                    if name.is_empty() {
                         continue;
-                    };
-                    let dropped = self.tools.as_ref().is_some_and(|t| !t.has(&name));
+                    }
+                    let dropped = self
+                        .tools
+                        .as_ref()
+                        .is_some_and(|t| !t.has(&raw_name) && !t.has(name));
                     let has_translate =
-                        dropped && self.tools.as_ref().is_some_and(|t| t.has_bridge(&name));
+                        dropped && self.tools.as_ref().is_some_and(|t| t.has_bridge(&raw_name));
+                    let block_index = if dropped {
+                        -1
+                    } else {
+                        self.stop_thinking(&mut out);
+                        self.stop_text(&mut out);
+                        let index = self.next_index;
+                        self.next_index += 1;
+                        out.push(block_start_frame(
+                            index,
+                            obj(vec![
+                                mem("type", str_val("tool_use")),
+                                mem("id", str_val(&sanitize_claude_tool_id(str_or(&id, "")))),
+                                mem("name", str_val(name)),
+                                mem("input", obj(Vec::new())),
+                            ]),
+                        ));
+                        index
+                    };
                     self.tool_calls.insert(
                         ti,
                         AnthTool {
                             dropped,
-                            id: get(&tc, "id"),
-                            name: name.clone(),
-                            args: String::new(),
+                            id,
+                            name: name.to_string(),
+                            raw_name,
                             has_translate,
+                            block_index,
                         },
                     );
                     self.tool_order.push(ti);
-                    if !dropped {
-                        out.extend(self.close_open());
-                        self.open = Some(AnthBlock {
-                            kind: "tool",
-                            index: self.next_index,
-                            tool_index: ti,
-                        });
-                        self.next_index += 1;
-                        let index = self.open.as_ref().map_or(0, |b| b.index);
-                        let id = tool_id_or(&get(&tc, "id"), ti);
-                        out.push(sse_event_frame(
-                            "content_block_start",
-                            &obj(vec![
-                                mem("type", str_val("content_block_start")),
-                                mem("index", Value::from(index)),
-                                mem(
-                                    "content_block",
-                                    obj(vec![
-                                        mem("type", str_val("tool_use")),
-                                        mem("id", id),
-                                        mem("name", str_val(&name)),
-                                        mem("input", obj(Vec::new())),
-                                    ]),
-                                ),
-                            ]),
-                        ));
-                    }
                 }
-                let args = as_str(&get(&get(&tc, "function"), "arguments")).map(str::to_string);
-                // Only translatable held-back calls accumulate args;
-                // an untranslatable dropped call falls back to "{}".
-                if let Some(tool) = self.tool_calls.get_mut(&ti)
-                    && tool.has_translate
-                    && let Some(args) = &args
+                if let Some(args) = as_str(&get(&get(&tc, "function"), "arguments"))
+                    && !args.is_empty()
                 {
-                    tool.args.push_str(args);
-                }
-                let dropped = self.tool_calls.get(&ti).is_some_and(|t| t.dropped);
-                let Some(args) = args else { continue };
-                if dropped || args.is_empty() {
-                    continue;
-                }
-                if self
-                    .open
-                    .as_ref()
-                    .is_some_and(|b| b.kind == "tool" && b.tool_index == ti)
-                {
-                    out.push(self.delta_frame(obj(vec![
-                        mem("type", str_val("input_json_delta")),
-                        mem("partial_json", str_val(&args)),
-                    ])));
+                    self.arg_buffers.entry(ti).or_default().push_str(args);
                 }
             }
         }
 
-        if truthy(&get(&choice, "finish_reason")) {
-            self.raw_finish = str_or(&get(&choice, "finish_reason"), "").to_string();
-            self.stop_reason = map_stop(&self.raw_finish).to_string();
+        if let Some(finish) = as_str(&get(&choice, "finish_reason")) {
+            self.finish_seen = true;
+            self.raw_finish = finish.to_string();
+            self.stop_reason = map_stop(finish).to_string();
+        }
+        if self.finish_seen && self.saw_usage {
+            self.usage_frozen = true;
         }
         out
     }
 
-    /// Flush held-back bridged tool calls and emit `message_delta`
-    /// + `message_stop`. Idempotent; later calls return nothing.
+    /// Flush buffered tool calls (one sanitized delta + stop
+    /// each), DSML, bridged caller-tools calls, then emit
+    /// `message_delta` + `message_stop`. Idempotent; later calls
+    /// return nothing. Ordering mirrors Go: a seen `finish_reason`
+    /// closes thinking, then text, then flushes DSML; without one
+    /// (`EnsureStreamClosed`) DSML flushes before the text stop.
     #[allow(clippy::too_many_lines)] // one recorded stream pass
     pub fn finish(&mut self) -> Vec<String> {
         if self.finished {
             return Vec::new();
         }
         self.finished = true;
+        if !self.started && !self.seeded && !self.saw_choice {
+            // No state was ever created: Go `EnsureStreamClosed`
+            // emits nothing for an unknown session.
+            return Vec::new();
+        }
         let mut out = self.start_with_id(&Value::Undefined);
+        if self.finish_seen {
+            self.stop_thinking(&mut out);
+            self.stop_text(&mut out);
+            self.flush_dsml(&mut out);
+        } else {
+            self.stop_thinking(&mut out);
+            self.flush_dsml(&mut out);
+            self.stop_text(&mut out);
+        }
+        // Visible tools: one sanitized delta + stop each, in
+        // first-seen order (Go map order is nondeterministic).
+        for ti in self.tool_order.clone() {
+            let Some(tool) = self.tool_calls.get(&ti) else {
+                continue;
+            };
+            if tool.dropped {
+                continue;
+            }
+            let buffered = self.arg_buffers.get(&ti).cloned().unwrap_or_default();
+            let sanitized = crate::sanitize::sanitize_tool_args(&tool.name, &buffered);
+            out.push(delta_frame(
+                tool.block_index,
+                obj(vec![
+                    mem("type", str_val("input_json_delta")),
+                    mem("partial_json", str_val(&sanitized)),
+                ]),
+            ));
+            out.push(block_stop_frame(tool.block_index));
+        }
+        // Bridged dropped calls (caller-tools, Zen-scoped): start
+        // + sanitized delta + stop, after the visible tools.
         let mut bridged = false;
         for ti in self.tool_order.clone() {
             let Some(tool) = self.tool_calls.get(&ti) else {
@@ -676,21 +1100,18 @@ impl AnthropicEncoder {
                 continue;
             }
             let id = tool_id_or(&tool.id, ti);
+            let buffered = self.arg_buffers.get(&ti).cloned().unwrap_or_default();
             let mut call: Option<TranslatedCall> = None;
             if tool.has_translate
                 && let Some(tools) = &self.tools
             {
-                call = tools.bridge(&tool.name, &tool.args, str_or(&id, ""));
+                call = tools.bridge(&tool.raw_name, &buffered, str_or(&id, ""));
             }
             if call.is_none() && self.tools.as_ref().is_some_and(CallerTools::any) {
-                let args = if tool.args.is_empty() {
-                    "{}".to_string()
-                } else {
-                    tool.args.clone()
-                };
+                // Untranslatable dropped call falls back to `{}`.
                 call = Some(TranslatedCall {
                     name: tool.name.clone(),
-                    arguments: args,
+                    arguments: "{}".to_string(),
                 });
             }
             let Some(call) = call else { continue };
@@ -698,61 +1119,73 @@ impl AnthropicEncoder {
                 tool.dropped = false;
             }
             bridged = true;
-            out.extend(self.close_open());
-            self.open = Some(AnthBlock {
-                kind: "tool",
-                index: self.next_index,
-                tool_index: ti,
-            });
+            let index = self.next_index;
             self.next_index += 1;
-            let index = self.open.as_ref().map_or(0, |b| b.index);
-            out.push(sse_event_frame(
-                "content_block_start",
-                &obj(vec![
-                    mem("type", str_val("content_block_start")),
-                    mem("index", Value::from(index)),
+            out.push(block_start_frame(
+                index,
+                obj(vec![
+                    mem("type", str_val("tool_use")),
+                    mem("id", id),
+                    mem("name", str_val(&call.name)),
+                    mem("input", obj(Vec::new())),
+                ]),
+            ));
+            out.push(delta_frame(
+                index,
+                obj(vec![
+                    mem("type", str_val("input_json_delta")),
                     mem(
-                        "content_block",
-                        obj(vec![
-                            mem("type", str_val("tool_use")),
-                            mem("id", id),
-                            mem("name", str_val(&call.name)),
-                            mem("input", obj(Vec::new())),
-                        ]),
+                        "partial_json",
+                        str_val(&crate::sanitize::sanitize_tool_args(
+                            &call.name,
+                            &call.arguments,
+                        )),
                     ),
                 ]),
             ));
-            out.push(self.delta_frame(obj(vec![
-                mem("type", str_val("input_json_delta")),
-                mem("partial_json", str_val(&call.arguments)),
-            ])));
+            out.push(block_stop_frame(index));
         }
         if bridged {
             self.stop_reason = "tool_use".to_string();
         }
         let visible_tools = self.tool_calls.values().any(|t| !t.dropped);
-        // Reasoning-only reply: fold the thinking into a text block.
-        if !self.saw_text && self.tool_calls.is_empty() && !self.thinking_buffer.is_empty() {
-            let thinking = self.thinking_buffer.clone();
-            out.extend(self.ensure_open(
-                "text",
-                obj(vec![mem("type", str_val("text")), mem("text", str_val(""))]),
-            ));
-            out.push(self.delta_frame(obj(vec![
-                mem("type", str_val("text_delta")),
-                mem("text", str_val(&thinking)),
-            ])));
-        }
-        out.extend(self.close_open());
         let mut stop_reason = if self.stop_reason.is_empty() {
             "end_turn".to_string()
         } else {
             self.stop_reason.clone()
         };
-        if stop_reason == "tool_use" && !visible_tools {
+        // Dropped-only tools never reached the client: not a
+        // tool_use turn. A bare finish_reason=tool_calls with no
+        // calls at all keeps Go's tool_use.
+        if stop_reason == "tool_use" && !visible_tools && !self.tool_calls.is_empty() {
             stop_reason = "end_turn".to_string();
         }
         self.final_stop.clone_from(&stop_reason);
+        // Go `claudeFinalUsage`: input is prompt minus cached
+        // (clamped), cache split members only when positive, the
+        // seeded estimate stands in for a zero input. Cost is
+        // omitted exactly as non-stream (free/unpriced; paid
+        // tables are the named remainder).
+        let mut input = (self.input_tokens - self.cached_tokens).max(0);
+        if input == 0 && self.prompt_estimate > 0 {
+            input = self.prompt_estimate;
+        }
+        let mut usage = vec![
+            mem("input_tokens", Value::from(input)),
+            mem("output_tokens", Value::from(self.output_tokens)),
+        ];
+        if self.cached_tokens > 0 {
+            usage.push(mem(
+                "cache_read_input_tokens",
+                Value::from(self.cached_tokens),
+            ));
+        }
+        if self.cache_creation_tokens > 0 {
+            usage.push(mem(
+                "cache_creation_input_tokens",
+                Value::from(self.cache_creation_tokens),
+            ));
+        }
         out.push(sse_event_frame(
             "message_delta",
             &obj(vec![
@@ -764,13 +1197,7 @@ impl AnthropicEncoder {
                         mem("stop_sequence", Value::Null),
                     ]),
                 ),
-                mem(
-                    "usage",
-                    obj(vec![
-                        mem("input_tokens", Value::from(self.input_tokens)),
-                        mem("output_tokens", Value::from(self.output_tokens)),
-                    ]),
-                ),
+                mem("usage", obj(usage)),
             ]),
         ));
         out.push(sse_event_frame(
@@ -809,56 +1236,38 @@ impl AnthropicEncoder {
         ));
         out
     }
+}
 
-    fn ensure_open(&mut self, kind: &'static str, block: Value) -> Vec<String> {
-        if self.open.as_ref().is_some_and(|b| b.kind == kind) {
-            return Vec::new();
-        }
-        let mut out = self.close_open();
-        self.open = Some(AnthBlock {
-            kind,
-            index: self.next_index,
-            tool_index: 0,
-        });
-        self.next_index += 1;
-        let index = self.open.as_ref().map_or(0, |b| b.index);
-        out.push(sse_event_frame(
-            "content_block_start",
-            &obj(vec![
-                mem("type", str_val("content_block_start")),
-                mem("index", Value::from(index)),
-                mem("content_block", block),
-            ]),
-        ));
-        out
-    }
+fn block_start_frame(index: i64, block: Value) -> String {
+    sse_event_frame(
+        "content_block_start",
+        &obj(vec![
+            mem("type", str_val("content_block_start")),
+            mem("index", Value::from(index)),
+            mem("content_block", block),
+        ]),
+    )
+}
 
-    fn close_open(&mut self) -> Vec<String> {
-        let Some(open) = self.open.take() else {
-            return Vec::new();
-        };
-        vec![sse_event_frame(
-            "content_block_stop",
-            &obj(vec![
-                mem("type", str_val("content_block_stop")),
-                mem("index", Value::from(open.index)),
-            ]),
-        )]
-    }
+fn block_stop_frame(index: i64) -> String {
+    sse_event_frame(
+        "content_block_stop",
+        &obj(vec![
+            mem("type", str_val("content_block_stop")),
+            mem("index", Value::from(index)),
+        ]),
+    )
+}
 
-    fn delta_frame(&self, delta: Value) -> String {
-        // Callers always hold an open block here, as in the original
-        // (which would dereference nil otherwise).
-        let index = self.open.as_ref().map_or(0, |b| b.index);
-        sse_event_frame(
-            "content_block_delta",
-            &obj(vec![
-                mem("type", str_val("content_block_delta")),
-                mem("index", Value::from(index)),
-                mem("delta", delta),
-            ]),
-        )
-    }
+fn delta_frame(index: i64, delta: Value) -> String {
+    sse_event_frame(
+        "content_block_delta",
+        &obj(vec![
+            mem("type", str_val("content_block_delta")),
+            mem("index", Value::from(index)),
+            mem("delta", delta),
+        ]),
+    )
 }
 
 fn tool_id_or(id: &Value, tool_index: i64) -> Value {
@@ -2721,6 +3130,82 @@ mod tests {
         let joined = frames.concat();
         assert!(joined.contains("response.incomplete"), "{joined}");
         assert!(joined.contains("max_output_tokens"), "{joined}");
+    }
+
+    #[test]
+    fn anthropic_stream_tr6_matches_go() {
+        // TR6 (Go response_stream.go/response_blocks.go @82f140b,
+        // recorded 250/250): tool fragments buffer and flush as
+        // one sanitized delta + stop at finish; DSML never leaks
+        // raw; terminal usage splits cache and freezes once the
+        // finish+usage pair is known; caller-tools bridging is
+        // preserved after the visible tools.
+        fn run(tools: Option<CallerTools>, chunks: &[&str]) -> String {
+            let mut enc = AnthropicEncoder::new("", tools);
+            let mut frames = Vec::new();
+            for raw in chunks {
+                frames.extend(enc.push(&Value::parse(raw).expect("parse")));
+            }
+            frames.extend(enc.finish());
+            frames.concat()
+        }
+        // Buffered + sanitized: no fragment deltas during push.
+        let joined = run(
+            None,
+            &[
+                r#"{"id":"chatcmpl-1","model":"m","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"Read","arguments":"{\"file_path\":\"/a\",\"limit\":"}}]},"finish_reason":null}]}"#,
+                r#"{"id":"chatcmpl-1","model":"m","choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"99999}"}}]},"finish_reason":null}]}"#,
+                r#"{"id":"chatcmpl-1","model":"m","choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            ],
+        );
+        assert_eq!(joined.matches("input_json_delta").count(), 1, "{joined}");
+        assert!(joined.contains(r#""limit\":2000"#), "{joined}");
+        // DSML split tag: prose streams, invoke promotes, no leak.
+        let joined = run(
+            None,
+            &[
+                r#"{"id":"chatcmpl-1","model":"m","choices":[{"delta":{"content":"pre <|DS"},"finish_reason":null}]}"#,
+                r#"{"id":"chatcmpl-1","model":"m","choices":[{"delta":{"content":"ML| invoke name=\"Bash\"><|DSML| parameter name=\"command\">ls</|DSML| parameter></|DSML| invoke> post"},"finish_reason":null}]}"#,
+                r#"{"id":"chatcmpl-1","model":"m","choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+            ],
+        );
+        assert!(!joined.contains("DSML| invoke"), "{joined}");
+        assert!(joined.contains(r#""id":"dsml-"#), "{joined}");
+        assert!(joined.contains(r#""text":"pre ""#), "{joined}");
+        // Trailing usage closes with cache split; later usage frozen out.
+        let joined = run(
+            None,
+            &[
+                r#"{"id":"chatcmpl-1","model":"m","choices":[{"delta":{"content":"hi"},"finish_reason":null}]}"#,
+                r#"{"id":"chatcmpl-1","model":"m","choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+                r#"{"id":"chatcmpl-1","model":"m","choices":[],"usage":{"prompt_tokens":33,"completion_tokens":4,"cached_tokens":3}}"#,
+                r#"{"id":"chatcmpl-1","model":"m","choices":[],"usage":{"prompt_tokens":99,"completion_tokens":9}}"#,
+            ],
+        );
+        assert!(joined.contains(r#""input_tokens":30"#), "{joined}");
+        assert!(
+            joined.contains(r#""cache_read_input_tokens":3"#),
+            "{joined}"
+        );
+        assert!(!joined.contains(r#""input_tokens":99"#), "{joined}");
+        // Bridged dropped call (shell -> declared bash) flushes
+        // after visible tools with sanitized args.
+        let body = Value::parse(
+            r#"{"tools":[{"type":"function","function":{"name":"bash","parameters":{"type":"object","properties":{"command":{"type":"string"}}}}},{"type":"function","function":{"name":"Read","parameters":{"type":"object","properties":{"file_path":{"type":"string"}}}}}]}"#,
+        )
+        .expect("parse");
+        let tools = CallerTools::from_body(&body).expect("tools");
+        let joined = run(
+            Some(tools),
+            &[
+                r#"{"id":"chatcmpl-1","model":"m","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"shell","arguments":"{\"command\":\"ls\"}"}},{"index":1,"id":"call_2","function":{"name":"Read","arguments":"{\"file_path\":\"/a\"}"}}]},"finish_reason":null}]}"#,
+                r#"{"id":"chatcmpl-1","model":"m","choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            ],
+        );
+        let read_at = joined.find(r#""name":"Read""#).expect("read");
+        let bash_at = joined.find(r#""name":"bash""#).expect("bash");
+        assert!(read_at < bash_at, "{joined}");
+        assert!(joined.contains(r#""stop_reason":"tool_use""#), "{joined}");
     }
 
     #[test]

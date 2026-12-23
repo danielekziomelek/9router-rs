@@ -161,6 +161,77 @@ pub fn repair_truncated_json(s: &str) -> String {
     out
 }
 
+/// Parse the first complete JSON value in `s`, ignoring any
+/// trailing bytes. `None` when the first value is incomplete or
+/// not a container/string scalar we can bound.
+fn parse_first_value(s: &str) -> Option<Value> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    let end = match bytes[i] {
+        b'{' | b'[' => {
+            let mut stack: Vec<u8> = Vec::new();
+            let mut in_str = false;
+            let mut escaped = false;
+            let mut j = i;
+            loop {
+                if j >= bytes.len() {
+                    return None;
+                }
+                let c = bytes[j];
+                if in_str {
+                    if escaped {
+                        escaped = false;
+                    } else if c == b'\\' {
+                        escaped = true;
+                    } else if c == b'"' {
+                        in_str = false;
+                    }
+                } else {
+                    match c {
+                        b'"' => in_str = true,
+                        b'{' | b'[' => stack.push(c),
+                        b'}' | b']' => {
+                            let open = stack.pop()?;
+                            if (open == b'{') != (c == b'}') {
+                                return None;
+                            }
+                            if stack.is_empty() {
+                                break j + 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                j += 1;
+            }
+        }
+        b'"' => {
+            let mut escaped = false;
+            let mut j = i + 1;
+            loop {
+                if j >= bytes.len() {
+                    return None;
+                }
+                match bytes[j] {
+                    _ if escaped => escaped = false,
+                    b'\\' => escaped = true,
+                    b'"' => break j + 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+        }
+        _ => return None,
+    };
+    parse_json(&s[i..end])
+}
+
 /// Sanitize one tool call's arguments JSON string. Returns
 /// the (possibly unchanged) arguments string.
 #[must_use]
@@ -174,7 +245,10 @@ pub fn sanitize_tool_args(tool_name: &str, args_json: &str) -> String {
     let Some(kind) = branch(name, &lower) else {
         return args_json;
     };
-    let mut parsed = parse_json(&args_json);
+    // Go `encoding/json/v2` Unmarshal into a map reads the
+    // first JSON value and ignores trailing bytes (concatenated
+    // fragments, an extra `}`), so fall back to the first value.
+    let mut parsed = parse_json(&args_json).or_else(|| parse_first_value(&args_json));
     if !matches!(parsed, Some(Value::Object(_))) {
         let repaired = repair_truncated_json(&args_json);
         if repaired != args_json
@@ -184,7 +258,9 @@ pub fn sanitize_tool_args(tool_name: &str, args_json: &str) -> String {
             parsed = Some(v);
         }
     }
-    let mut args: Members = if let Some(Value::Object(members)) = parsed {
+    let mut args: Members = if matches!(parsed, Some(Value::Null)) {
+        Vec::new()
+    } else if let Some(Value::Object(members)) = parsed {
         if let Value::Object(m) = normalize_go_map(&Value::Object(members)) {
             m
         } else {

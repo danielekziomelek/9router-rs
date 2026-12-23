@@ -23,7 +23,13 @@ use crate::zen_transform::{normalize_go_body, retry_shape, transform_request_bod
 
 const MIN_REASONING_MAX_TOKENS: f64 = 8192.0;
 const REASONING_HEADROOM: f64 = 4096.0;
-/// Zen 429 fingerprint rotations per client request.
+/// Zen 429 fingerprint rotations per client request. Bound is 3:
+/// one rotation proves a burned session/identity, a second covers
+/// a colliding fresh identity, a third is the last cheap probe —
+/// beyond that a uniform 429 is quota-shaped and further churn
+/// only multiplies upstream load and latency before failover.
+/// Daily-limit and long Retry-After 429s never rotate at all
+/// (zero rotations, fixtured in `rotation_matrix`).
 pub const MAX_ZEN_ROTATIONS: u32 = 3;
 
 fn obj_get<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {

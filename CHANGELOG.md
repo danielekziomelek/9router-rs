@@ -4,6 +4,14 @@
 
 ### Fixed
 
+- Anthropic streaming buffers tool arguments and emits one
+  sanitized `input_json_delta` per tool at finish (no raw
+  fragments), streams prose until a DSML marker then flushes
+  cleaned text + `tool_use` blocks (no raw DSML leak), splits
+  cache tokens in terminal usage, and falls back to a
+  body-size prompt estimate when upstream reports no usage.
+  Reasoning-only replies no longer duplicate thinking as text.
+
 - Responses stream `output_index` matches Go/JS reuse
   (message choice index, tool tool-call index, both commonly
   0); terminal output still keeps every item in order.

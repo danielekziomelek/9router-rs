@@ -316,6 +316,26 @@ pub fn strip_dsml(text: &str) -> String {
     clean.trim().to_string()
 }
 
+/// Byte offset of the first DSML open marker (`dsmlAnyOpen`:
+/// `<` + marker), if any. The stream lane buffers from here.
+pub(crate) fn any_open_index(text: &str) -> Option<usize> {
+    find_tag(text, TagKind::AnyOpen).map(|(start, _)| start)
+}
+
+/// Go `dsmlStreamSplit` (`response_blocks.go` @ `82f140b`): split
+/// into (safe-to-stream, held-back tail). Only a trailing `<`
+/// that could still begin a DSML tag in the next chunk is held.
+pub(crate) fn stream_split(buf: &str) -> (&str, &str) {
+    let Some(lt) = buf.rfind('<') else {
+        return (buf, "");
+    };
+    if tag_prefix(&buf[lt..]) {
+        (&buf[..lt], &buf[lt..])
+    } else {
+        (buf, "")
+    }
+}
+
 struct Scrubber {
     depth: i64,
 }
@@ -394,8 +414,9 @@ fn tag_prefix(s: &str) -> bool {
     }
     rest = trim_dsml_space(rest, 4);
     let dsml = "DSML";
+    // Go compares bytes; a multibyte remainder must not slice.
     let n = rest.len().min(dsml.len());
-    if n > 0 && rest[..n] != dsml[..n] {
+    if n > 0 && rest.as_bytes()[..n] != dsml.as_bytes()[..n] {
         return false;
     }
     rest = &rest[n..];
@@ -416,9 +437,16 @@ fn tag_prefix(s: &str) -> bool {
 }
 
 fn trim_dsml_space(s: &str, max: usize) -> &str {
+    // Go `trimDSMLSpace`: space/tab/newline/CR only (no form feed,
+    // unlike the regexp `\s` in `is_space`).
     let mut rest = s;
     let mut n = 0;
-    while n < max && rest.chars().next().is_some_and(is_space) {
+    while n < max
+        && rest
+            .chars()
+            .next()
+            .is_some_and(|c| matches!(c, ' ' | '\t' | '\n' | '\r'))
+    {
         rest = &rest[1..];
         n += 1;
     }
