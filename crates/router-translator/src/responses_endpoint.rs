@@ -401,6 +401,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn custom_tool_names_never_reach_chat_body() {
+        // Provider wire unchanged: customToolNames is turn-only
+        // threading; the lowered chat body is byte-identical to
+        // the same turn without it.
+        let with = parse(
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"name":"exec","description":"run (custom tool: pass input as a string)","parameters":{"type":"object","properties":{"input":{"type":"string"}}}}],"customToolNames":["exec"],"stream":true}"#,
+        );
+        let without = parse(
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"name":"exec","description":"run (custom tool: pass input as a string)","parameters":{"type":"object","properties":{"input":{"type":"string"}}}}],"stream":true}"#,
+        );
+        let lowered = responses_turn_to_chat_body(&with, false).to_json_string();
+        assert_eq!(
+            lowered,
+            responses_turn_to_chat_body(&without, false).to_json_string()
+        );
+        assert!(!lowered.contains("customToolNames"), "{lowered}");
+        assert!(!lowered.contains("_customToolNames"), "{lowered}");
+    }
+
     /// TR2 content-part verbatim, recorded from real Go
     /// `ResponsesToChatRequest` @`82f140b` (48 hand + 200
     /// generator cases, evidence local only): text/image parts

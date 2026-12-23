@@ -4326,6 +4326,7 @@ fn transform_responses_reply(
     reply: &UpstreamReply,
     chat_body: &TtValue,
     stream: bool,
+    custom_tool_names: &[String],
 ) -> Result<(String, Vec<u8>), (u16, String)> {
     if !(200..300).contains(&reply.status) {
         let message = TtValue::parse_bytes(&reply.body)
@@ -4370,6 +4371,11 @@ fn transform_responses_reply(
     }
     let tools = zen_caller_tools(reply, chat_body);
     let mut encoder = ResponsesEncoder::new(&reply.model_id, tools);
+    // Go CustomToolNames threading: names collected at request
+    // lowering mark the stream encoder (all lanes; caller-tools
+    // bridging above stays Zen-scoped). Non-stream render keeps
+    // Go parity: ChatResponseToResponses receives no names there.
+    encoder.set_custom_tool_names(custom_tool_names);
     let mut out = String::new();
     let mut started = false;
     let mut failed: Option<String> = None;
@@ -4446,6 +4452,13 @@ async fn responses(State(state): State, caller_headers: CallerHeaders, body: Str
         .get("stream")
         .and_then(TtValue::as_bool)
         .unwrap_or(false);
+    let custom_tool_names: Vec<String> = match turn.get("customToolNames") {
+        Some(TtValue::Array(names)) => names
+            .iter()
+            .filter_map(|name| name.as_str().map(str::to_string))
+            .collect(),
+        _ => Vec::new(),
+    };
     let catalog = fetch_catalog(&state).await;
     let supports_dev = catalog
         .iter()
@@ -4462,9 +4475,10 @@ async fn responses(State(state): State, caller_headers: CallerHeaders, body: Str
         Err(e) => return responses_forward_error(e.status, &e.message),
     };
     let status = reply.status;
-    let transformed =
-        tokio::task::spawn_blocking(move || transform_responses_reply(&reply, &chat_body, stream))
-            .await;
+    let transformed = tokio::task::spawn_blocking(move || {
+        transform_responses_reply(&reply, &chat_body, stream, &custom_tool_names)
+    })
+    .await;
     match transformed {
         Ok(Ok((content_type, body))) => reply_response(status, Some(&content_type), body),
         Ok(Err((status, message))) => responses_forward_error(i64::from(status), &message),
@@ -4758,6 +4772,7 @@ mod tests {
             ),
             &chat_body,
             false,
+            &[],
         )
         .expect("transform");
         assert_eq!(content_type, "application/json");
@@ -4770,6 +4785,7 @@ mod tests {
             &reply(200, "text/event-stream", chunk, false),
             &chat_body,
             true,
+            &[],
         )
         .expect("transform stream");
         assert_eq!(content_type, "text/event-stream");
@@ -4777,6 +4793,25 @@ mod tests {
         assert!(text.contains("response.created"), "{text}");
         assert!(text.contains("hi"), "{text}");
         assert!(text.contains("response.completed"), "{text}");
+
+        // CustomToolNames threading: a declared custom tool's
+        // call replays as custom_tool_call_input, not arguments.
+        let chunk = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"exec\",\"arguments\":\"{\\\"input\\\":\\\"ls\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n";
+        let (_, body) = transform_responses_reply(
+            &reply(200, "text/event-stream", chunk, false),
+            &chat_body,
+            true,
+            &["exec".to_string()],
+        )
+        .expect("transform custom stream");
+        let text = String::from_utf8(body).expect("utf8");
+        assert!(
+            text.contains("response.custom_tool_call_input.done"),
+            "{text}"
+        );
+        assert!(text.contains(r#""type":"custom_tool_call""#), "{text}");
+        assert!(text.contains(r#""input":"ls""#), "{text}");
+        assert!(!text.contains("function_call_arguments"), "{text}");
     }
 
     #[tokio::test]

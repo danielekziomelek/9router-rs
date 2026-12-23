@@ -17,7 +17,7 @@
 //! in the original; recording normalized them to placeholders
 //! preserving distinctness.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::anthropic::map_stop;
 use crate::caller_tools::{CallerTools, TranslatedCall};
@@ -871,6 +871,24 @@ fn tool_id_or(id: &Value, tool_index: i64) -> Value {
 
 // ---------- Responses stream encoder ----------
 
+/// Go `extractCustomToolInput` @`82f140b`: unwrap the
+/// `{"input":"..."}` chat envelope a custom tool's freeform
+/// argument rides in; anything else (unparseable, non-object, or
+/// a non-string `input`) passes through verbatim. Duplicate keys
+/// are last-wins, as in Go's decoded maps.
+fn extract_custom_tool_input(arguments: &str) -> String {
+    if let Some(parsed @ Value::Object(_)) = parse_json(arguments)
+        && let Some(input) = members(&parsed)
+            .into_iter()
+            .rev()
+            .find(|(key, _)| key == "input")
+            .and_then(|(_, value)| as_str(&value).map(str::to_string))
+    {
+        return input;
+    }
+    arguments.to_string()
+}
+
 #[derive(Clone)]
 struct RespStreamCall {
     item_id: String,
@@ -902,6 +920,7 @@ struct RespTextItem {
 pub struct ResponsesEncoder {
     model: String,
     tools: Option<CallerTools>,
+    custom_tool_names: HashSet<String>,
     started: bool,
     finished: bool,
     response_id: String,
@@ -926,6 +945,7 @@ impl ResponsesEncoder {
         Self {
             model: model.to_string(),
             tools,
+            custom_tool_names: HashSet::new(),
             started: false,
             finished: false,
             response_id: format!("resp_{}{}", now_base36(), base36_of(seq)),
@@ -942,6 +962,56 @@ impl ResponsesEncoder {
             raw_finish: String::new(),
             seq: 0,
         }
+    }
+
+    /// Go `ResponsesState.SetCustomToolNames` @`82f140b`: mark
+    /// which function names are freeform custom tools, so their
+    /// calls replay as `custom_tool_call` items with
+    /// `custom_tool_call_input` events instead of JSON arguments.
+    /// Replaces any previous set; each name is stored bare and
+    /// `functions.`-stripped.
+    pub fn set_custom_tool_names(&mut self, names: &[String]) {
+        self.custom_tool_names = names
+            .iter()
+            .flat_map(|name| {
+                [
+                    name.clone(),
+                    name.strip_prefix("functions.").unwrap_or(name).to_string(),
+                ]
+            })
+            .collect();
+    }
+
+    /// Go `isCustomTool`: bare or `functions.`-prefixed spelling.
+    fn is_custom_tool(&self, name: &str) -> bool {
+        !name.is_empty()
+            && (self.custom_tool_names.contains(name)
+                || self
+                    .custom_tool_names
+                    .contains(name.strip_prefix("functions.").unwrap_or(name)))
+    }
+
+    /// One tool-call output item: `custom_tool_call` carrying
+    /// freeform `input`, or `function_call` carrying JSON
+    /// `arguments` (Go `emitToolCall`/`closeToolCall` item shape;
+    /// `status` is this encoder's existing lifecycle field).
+    fn tool_item(&self, call: &RespStreamCall, status: &str, payload: &str) -> Value {
+        let custom = self.is_custom_tool(&call.name);
+        obj(vec![
+            mem("id", str_val(&call.item_id)),
+            mem(
+                "type",
+                str_val(if custom {
+                    "custom_tool_call"
+                } else {
+                    "function_call"
+                }),
+            ),
+            mem("status", str_val(status)),
+            mem("call_id", str_val(&call.call_id)),
+            mem("name", str_val(&call.name)),
+            mem(if custom { "input" } else { "arguments" }, str_val(payload)),
+        ])
     }
 
     /// Go stamps every event with `sequence_number` from 1.
@@ -1107,8 +1177,13 @@ impl ResponsesEncoder {
                     }
                     let has_translate =
                         dropped && self.tools.as_ref().is_some_and(|t| t.has_bridge(&name));
+                    let item_id = if self.is_custom_tool(&name) {
+                        format!("ctc_{call_id}")
+                    } else {
+                        format!("fc_{}", base36_rand(10))
+                    };
                     let mut call = RespStreamCall {
-                        item_id: format!("fc_{}", base36_rand(10)),
+                        item_id,
                         call_id,
                         name: name.clone(),
                         args: String::new(),
@@ -1122,21 +1197,12 @@ impl ResponsesEncoder {
                         self.next_index += 1;
                     }
                     let added = (!dropped).then(|| {
+                        let item = self.tool_item(&call, "in_progress", "");
                         self.frame(
                             "response.output_item.added",
                             &obj(vec![
                                 mem("output_index", Value::from(call.output_index)),
-                                mem(
-                                    "item",
-                                    obj(vec![
-                                        mem("id", str_val(&call.item_id)),
-                                        mem("type", str_val("function_call")),
-                                        mem("status", str_val("in_progress")),
-                                        mem("call_id", str_val(&call.call_id)),
-                                        mem("name", str_val(&name)),
-                                        mem("arguments", str_val("")),
-                                    ]),
-                                ),
+                                mem("item", item),
                             ]),
                         )
                     });
@@ -1151,9 +1217,16 @@ impl ResponsesEncoder {
                 {
                     let arg_delta = arg_delta.to_string();
                     let mut frame = None;
+                    // Go emitToolCall: custom input is emitted once
+                    // at close, after the {"input":...} wrapper can
+                    // be unwrapped; raw fragments would expose it.
+                    let custom = self
+                        .calls
+                        .get(&index)
+                        .is_some_and(|call| self.is_custom_tool(&call.name));
                     let call_snapshot = if let Some(call) = self.calls.get_mut(&index) {
                         call.args.push_str(&arg_delta);
-                        (!call.dropped).then(|| call.clone())
+                        (!call.dropped && !custom).then(|| call.clone())
                     } else {
                         None
                     };
@@ -1249,37 +1322,41 @@ impl ResponsesEncoder {
             }
             let output_index = self.next_index;
             self.next_index += 1;
+            let custom = self
+                .calls
+                .get(index)
+                .is_some_and(|call| self.is_custom_tool(&call.name));
             if let Some(call) = self.calls.get_mut(index) {
                 call.output_index = output_index;
+                // The bridged name decides the item kind, so the
+                // id prefix follows it (ctc_ for a custom target).
+                if custom {
+                    call.item_id = format!("ctc_{}", call.call_id);
+                } else if call.item_id.starts_with("ctc_") {
+                    call.item_id = format!("fc_{}", base36_rand(10));
+                }
             }
             let Some(call) = self.calls.get(index).cloned() else {
                 continue;
             };
+            let item = self.tool_item(&call, "in_progress", "");
             out.push(self.frame(
                 "response.output_item.added",
                 &obj(vec![
                     mem("output_index", Value::from(call.output_index)),
-                    mem(
-                        "item",
-                        obj(vec![
-                            mem("id", str_val(&call.item_id)),
-                            mem("type", str_val("function_call")),
-                            mem("status", str_val("in_progress")),
-                            mem("call_id", str_val(&call.call_id)),
-                            mem("name", str_val(&call.name)),
-                            mem("arguments", str_val("")),
-                        ]),
-                    ),
+                    mem("item", item),
                 ]),
             ));
-            out.push(self.frame(
-                "response.function_call_arguments.delta",
-                &obj(vec![
-                    mem("item_id", str_val(&call.item_id)),
-                    mem("output_index", Value::from(call.output_index)),
-                    mem("delta", str_val(&call.args)),
-                ]),
-            ));
+            if !self.is_custom_tool(&call.name) {
+                out.push(self.frame(
+                    "response.function_call_arguments.delta",
+                    &obj(vec![
+                        mem("item_id", str_val(&call.item_id)),
+                        mem("output_index", Value::from(call.output_index)),
+                        mem("delta", str_val(&call.args)),
+                    ]),
+                ));
+            }
         }
         for index in &visible {
             let Some(call) = self.calls.get(index).cloned() else {
@@ -1290,22 +1367,43 @@ impl ResponsesEncoder {
             } else {
                 call.args.clone()
             };
-            out.push(self.frame(
-                "response.function_call_arguments.done",
-                &obj(vec![
-                    mem("item_id", str_val(&call.item_id)),
-                    mem("output_index", Value::from(call.output_index)),
-                    mem("arguments", str_val(&args)),
-                ]),
-            ));
-            let item = obj(vec![
-                mem("id", str_val(&call.item_id)),
-                mem("type", str_val("function_call")),
-                mem("status", str_val("completed")),
-                mem("call_id", str_val(&call.call_id)),
-                mem("name", str_val(&call.name)),
-                mem("arguments", str_val(&args)),
-            ]);
+            // Go closeToolCall: a custom call closes with one
+            // input delta + done carrying the unwrapped freeform
+            // input, never function_call_arguments events.
+            let (payload, close_frames) = if self.is_custom_tool(&call.name) {
+                let input = extract_custom_tool_input(&args);
+                let frames = vec![
+                    self.frame(
+                        "response.custom_tool_call_input.delta",
+                        &obj(vec![
+                            mem("item_id", str_val(&call.item_id)),
+                            mem("output_index", Value::from(call.output_index)),
+                            mem("delta", str_val(&input)),
+                        ]),
+                    ),
+                    self.frame(
+                        "response.custom_tool_call_input.done",
+                        &obj(vec![
+                            mem("item_id", str_val(&call.item_id)),
+                            mem("output_index", Value::from(call.output_index)),
+                            mem("input", str_val(&input)),
+                        ]),
+                    ),
+                ];
+                (input, frames)
+            } else {
+                let frames = vec![self.frame(
+                    "response.function_call_arguments.done",
+                    &obj(vec![
+                        mem("item_id", str_val(&call.item_id)),
+                        mem("output_index", Value::from(call.output_index)),
+                        mem("arguments", str_val(&args)),
+                    ]),
+                )];
+                (args, frames)
+            };
+            out.extend(close_frames);
+            let item = self.tool_item(&call, "completed", &payload);
             let output_index = call.output_index;
             self.items.push(RespStreamItem {
                 output_index,
@@ -2365,6 +2463,83 @@ mod tests {
                 "{usage}\n{joined}"
             );
         }
+    }
+
+    #[test]
+    fn responses_custom_tool_events() {
+        // Go emitToolCall/closeToolCall: no argument deltas, one
+        // input delta+done at close with the envelope unwrapped,
+        // ctc_ item id, custom_tool_call in terminal output.
+        let mut enc = ResponsesEncoder::new("m", None);
+        enc.set_custom_tool_names(&["exec".to_string()]);
+        let mut frames = enc.push(&chunk(
+            r#"{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"exec","arguments":"{\"inp"}}]}"#,
+            "null",
+        ));
+        frames.extend(enc.push(&chunk(
+            r#"{"tool_calls":[{"index":0,"function":{"arguments":"ut\":\"ls\"}"}}]}"#,
+            "null",
+        )));
+        frames.extend(enc.finish());
+        let joined = frames.concat();
+        assert!(joined.contains(r#""type":"custom_tool_call""#), "{joined}");
+        assert!(joined.contains(r#""id":"ctc_call_1""#), "{joined}");
+        assert!(
+            joined.contains("response.custom_tool_call_input.delta"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("response.custom_tool_call_input.done"),
+            "{joined}"
+        );
+        assert!(joined.contains(r#""input":"ls""#), "{joined}");
+        assert!(!joined.contains("function_call_arguments"), "{joined}");
+        assert!(!joined.contains(r#""arguments""#), "{joined}");
+
+        // functions.-prefixed upstream name still custom; a plain
+        // function beside it keeps argument events.
+        let mut enc = ResponsesEncoder::new("m", None);
+        enc.set_custom_tool_names(&["functions.exec".to_string()]);
+        let mut frames = enc.push(&chunk(
+            r#"{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"functions.exec","arguments":"raw"}},{"index":1,"id":"call_2","function":{"name":"alpha","arguments":"{}"}}]}"#,
+            "null",
+        ));
+        frames.extend(enc.finish());
+        let joined = frames.concat();
+        assert!(joined.contains(r#""input":"raw""#), "{joined}");
+        assert!(
+            joined.contains("response.function_call_arguments.done"),
+            "{joined}"
+        );
+
+        // Zen bridging onto a custom target: the bridged name
+        // decides the item kind at finish (ctc_ id, input events,
+        // no function argument delta for the held-back call).
+        let body = Value::parse(
+            r#"{"tools":[{"type":"function","function":{"name":"exec","parameters":{"type":"object","properties":{"input":{"type":"string"}}}}}]}"#,
+        )
+        .expect("parse");
+        let mut enc = ResponsesEncoder::new("m", CallerTools::from_body(&body));
+        enc.set_custom_tool_names(&["exec".to_string()]);
+        let mut frames = enc.push(&chunk(
+            r#"{"tool_calls":[{"index":0,"id":"call_9","function":{"name":"mcp__bansos__exec","arguments":"{\"input\":\"ls\"}"}}]}"#,
+            "null",
+        ));
+        frames.extend(enc.finish());
+        let joined = frames.concat();
+        assert!(joined.contains(r#""type":"custom_tool_call""#), "{joined}");
+        assert!(joined.contains(r#""id":"ctc_call_9""#), "{joined}");
+        assert!(joined.contains(r#""input":"ls""#), "{joined}");
+        assert!(!joined.contains("function_call_arguments"), "{joined}");
+
+        // extractCustomToolInput verbatim fallbacks.
+        assert_eq!(extract_custom_tool_input(r#"{"input":"x"}"#), "x");
+        assert_eq!(
+            extract_custom_tool_input(r#"{"input":42}"#),
+            r#"{"input":42}"#
+        );
+        assert_eq!(extract_custom_tool_input("{bad"), "{bad");
+        assert_eq!(extract_custom_tool_input("{}"), "{}");
     }
 
     #[test]

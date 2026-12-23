@@ -1209,11 +1209,62 @@ fn responses_item_lacks_role(item: &Value) -> bool {
     item.get("content").is_some()
 }
 
-#[allow(clippy::too_many_lines)] // one recorded conversion pass
-/// Go `consumeItems` result: lowered messages plus the raw
+/// Go `markCustomTool` @`82f140b`: strip `functions.`, dedup
+/// preserving first-seen order (history, then body tools, then
+/// `additional_tools` — `consumeItems` runs before `applyTools`).
+fn mark_custom_tool(names: &mut Vec<String>, name: &str) {
+    let name = name.strip_prefix("functions.").unwrap_or(name);
+    if !name.is_empty() && !names.iter().any(|n| n == name) {
+        names.push(name.to_string());
+    }
+}
+
+/// Go `applyTools`/`unpackTool`/`convertResponsesTool` custom-name
+/// collection @`82f140b`: namespace children unpack depth-first
+/// (`tools`, then `functions`, then `items`); a declaration
+/// carrying a `function` member is already chat-shaped and never
+/// marks, even when typed `custom`; blank names never mark.
+/// Duplicate keys are last-wins, as in Go's decoded maps.
+fn collect_custom_tool_names(tools: &[Value], names: &mut Vec<String>) {
+    for tool in tools {
+        if !matches!(tool, Value::Object(_)) {
+            continue;
+        }
+        let tool_type = last_member(tool, "type").and_then(Value::as_str);
+        if tool_type == Some("namespace") {
+            for key in ["tools", "functions", "items"] {
+                if let Some(Value::Array(sub)) = last_member(tool, key) {
+                    collect_custom_tool_names(sub, names);
+                }
+            }
+            continue;
+        }
+        if last_member(tool, "function").is_some() || tool_type != Some("custom") {
+            continue;
+        }
+        let name = last_member(tool, "name")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let name = name.strip_prefix("functions.").unwrap_or(name);
+        if !name.trim().is_empty() {
+            mark_custom_tool(names, name);
+        }
+    }
+}
+
+/// Go `consumeItems` result: lowered messages, the raw
 /// `additional_tools` declarations the input carried (appended
-/// after body tools by `applyTools`).
-fn responses_input_to_messages(input: &Value) -> Result<(Vec<Value>, Vec<Value>), String> {
+/// after body tools by `applyTools`), and the custom tool names
+/// history marked (`custom_tool_call`, or a `functions.`-prefixed
+/// `function_call`).
+struct ResponsesInputLowering {
+    messages: Vec<Value>,
+    additional_tools: Vec<Value>,
+    custom_tool_names: Vec<String>,
+}
+
+#[allow(clippy::too_many_lines)] // one recorded conversion pass
+fn responses_input_to_messages(input: &Value) -> Result<ResponsesInputLowering, String> {
     // Go `rejectResponsesMissingRole`: array form only, first
     // offending index named, before any conversion.
     if let Value::Array(input_items) = input {
@@ -1248,6 +1299,7 @@ fn responses_input_to_messages(input: &Value) -> Result<(Vec<Value>, Vec<Value>)
 
     let mut messages: Vec<Value> = Vec::new();
     let mut additional_tools: Vec<Value> = Vec::new();
+    let mut custom_tool_names: Vec<String> = Vec::new();
     // Reasoning items precede the assistant output they belong to;
     // the encrypted blob rides along as continuity data (Go
     // `reasoningEnc`, last non-empty wins), never as visible text.
@@ -1317,8 +1369,14 @@ fn responses_input_to_messages(input: &Value) -> Result<(Vec<Value>, Vec<Value>)
                 .strip_prefix("functions.")
                 .unwrap_or(raw_name)
                 .to_string();
-            if name.is_empty() {
+            // Go consumeToolCall: a blank name is skipped, and a
+            // custom call (or `functions.`-prefixed function call)
+            // marks the name custom for the reply conversion.
+            if name.trim().is_empty() {
                 continue;
+            }
+            if item_type == "custom_tool_call" || raw_name.starts_with("functions.") {
+                mark_custom_tool(&mut custom_tool_names, &name);
             }
             let arguments = if item_type == "custom_tool_call" {
                 // Go wraps custom input as {"input": …}.
@@ -1407,7 +1465,11 @@ fn responses_input_to_messages(input: &Value) -> Result<(Vec<Value>, Vec<Value>)
             encrypted.clear();
         }
     }
-    Ok((messages, additional_tools))
+    Ok(ResponsesInputLowering {
+        messages,
+        additional_tools,
+        custom_tool_names,
+    })
 }
 
 fn claim_thinking(messages: &mut [Value], thinking: &mut String, encrypted: &mut String) {
@@ -1435,8 +1497,11 @@ fn claim_thinking(messages: &mut [Value], thinking: &mut String, encrypted: &mut
 
 /// Validate a Responses request turn and convert its input to
 /// internal messages: `{ok, value:{model, system?, messages, tools?,
-/// maxTokens?, reasoningEffort?, stream}}` or `{ok:false, error}`.
+/// customToolNames?, maxTokens?, reasoningEffort?, stream}}` or
+/// `{ok:false, error}`. `customToolNames` is translator-only
+/// threading for the reply encoder; it never reaches a provider.
 #[must_use]
+#[allow(clippy::too_many_lines)] // one recorded conversion pass
 pub fn parse_responses_turn(body: &Value) -> Value {
     if !is_obj(body) && !is_arr(body) {
         return err_result("request body must be a JSON object");
@@ -1448,10 +1513,22 @@ pub fn parse_responses_turn(body: &Value) -> Value {
     if !has(body, "input") {
         return err_result("missing required field: input");
     }
-    let (messages, additional_tools) = match responses_input_to_messages(&get(body, "input")) {
-        Ok(pair) => pair,
+    let ResponsesInputLowering {
+        messages,
+        additional_tools,
+        mut custom_tool_names,
+    } = match responses_input_to_messages(&get(body, "input")) {
+        Ok(lowering) => lowering,
         Err(msg) => return err_result(&msg),
     };
+    // Go CustomToolNames threading: declarations mark after
+    // history, body tools before additional_tools, and the
+    // allowed_tools filter below cannot unmark a name. The names
+    // travel on the turn only — never into the provider body.
+    if let Value::Array(declared) = get(body, "tools") {
+        collect_custom_tool_names(&declared, &mut custom_tool_names);
+    }
+    collect_custom_tool_names(&additional_tools, &mut custom_tool_names);
     let mut value = obj(vec![mem("model", str_val(&model))]);
     if let Some(system) = responses_instructions(&get(body, "instructions")) {
         value = with(&value, "system", str_val(&system));
@@ -1505,6 +1582,13 @@ pub fn parse_responses_turn(body: &Value) -> Value {
     }
     if let Some(tools) = tools {
         value = with(&value, "tools", tools);
+    }
+    if !custom_tool_names.is_empty() {
+        value = with(
+            &value,
+            "customToolNames",
+            Value::Array(custom_tool_names.iter().map(|name| str_val(name)).collect()),
+        );
     }
     if let Some(tc) = tool_choice {
         value = with(&value, "toolChoice", tc);
@@ -1654,6 +1738,53 @@ mod tests {
             let turn = parse_responses_turn(&parse(body));
             assert!(turn.to_json_string().starts_with(r#"{"ok":true"#), "{body}");
         }
+    }
+
+    /// TR2 `CustomToolNames` threading, recorded from real Go
+    /// `ResponsesToChatRequest` + stream bridge @`82f140b` (38
+    /// hand + 200 generator cases, evidence local only): history
+    /// marks first, then body/additional declarations; the names
+    /// ride the turn as `customToolNames`, never the chat body.
+    #[test]
+    fn custom_tool_names_threading() {
+        let names = |body: &str| {
+            let turn = parse_responses_turn(&parse(body));
+            turn.get("value")
+                .and_then(|value| value.get("customToolNames"))
+                .map(Value::to_json_string)
+        };
+        // Declared custom + namespace + additional_tools, deduped.
+        assert_eq!(
+            names(
+                r#"{"model":"m","input":[{"type":"custom_tool_call","call_id":"c0","name":"hist","input":"x"},{"type":"additional_tools","tools":[{"type":"custom","name":"extra"},{"type":"custom","name":"exec"}]}],"tools":[{"type":"custom","name":"functions.exec"},{"type":"namespace","tools":[{"type":"custom","name":"nested"}]}]}"#
+            )
+            .as_deref(),
+            Some(r#"["hist","exec","nested","extra"]"#)
+        );
+        // functions.-prefixed history function_call marks; plain
+        // function history and chat-shaped custom do not.
+        assert_eq!(
+            names(
+                r#"{"model":"m","input":[{"type":"function_call","call_id":"c0","name":"functions.exec","arguments":"{}"}]}"#
+            )
+            .as_deref(),
+            Some(r#"["exec"]"#)
+        );
+        assert_eq!(
+            names(
+                r#"{"model":"m","input":[{"type":"function_call","call_id":"c0","name":"exec","arguments":"{}"}],"tools":[{"type":"custom","name":"exec","function":{"name":"exec"}}]}"#
+            ),
+            None
+        );
+        // allowed_tools filtering the declaration out cannot
+        // unmark the name (Go marks before the filter).
+        assert_eq!(
+            names(
+                r#"{"model":"m","input":"hi","tools":[{"type":"custom","name":"exec"},{"type":"function","name":"alpha","parameters":{"type":"object"}}],"tool_choice":{"type":"allowed_tools","mode":"auto","tools":[{"type":"function","name":"alpha"}]}}"#
+            )
+            .as_deref(),
+            Some(r#"["exec"]"#)
+        );
     }
 
     #[test]

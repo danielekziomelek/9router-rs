@@ -40,6 +40,15 @@
   function tools are no longer dropped, and `functions.`-prefixed
   tool names are normalized like upstream.
 
+- Responses custom tools now round-trip as custom tools on
+  streaming replies: names declared `type:"custom"` (including
+  via `additional_tools`/namespaces, or seen in history) thread
+  from request lowering to the stream encoder, so their calls
+  emit `custom_tool_call` items with `custom_tool_call_input`
+  events carrying the unwrapped freeform input instead of
+  function-call JSON arguments. The names never reach the
+  provider body.
+
 - Responses content parts now convert like 9router-go: text and
   image parts become chat parts (image `file_id` fallback,
   `detail` preserved), and file/refusal/other parts reach the
