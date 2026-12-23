@@ -18,7 +18,6 @@ use router_translator::responses::chat_to_responses_body;
 use router_translator::value::Value;
 
 use crate::zen_catalog::{ModelDef, zen_classify_catalog};
-use crate::zen_identity::ZenIdentityStore;
 use crate::zen_transform::{normalize_go_body, retry_shape, transform_request_body};
 
 const MIN_REASONING_MAX_TOKENS: f64 = 8192.0;
@@ -452,30 +451,36 @@ pub fn rotation_decision(
 /// Execute one Zen turn with 429 fingerprint rotation.
 ///
 /// `send` performs one HTTP POST (url, headers, payload) and returns
-/// (status, headers, body). Rotation only happens on the free lane
-/// (`free_auth`), while rotation is enabled, and while the upstream
-/// does not say `x-should-retry: false`; the final rotation reshapes
-/// to fingerprint tools and refreshes `prompt_cache_key`.
+/// (status, headers, body). `rotate` mints/adopts the next identity
+/// header set (lowercase keys, multi-value shape) — the caller
+/// owns the identity store lock and CAS generation, so execution
+/// itself never holds the lock across HTTP and parallel panel
+/// legs run truly concurrently. Rotation only happens on the
+/// free lane (`free_auth`), while rotation is enabled, and while
+/// the upstream does not say `x-should-retry: false`; the final
+/// rotation reshapes to fingerprint tools and refreshes
+/// `prompt_cache_key`.
 ///
 /// # Errors
 /// Propagates the first send error when no response was received; a
 /// send error mid-rotation surfaces as a 502 outcome, matching the
 /// original.
 #[allow(clippy::too_many_arguments)] // one recorded attempt loop
-pub async fn execute_zen<F, Fut>(
-    store: &mut ZenIdentityStore,
+pub async fn execute_zen<F, Fut, R, RFut>(
     url: &str,
     plan: &AttemptPlan,
     wire_api: &str,
     headers: BTreeMap<String, String>,
     free_auth: bool,
     rotation_disabled: bool,
-    now_ms: i64,
+    mut rotate: R,
     mut send: F,
 ) -> Result<ZenOutcome, String>
 where
     F: FnMut(String, BTreeMap<String, String>, Vec<u8>) -> Fut,
     Fut: std::future::Future<Output = Result<(u16, BTreeMap<String, String>, Vec<u8>), String>>,
+    R: FnMut(BTreeMap<String, Vec<String>>) -> RFut,
+    RFut: std::future::Future<Output = Result<BTreeMap<String, Vec<String>>, String>>,
 {
     let (mut status, mut resp_headers, mut resp_body) =
         send(url.to_string(), headers.clone(), plan.outbound.clone()).await?;
@@ -496,7 +501,7 @@ where
             .iter()
             .map(|(k, v)| (k.clone(), vec![v.clone()]))
             .collect();
-        let (rotated, _variant) = store.rotate(&prev, now_ms)?;
+        let rotated = rotate(prev).await?;
         headers = rotated
             .into_iter()
             .filter_map(|(k, vs)| vs.into_iter().next().map(|v| (k, v)))

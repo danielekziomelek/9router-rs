@@ -168,7 +168,13 @@ pub fn combo_queue(
 pub fn strategy_honoured(strategy: &str) -> bool {
     matches!(
         strategy,
-        "" | "fallback" | "round-robin" | "roundrobin" | "round_robin" | "sticky"
+        "" | "fallback"
+            | "round-robin"
+            | "roundrobin"
+            | "round_robin"
+            | "sticky"
+            | "fusion"
+            | "smart"
     )
 }
 

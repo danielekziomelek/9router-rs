@@ -4,6 +4,18 @@
 
 ### Added
 
+- Fusion/smart combo execution: `fusion` runs a capped
+  panel (first 5 resolved members, beyond-cap skipped with a
+  named log) in parallel and a judge model synthesizes one
+  answer from anonymized panel responses; per-leg activity
+  rows record alongside the judge row. `smart` routes by
+  System One evaluation with session pinning (strict /
+  smart-switch / per-turn), failing open to stored order on
+  any evaluation failure — including when the default router
+  model is absent from the catalog. Combo `customPrompt`
+  prefix injection, per-combo `fallbackStatusCodes`, and
+  sticky-head precedence land with it.
+
 - Paid-model pricing: rate tables (162 canonical + 239
   provider + 54 pattern rows), `userModelPricing` settings
   overlay (live on write, no restart), Anthropic
