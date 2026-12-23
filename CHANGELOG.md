@@ -29,7 +29,11 @@
   sections survive every rewrite verbatim. Parse memory is
   bounded (raw JSON slices, no whole-body DOM): 13.5MiB
   peak on the live 7.4MB catalog, 68.3MiB at the 50MiB cap
-  scale.
+  scale. Device PASS 2026-12-23 at `79927f9` (run
+  51286555769, attestation verified): seeded fresh,
+  synced-only 1.5/2.5/0.15, free zero, malformed/absent
+  fallback, live sync 12,984 rows cache 0600, stale +
+  kill-switch legs.
 
 - A1 activity SQLite dual-write: usage history now also
   lands in a bundled-SQLite store
