@@ -43,8 +43,8 @@ mod synced;
 mod tables;
 
 pub use synced::{
-    CatalogCache, SyncedLongContext, SyncedPrice, SyncedPricing, catalog_base_id,
-    catalog_provider_keys, format_rfc3339_ms, parse_rfc3339_ms, resolve_alias,
+    CatalogCache, SyncedLimits, SyncedLongContext, SyncedModalities, SyncedPrice, SyncedPricing,
+    catalog_base_id, catalog_provider_keys, format_rfc3339_ms, parse_rfc3339_ms, resolve_alias,
 };
 
 use tables::{MODEL_PRICING, PATTERN_PRICING, PROVIDER_PRICING};

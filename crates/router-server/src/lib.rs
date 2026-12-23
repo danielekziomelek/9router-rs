@@ -22,6 +22,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 pub mod activity;
+pub mod auth;
 pub mod catalog_sync;
 pub mod combo_exec;
 pub mod dashboard;
@@ -31,7 +32,11 @@ pub mod dashboard_stub;
 pub mod dashboard_usage;
 pub mod dashboard_writes;
 pub mod failover;
+pub mod guardrails;
 pub mod health;
+pub mod keys;
+pub mod rtk;
+pub mod tokensaver;
 pub mod web_ui;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -174,9 +179,36 @@ struct AppState {
     config_file: std::path::PathBuf,
     data_dir: std::path::PathBuf,
     activity: Mutex<activity::ActivityStore>,
+    /// Client-key store (1a-i); `None` + `keys_error` when the
+    /// DB cannot open — keys routes then 500 honestly instead
+    /// of bricking the whole server.
+    keys: Mutex<Option<keys::KeyStore>>,
+    keys_error: Option<String>,
+    /// Per-IP failed-auth backoff (1a-ii; bounds in `keys`).
+    auth_backoff: Mutex<keys::AuthBackoff>,
+    /// Dashboard auth store (1a-iii); `None` + `auth_error`
+    /// when the DB cannot open — dashboard + login then 503
+    /// fail-closed, health and `/v1` untouched.
+    auth: Mutex<Option<auth::AuthStore>>,
+    auth_error: Option<String>,
+    /// Failed dashboard-login backoff (separate from the
+    /// client-key backoff; bounds in `auth`).
+    login_backoff: Mutex<auth::LoginBackoff>,
+    /// Argon2 verify/hash concurrency bound (2): excess
+    /// login attempts answer 429 without verifying.
+    verify_semaphore: std::sync::Arc<tokio::sync::Semaphore>,
+    /// Effective bind IP (require-login-off refusal and
+    /// restart-refusal warnings key off it).
+    bind_ip: std::net::IpAddr,
     /// Smart-router session pins (`combo:session`, TTL/cap in
     /// `combo_exec::SmartSticky`).
     smart_sticky: Mutex<combo_exec::SmartSticky>,
+    /// Guardrails policy/audit store (log-only unit). When
+    /// the DB cannot open this is `None` with
+    /// `guardrails_error` set: dashboard routes then 500
+    /// honestly and the inbound tap fails open.
+    guardrails: Mutex<Option<guardrails::Store>>,
+    guardrails_error: Option<String>,
 }
 
 /// Clone of the live stored config (dashboard writes swap
@@ -208,6 +240,34 @@ fn build_state(config: &Config) -> std::sync::Arc<AppState> {
         kilo_models.as_deref(),
         env("ROUTER_KILO_FREE_PACE_MS").as_deref(),
     );
+    // Fresh-install reading BEFORE keys/activity creation
+    // below would make every install look existing.
+    let fresh = auth::fresh_install(&config.data_dir);
+    let (auth_store, auth_error) = match auth::AuthStore::open(&config.data_dir, Some(fresh)) {
+        Ok(store) => (Some(store), None),
+        Err(error) => (None, Some(error)),
+    };
+    let (keys_store, keys_error) = match keys::KeyStore::open(&config.data_dir) {
+        Ok(store) => (Some(store), None),
+        Err(error) => (None, Some(error)),
+    };
+    let (guardrails_store, guardrails_error) = match guardrails::Store::open(&config.data_dir) {
+        Ok(store) => {
+            // Audit retention on serve-open (best-effort,
+            // fail-open; count only, never matched text).
+            match store.prune_logs_at(now_ms()) {
+                Ok(pruned) if pruned > 0 => {
+                    tracing::info!(pruned, "guardrails audit retention pruned rows");
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "guardrails audit retention prune failed");
+                }
+            }
+            (Some(store), None)
+        }
+        Err(error) => (None, Some(error)),
+    };
     std::sync::Arc::new(AppState {
         store: tokio::sync::Mutex::new(ZenIdentityStore::new(config.data_dir.clone())),
         catalog: Mutex::new(None),
@@ -229,7 +289,17 @@ fn build_state(config: &Config) -> std::sync::Arc<AppState> {
         catalog_ready: AtomicBool::new(false),
         catalog_refreshing: AtomicBool::new(false),
         activity: Mutex::new(activity::ActivityStore::open(&config.data_dir)),
+        keys: Mutex::new(keys_store),
+        keys_error,
+        auth_backoff: Mutex::new(keys::AuthBackoff::new()),
+        auth: Mutex::new(auth_store),
+        auth_error,
+        login_backoff: Mutex::new(auth::LoginBackoff::new()),
+        verify_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
+        bind_ip: config.bind.ip(),
         smart_sticky: Mutex::new(combo_exec::SmartSticky::new()),
+        guardrails: Mutex::new(guardrails_store),
+        guardrails_error,
     })
 }
 
@@ -256,8 +326,18 @@ macro_rules! route {
 /// The whole route table (actix). Trailing-slash variants are
 /// registered explicitly, matching the original's
 /// trim-trailing-slash routing.
-#[allow(clippy::too_many_lines)] // route table
 fn routes(cfg: &mut web::ServiceConfig) {
+    // Dashboard gate (1a-iii) wraps the whole table so every
+    // construction path (serve, tests) gets the same gate.
+    cfg.service(
+        web::scope("")
+            .wrap(actix_web::middleware::from_fn(dashboard_gate))
+            .configure(route_table),
+    );
+}
+
+#[allow(clippy::too_many_lines)] // route table
+fn route_table(cfg: &mut web::ServiceConfig) {
     // Body cap parity with the axum `String` extractor default
     // (2MiB) plus multipart overhead for the 2MiB logo cap;
     // actix's own default is 256KiB.
@@ -293,11 +373,41 @@ fn routes(cfg: &mut web::ServiceConfig) {
     route!(cfg, "/api/combos/{id}/smart/preview", post api_combo_preview);
     route!(cfg, "/api/combos/{id}/smart/load", post api_combo_load);
     route!(cfg, "/api/playground/chat", post api_playground_chat);
+    // Tokensaver: caveman test/preview (T1a) and the RTK
+    // test/filters engine routes (T1b), dashboard-gated.
+    route!(cfg, "/api/tokensaver/caveman/test", post api_caveman_test);
+    route!(cfg, "/api/tokensaver/caveman/test/", post api_caveman_test);
+    route!(cfg, "/api/tokensaver/rtk/test", post api_rtk_test);
+    route!(cfg, "/api/tokensaver/rtk/test/", post api_rtk_test);
+    route!(cfg, "/api/tokensaver/rtk/filters", get api_rtk_filters);
+    route!(cfg, "/api/tokensaver/rtk/filters/", get api_rtk_filters);
+    // Guardrails log-only: policy CRUD + audit logs/stats
+    // (dashboard-gated like keys; configured warn/mask/block
+    // clamps to log_only, reported via effectiveAction).
+    route!(cfg, "/api/guardrails/policies", get api_guardrails, post api_guardrails);
+    route!(cfg, "/api/guardrails/policies/", get api_guardrails, post api_guardrails);
+    route!(cfg, "/api/guardrails/policies/{id}", put api_guardrails_id, delete api_guardrails_id);
+    route!(cfg, "/api/guardrails/logs", get api_guardrails);
+    route!(cfg, "/api/guardrails/logs/", get api_guardrails);
+    route!(cfg, "/api/guardrails/stats", get api_guardrails);
+    route!(cfg, "/api/guardrails/stats/", get api_guardrails);
     route!(cfg, "/api/system/restart", post api_system_restart);
     route!(cfg, "/api/provider-nodes", get api_provider_nodes, post api_gap_custom);
     route!(cfg, "/api/provider-nodes/", get api_provider_nodes);
-    route!(cfg, "/api/keys", get api_keys);
-    route!(cfg, "/api/keys/", get api_keys);
+    route!(cfg, "/api/keys", get api_keys, post api_keys_create);
+    route!(cfg, "/api/keys/", get api_keys, post api_keys_create);
+    // Static segments before /api/keys/{id} (Go route order).
+    route!(cfg, "/api/keys/bulk", delete api_keys_bulk_delete);
+    route!(cfg, "/api/keys/import", post api_keys_import);
+    route!(cfg, "/api/keys/{id}", put api_keys_update, delete api_keys_delete);
+    route!(cfg, "/api/keys/{id}/toggle", put api_keys_toggle);
+    route!(cfg, "/api/keys/{id}/rotate", post api_keys_rotate);
+    route!(cfg, "/api/keys/{id}/reset-quota", post api_keys_reset_quota);
+    route!(cfg, "/api/keys/{id}/models", get api_keys_models, put api_keys_models);
+    route!(cfg, "/api/keys/{id}/budget", get api_keys_budget);
+    route!(cfg, "/api/plans", get api_plans, post api_plans);
+    route!(cfg, "/api/plans/{id}", get api_plans, put api_plans, delete api_plans);
+    route!(cfg, "/api/plans/{id}/keys", get api_plans);
     route!(cfg, "/api/notifications", get api_notifications, post api_notifications_post);
     route!(cfg, "/api/notifications/", get api_notifications);
     route!(cfg, "/api/version", get api_version);
@@ -357,6 +467,12 @@ fn routes(cfg: &mut web::ServiceConfig) {
     route!(cfg, "/api/model-breakers/{provider}/{model}/reset", post api_breaker_reset);
     route!(cfg, "/api/settings/require-login", get require_login);
     route!(cfg, "/api/auth/status", get auth_status);
+    route!(cfg, "/api/auth/login", post api_auth_login);
+    route!(cfg, "/api/auth/logout", post api_auth_logout);
+    route!(cfg, "/api/setup", get api_setup_get, post api_setup_post);
+    route!(cfg, "/api/setup/", get api_setup_get, post api_setup_post);
+    route!(cfg, "/api/security/lockouts", get api_lockouts, post api_lockouts_unlock);
+    route!(cfg, "/api/auth/totp", get api_totp_get, post api_totp_post);
     // Stub sweep routes.
     route!(cfg, "/api/connections/{id}", put api_connection_update, delete api_gap_custom);
     route!(cfg, "/api/connections/{id}/test", post api_connection_test);
@@ -455,8 +571,12 @@ async fn not_found() -> Response {
 }
 
 /// Request tracing (the tower-http `TraceLayer` equivalent):
-/// one info line per completed request. No CORS layer existed
-/// before the migration, so none is added here.
+/// one info line per completed request. The path is logged
+/// without the query string, so a stream query key
+/// (`?key=…`) can never reach the log file or the dashboard
+/// console that tails it (Pax 1a-ii blocker; probe-grepped).
+/// No CORS layer existed before the migration, so none is
+/// added here.
 async fn trace(
     req: actix_web::dev::ServiceRequest,
     next: actix_web::middleware::Next<actix_web::body::BoxBody>,
@@ -475,20 +595,669 @@ async fn trace(
     Ok(response)
 }
 
-async fn require_login() -> Json<Value> {
-    Json(json!({
-        "requireLogin": false,
-        "authenticated": true,
-        "tunnelDashboardAccess": false,
-    }))
+// ---------- dashboard auth (1a-iii) ----------
+
+/// Flat `{error: ...}` body (Go auth handler shape).
+fn flat_error_response(status: u16, message: &str) -> Response {
+    reply_response(
+        status,
+        Some("application/json"),
+        json!({ "error": message }).to_string().into_bytes(),
+    )
 }
 
-async fn auth_status() -> Json<Value> {
-    Json(json!({
-        "requireLogin": false,
-        "hasPassword": false,
-        "authenticated": true,
-    }))
+/// Go `WriteJSONError` envelope (gate/settings shape).
+fn envelope_error_response(status: u16, message: &str) -> Response {
+    let (typ, code) = match status {
+        400 => ("invalid_request_error", "bad_request"),
+        401 => ("authentication_error", "invalid_api_key"),
+        403 => ("permission_error", "forbidden"),
+        409 => ("invalid_request_error", "conflict"),
+        429 => ("rate_limit_error", "rate_limit_exceeded"),
+        501 => ("invalid_request_error", "not_implemented"),
+        503 => ("server_error", "service_unavailable"),
+        _ => ("server_error", "internal_server_error"),
+    };
+    reply_response(
+        status,
+        Some("application/json"),
+        json!({"error": {"message": message, "type": typ, "code": code}})
+            .to_string()
+            .into_bytes(),
+    )
+}
+
+/// JSON response with optional session cookie, `no-store`
+/// (auth responses) and `Retry-After` (lockout).
+#[allow(clippy::needless_pass_by_value)] // body consumed by serialization convention
+fn auth_json_response(
+    status: u16,
+    body: Value,
+    cookie: Option<String>,
+    retry_after: Option<u64>,
+) -> Response {
+    let mut response = reply_response(
+        status,
+        Some("application/json"),
+        body.to_string().into_bytes(),
+    );
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    if let Some(cookie) = cookie
+        && let Ok(value) = header::HeaderValue::from_str(&cookie)
+    {
+        headers.insert(header::SET_COOKIE, value);
+    }
+    if let Some(retry) = retry_after
+        && let Ok(value) = header::HeaderValue::from_str(&retry.to_string())
+    {
+        headers.insert(header::RETRY_AFTER, value);
+    }
+    response
+}
+
+fn header_str<'a>(req: &'a HttpRequest, name: &str) -> Option<&'a str> {
+    req.headers().get(name).and_then(|v| v.to_str().ok())
+}
+
+fn peer_ip(req: &HttpRequest) -> Option<std::net::IpAddr> {
+    req.peer_addr().map(|addr| addr.ip())
+}
+
+fn request_is_local(req: &HttpRequest) -> bool {
+    peer_ip(req).is_some_and(keys::is_loopback)
+}
+
+fn cookie_secure_for(req: &HttpRequest) -> bool {
+    auth::cookie_secure(peer_ip(req), header_str(req, "x-forwarded-proto"))
+}
+
+/// Auth snapshot, or the fail-closed 503 (corrupt store).
+fn auth_snapshot(state: &AppState) -> Result<auth::AuthSnapshot, Box<Response>> {
+    let unavailable = |reason: &str| {
+        Box::new(envelope_error_response(
+            503,
+            &format!("dashboard auth store unavailable: {reason}"),
+        ))
+    };
+    match state.auth.lock() {
+        Ok(guard) => match guard.as_ref() {
+            Some(store) => store.snapshot().map_err(|e| unavailable(&e)),
+            None => Err(unavailable(
+                state.auth_error.as_deref().unwrap_or("unknown error"),
+            )),
+        },
+        Err(_) => Err(unavailable("auth store lock poisoned")),
+    }
+}
+
+fn session_token(req: &HttpRequest) -> Option<String> {
+    auth::cookie_value(header_str(req, "cookie"), auth::COOKIE_NAME)
+        .filter(|token| !token.is_empty())
+}
+
+fn has_valid_session(state: &AppState, req: &HttpRequest) -> bool {
+    let Some(token) = session_token(req) else {
+        return false;
+    };
+    state.auth.lock().is_ok_and(|guard| {
+        guard
+            .as_ref()
+            .is_some_and(|store| store.session_valid(&token, now_ms()))
+    })
+}
+
+/// Mint a session and render its cookie (TTL from the
+/// stored `sessionTimeout`).
+fn issue_session_cookie(state: &AppState, req: &HttpRequest) -> Option<String> {
+    let ttl_ms = auth::session_ttl_ms(
+        fresh_raw(state)
+            .get("sessionTimeout")
+            .and_then(Value::as_str),
+    );
+    let token = state.auth.lock().ok().and_then(|mut guard| {
+        guard
+            .as_mut()
+            .and_then(|store| store.create_session(now_ms(), ttl_ms).ok())
+    })?;
+    Some(auth::session_cookie(
+        &token,
+        ttl_ms.map(|ttl| ttl / 1000),
+        cookie_secure_for(req),
+    ))
+}
+
+/// Open-access auto-session: while login is off (or an
+/// existing install is undecided) the always-protected
+/// routes still demand a session (Go parity), so a loopback
+/// status/require-login read mints one for the operator's
+/// browser. Loopback peer + loopback Host only; turning
+/// login on revokes these, so one can never bypass a later
+/// password. Returns the cookie to set, if minted.
+fn maybe_auto_session(
+    state: &AppState,
+    req: &HttpRequest,
+    snapshot: auth::AuthSnapshot,
+) -> Option<String> {
+    if !snapshot.open_access() || has_valid_session(state, req) {
+        return None;
+    }
+    if !request_is_local(req) || !header_str(req, "host").is_some_and(keys::host_is_loopback) {
+        return None;
+    }
+    issue_session_cookie(state, req)
+}
+
+fn csrf_ok_for(req: &HttpRequest) -> bool {
+    auth::csrf_ok(
+        header_str(req, "host"),
+        header_str(req, "origin"),
+        header_str(req, "referer"),
+        header_str(req, "sec-fetch-site"),
+    )
+}
+
+fn loopback_guard_ok(req: &HttpRequest) -> bool {
+    keys::guard(
+        peer_ip(req),
+        header_str(req, "host"),
+        header_str(req, "origin"),
+        header_str(req, "referer"),
+        header_str(req, "sec-fetch-site"),
+    )
+    .is_ok()
+}
+
+/// Dashboard gate middleware (deny-default `/api/*`):
+/// public routes pass, engine lanes are untouched, normal
+/// dashboard routes need a session once login is on,
+/// always-protected routes need one even when it is off
+/// (storage-maintenance trio excepted login-off, Go
+/// parity), database export/import take a session or the
+/// login-off loopback guard (plus the export password
+/// header path), and `/dashboard/*` pages bounce to
+/// `/login`. A client key never counts here; a session
+/// never counts on `/v1`. Mutating dashboard requests are
+/// CSRF-checked (Origin/Referer/Sec-Fetch vs Host).
+async fn dashboard_gate(
+    req: actix_web::dev::ServiceRequest,
+    next: actix_web::middleware::Next<actix_web::body::BoxBody>,
+) -> Result<actix_web::dev::ServiceResponse<actix_web::body::BoxBody>, actix_web::Error> {
+    let path = req.path().to_string();
+    let class = auth::classify(&path);
+    let mutating = matches!(
+        *req.method(),
+        actix_web::http::Method::POST
+            | actix_web::http::Method::PUT
+            | actix_web::http::Method::PATCH
+            | actix_web::http::Method::DELETE
+    );
+    let deny = |req: actix_web::dev::ServiceRequest, response: Response| {
+        Ok(req.into_response(response).map_into_boxed_body())
+    };
+    match class {
+        auth::RouteClass::Engine | auth::RouteClass::Other => return next.call(req).await,
+        auth::RouteClass::Public => {
+            // Login/setup/logout mutations are CSRF-checked
+            // even though they are sessionless.
+            let auth_mutation = matches!(
+                path.trim_end_matches('/'),
+                "/api/auth/login" | "/api/auth/logout" | "/api/setup"
+            );
+            if mutating && auth_mutation && !csrf_ok_for(req.request()) {
+                return deny(
+                    req,
+                    flat_error_response(403, "Cross-site request is prohibited"),
+                );
+            }
+            return next.call(req).await;
+        }
+        _ => {}
+    }
+    let Some(state) = req
+        .app_data::<web::Data<std::sync::Arc<AppState>>>()
+        .map(|data| data.get_ref().clone())
+    else {
+        return next.call(req).await;
+    };
+    let snapshot = match auth_snapshot(&state) {
+        Ok(snapshot) => snapshot,
+        Err(response) => return deny(req, *response),
+    };
+    let session = has_valid_session(&state, req.request());
+    if class == auth::RouteClass::DashboardPage {
+        if (snapshot.gate_requires_session() || snapshot.require_login()) && !session {
+            let mut response = HttpResponse::Found();
+            response.insert_header((header::LOCATION, "/login"));
+            return deny(req, response.finish());
+        }
+        return next.call(req).await;
+    }
+    if mutating && !csrf_ok_for(req.request()) {
+        return deny(
+            req,
+            envelope_error_response(403, "Cross-site request is prohibited"),
+        );
+    }
+    let allowed = match class {
+        auth::RouteClass::Dashboard => !snapshot.gate_requires_session() || session,
+        auth::RouteClass::AlwaysProtected => session,
+        auth::RouteClass::StorageMaintenance => session || !snapshot.gate_requires_session(),
+        auth::RouteClass::Database => {
+            session
+                || (!snapshot.gate_requires_session() && loopback_guard_ok(req.request()))
+                // Export password-header path (Go): admitted
+                // to the handler, which re-verifies the value.
+                || (*req.method() == actix_web::http::Method::GET
+                    && header_str(req.request(), "x-9r-password")
+                        .is_some_and(|v| !v.is_empty()))
+        }
+        _ => true,
+    };
+    if allowed {
+        next.call(req).await
+    } else {
+        let message = if class == auth::RouteClass::Dashboard {
+            "Unauthorized: dashboard session required"
+        } else {
+            "Unauthorized: admin session required"
+        };
+        deny(req, envelope_error_response(401, message))
+    }
+}
+
+async fn require_login(req: HttpRequest, State(state): State) -> Response {
+    let snapshot = match auth_snapshot(&state) {
+        Ok(snapshot) => snapshot,
+        Err(response) => return *response,
+    };
+    let cookie = maybe_auto_session(&state, &req, snapshot);
+    let authenticated = has_valid_session(&state, &req) || snapshot.open_access();
+    auth_json_response(
+        200,
+        json!({
+            "requireLogin": snapshot.require_login(),
+            "tunnelDashboardAccess": false,
+            "tunnelUrl": "",
+            "tailscaleUrl": "",
+            "authenticated": authenticated,
+        }),
+        cookie,
+        None,
+    )
+}
+
+async fn auth_status(req: HttpRequest, State(state): State) -> Response {
+    let snapshot = match auth_snapshot(&state) {
+        Ok(snapshot) => snapshot,
+        Err(response) => return *response,
+    };
+    let cookie = maybe_auto_session(&state, &req, snapshot);
+    let authenticated = has_valid_session(&state, &req) || snapshot.open_access();
+    auth_json_response(
+        200,
+        auth::status_view(
+            snapshot,
+            authenticated,
+            request_is_local(&req),
+            &fresh_raw(&state),
+        ),
+        cookie,
+        None,
+    )
+}
+
+async fn api_setup_get(req: HttpRequest, State(state): State) -> Response {
+    let snapshot = match auth_snapshot(&state) {
+        Ok(snapshot) => snapshot,
+        Err(response) => return *response,
+    };
+    auth_json_response(
+        200,
+        json!({
+            "status": snapshot.state == auth::SetupState::Undecided && snapshot.fresh,
+            "databaseType": "sqlite",
+            "requestIsLocal": request_is_local(&req),
+        }),
+        None,
+        None,
+    )
+}
+
+/// Best-effort personal-mode nav hide after the auth
+/// commit (Go `advancedMode: false`): failure never
+/// un-decides setup.
+fn apply_personal_nav(state: &AppState) {
+    let mut raw = fresh_raw(state);
+    raw.insert(
+        "navVisibility".to_string(),
+        json!({"hidden": ["plans", "jailbreak"]}),
+    );
+    if let Err(response) = persist_raw(state, &raw) {
+        tracing::warn!("setup nav visibility persist failed: {}", response.status());
+    }
+}
+
+#[allow(clippy::too_many_lines)] // setup gate sequence mirrors Go handler order
+async fn api_setup_post(req: HttpRequest, State(state): State, body: String) -> Response {
+    let snapshot = match auth_snapshot(&state) {
+        Ok(snapshot) => snapshot,
+        Err(response) => return *response,
+    };
+    let fail = |status: u16, message: &str| {
+        auth_json_response(
+            status,
+            json!({"success": false, "error": message}),
+            None,
+            None,
+        )
+    };
+    if snapshot.state != auth::SetupState::Undecided {
+        return fail(
+            403,
+            "Setup already completed or password path already chosen",
+        );
+    }
+    if !request_is_local(&req) {
+        return fail(403, "Setup is only available from the local machine");
+    }
+    if !loopback_guard_ok(&req) {
+        return fail(403, "Cross-site setup is prohibited");
+    }
+    if body.len() > auth::MAX_AUTH_BODY {
+        return fail(400, "invalid JSON");
+    }
+    let Ok(parsed) = serde_json::from_str::<Value>(&body) else {
+        return fail(400, "invalid JSON");
+    };
+    let Some(object) = parsed.as_object() else {
+        return fail(400, "invalid JSON");
+    };
+    let advanced = object
+        .get("advancedMode")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let skip = object
+        .get("skipPassword")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if skip {
+        let winner = state.auth.lock().ok().and_then(|mut guard| {
+            guard
+                .as_mut()
+                .and_then(|store| store.setup_decide(None, now_ms()).ok())
+        });
+        return match winner {
+            Some(true) => {
+                if !advanced {
+                    apply_personal_nav(&state);
+                }
+                let cookie = issue_session_cookie(&state, &req);
+                auth_json_response(
+                    200,
+                    json!({
+                        "success": true,
+                        "passwordSkipped": true,
+                        "warning": auth::WARN_SETUP_SKIPPED,
+                    }),
+                    cookie,
+                    None,
+                )
+            }
+            Some(false) => fail(
+                403,
+                "Setup already completed or password path already chosen",
+            ),
+            None => fail(500, "Failed to record setup"),
+        };
+    }
+    let password = object
+        .get("password")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if let Err(message) = auth::validate_new_password(&password) {
+        return fail(400, &message);
+    }
+    let Ok(_permit) = state.verify_semaphore.clone().try_acquire_owned() else {
+        return auth_json_response(
+            429,
+            json!({
+                "success": false,
+                "error": "Too many authentication attempts. Try again in 1s.",
+                "retryAfter": 1,
+            }),
+            None,
+            Some(1),
+        );
+    };
+    let hashed = tokio::task::spawn_blocking(move || auth::hash_password(&password)).await;
+    let Ok(Ok(hash)) = hashed else {
+        return fail(500, "Failed to hash password");
+    };
+    let winner = state.auth.lock().ok().and_then(|mut guard| {
+        guard
+            .as_mut()
+            .and_then(|store| store.setup_decide(Some(&hash), now_ms()).ok())
+    });
+    match winner {
+        Some(true) => {
+            if !advanced {
+                apply_personal_nav(&state);
+            }
+            let cookie = issue_session_cookie(&state, &req);
+            auth_json_response(200, json!({"success": true}), cookie, None)
+        }
+        Some(false) => fail(
+            403,
+            "Setup already completed or password path already chosen",
+        ),
+        None => fail(500, "Failed to record setup"),
+    }
+}
+
+#[allow(clippy::too_many_lines)] // login sequence mirrors Go handler order
+async fn api_auth_login(req: HttpRequest, State(state): State, body: String) -> Response {
+    if let Err(response) = auth_snapshot(&state) {
+        return *response;
+    }
+    if body.len() > auth::MAX_AUTH_BODY {
+        return auth_json_response(400, json!({"error": "invalid JSON"}), None, None);
+    }
+    let Ok(parsed) = serde_json::from_str::<Value>(&body) else {
+        return auth_json_response(400, json!({"error": "invalid JSON"}), None, None);
+    };
+    let password = parsed
+        .get("password")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let new_password = parsed
+        .get("newPassword")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    // totpCode is accepted and ignored: TOTP is a named
+    // 501 gap and never required, so no code is checked.
+    let stored_hash = state.auth.lock().ok().and_then(|guard| {
+        guard
+            .as_ref()
+            .and_then(|store| store.password_hash().ok().flatten())
+    });
+    let Ok(_permit) = state.verify_semaphore.clone().try_acquire_owned() else {
+        // Bounded verification: excess attempts answer 429
+        // without verifying (stated divergence from a pure
+        // correct-password-always-works rule under flood).
+        return auth_json_response(
+            429,
+            // No resetHint here: the hint appears only
+            // after the per-IP lockout threshold, never on
+            // a flood 429 (no pre-threshold oracle).
+            json!({
+                "error": "Too many authentication attempts. Try again in 1s.",
+                "retryAfter": 1,
+            }),
+            None,
+            Some(1),
+        );
+    };
+    let candidate = password.clone();
+    let verified = tokio::task::spawn_blocking(move || {
+        if let Some(hash) = &stored_hash {
+            !candidate.is_empty()
+                && candidate.len() <= auth::MAX_PASSWORD_LEN
+                && auth::verify_password(&candidate, hash)
+        } else {
+            // No password set: dummy verify for timing, never
+            // a match — there is no default password.
+            auth::verify_dummy(&candidate);
+            false
+        }
+    })
+    .await
+    .unwrap_or(false);
+    let ip = peer_ip(&req).unwrap_or(std::net::IpAddr::from([127, 0, 0, 1]));
+    if !verified {
+        let outcome = state.login_backoff.lock().map_or(
+            auth::FailOutcome {
+                remaining: 0,
+                retry_after: None,
+            },
+            |mut backoff| backoff.record_failure(ip, now_ms()),
+        );
+        return match outcome.retry_after {
+            Some(retry) => auth_json_response(
+                429,
+                json!({
+                    "error": format!(
+                        "Too many failed attempts. Try again in {retry}s. {}",
+                        auth::RESET_HINT
+                    ),
+                    "retryAfter": retry,
+                    "resetHint": auth::RESET_HINT,
+                }),
+                None,
+                Some(retry),
+            ),
+            None => auth_json_response(
+                401,
+                json!({
+                    "error": format!(
+                        "Invalid password. {} attempt(s) left before lockout.",
+                        outcome.remaining
+                    ),
+                    "remainingBeforeLock": outcome.remaining,
+                }),
+                None,
+                None,
+            ),
+        };
+    }
+    if let Ok(mut backoff) = state.login_backoff.lock() {
+        backoff.record_success(ip);
+    }
+    // Optional rotation in the same call (Go login shape):
+    // revokes every session, then issues the caller's.
+    if !new_password.is_empty() {
+        if let Err(message) = auth::validate_new_password(&new_password) {
+            return auth_json_response(
+                400,
+                json!({"success": false, "error": message}),
+                None,
+                None,
+            );
+        }
+        let hashed = tokio::task::spawn_blocking(move || auth::hash_password(&new_password)).await;
+        let Ok(Ok(hash)) = hashed else {
+            return auth_json_response(
+                500,
+                json!({"success": false, "error": "Failed to hash password"}),
+                None,
+                None,
+            );
+        };
+        let applied = state.auth.lock().ok().and_then(|mut guard| {
+            guard
+                .as_mut()
+                .map(|store| store.set_password(&hash, None, now_ms()))
+        });
+        if !matches!(applied, Some(Ok(()))) {
+            return auth_json_response(
+                500,
+                json!({"success": false, "error": "Failed to change password"}),
+                None,
+                None,
+            );
+        }
+    }
+    let cookie = issue_session_cookie(&state, &req);
+    auth_json_response(
+        200,
+        json!({"success": true, "mustChangePassword": false}),
+        cookie,
+        None,
+    )
+}
+
+async fn api_auth_logout(req: HttpRequest, State(state): State) -> Response {
+    if let Some(token) = session_token(&req)
+        && let Ok(guard) = state.auth.lock()
+        && let Some(store) = guard.as_ref()
+    {
+        store.delete_session(&token);
+    }
+    auth_json_response(
+        200,
+        json!({"success": true}),
+        Some(auth::clear_cookie(cookie_secure_for(&req))),
+        None,
+    )
+}
+
+async fn api_lockouts(State(state): State) -> Response {
+    let lockouts = state
+        .login_backoff
+        .lock()
+        .map_or_else(|_| Vec::new(), |mut backoff| backoff.list(now_ms()));
+    auth_json_response(200, json!({"lockouts": lockouts}), None, None)
+}
+
+async fn api_lockouts_unlock(State(state): State, body: String) -> Response {
+    let Ok(parsed) = serde_json::from_str::<Value>(&body) else {
+        return envelope_error_response(400, "invalid JSON");
+    };
+    if parsed.get("action").and_then(Value::as_str) != Some("unlock") {
+        return envelope_error_response(400, "unknown action");
+    }
+    let ip = parsed
+        .get("ip")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if ip.is_empty() {
+        return envelope_error_response(400, "missing ip");
+    }
+    if let Ok(mut backoff) = state.login_backoff.lock() {
+        backoff.unlock(&ip);
+    }
+    auth_json_response(200, json!({"unlocked": ip}), None, None)
+}
+
+async fn api_totp_get() -> Response {
+    auth_json_response(
+        200,
+        json!({"enabled": false, "backupCodesRemaining": 0, "hasPendingSetup": false}),
+        None,
+        None,
+    )
+}
+
+async fn api_totp_post() -> Response {
+    auth_json_response(501, json!({"error": auth::TOTP_GAP}), None, None)
 }
 
 async fn providers(State(state): State) -> Json<Value> {
@@ -715,12 +1484,29 @@ fn lane_model_ids(state: &AppState) -> (Vec<String>, Vec<String>) {
     (ids("zen"), ids("kilo"))
 }
 
-async fn api_settings(State(state): State) -> Json<Value> {
-    let stored = fresh_stored(&state);
-    Json(dashboard_api::settings_view(
+/// Settings view with the real auth overlay (1a-iii).
+fn settings_view_now(state: &AppState) -> Value {
+    let stored = fresh_stored(state);
+    let snapshot = auth_snapshot(state).unwrap_or(auth::AuthSnapshot {
+        state: auth::SetupState::Undecided,
+        fresh: false,
+        has_password: false,
+    });
+    let require_api_key = state.keys.lock().is_ok_and(|guard| {
+        guard
+            .as_ref()
+            .is_some_and(|store| store.counts().is_ok_and(|(total, _)| total > 0))
+    });
+    dashboard_api::settings_view(
         &raw_config_map(&stored),
         &stored.plugins,
-    ))
+        &snapshot,
+        require_api_key,
+    )
+}
+
+async fn api_settings(State(state): State) -> Json<Value> {
+    Json(settings_view_now(&state))
 }
 
 async fn api_connections(State(state): State) -> Json<Value> {
@@ -852,8 +1638,194 @@ async fn api_provider_nodes() -> Json<Value> {
     Json(json!({ "nodes": [] }))
 }
 
-async fn api_keys() -> Json<Value> {
-    Json(json!([]))
+fn run_keys(req: &HttpRequest, state: &AppState, op: &str, id: &str, body: &str) -> Response {
+    // Keys guard (1a-i loopback guard, augmented 1a-iii —
+    // the peer check is not silently dropped): loopback
+    // peer + loopback Host + same-origin evidence, OR a
+    // valid dashboard session with same-origin evidence
+    // (the LAN dashboard case). A client key never counts.
+    let header = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok());
+    if let Err(outcome) = keys::guard(
+        req.peer_addr().map(|a| a.ip()),
+        header("host"),
+        header("origin"),
+        header("referer"),
+        header("sec-fetch-site"),
+    ) && !(has_valid_session(state, req) && csrf_ok_for(req))
+    {
+        return reply_response(
+            outcome.status,
+            Some("application/json"),
+            outcome.body.to_string().into_bytes(),
+        );
+    }
+    let mut outcome = match state.keys.lock() {
+        Ok(mut guard) => match guard.as_mut() {
+            Some(store) => keys::apply_op(
+                store,
+                op,
+                id,
+                body,
+                &keys::rfc3339_utc(now_ms()),
+                &keys::mint,
+            ),
+            None => keys::store_unavailable(state.keys_error.as_deref()),
+        },
+        Err(_) => keys::store_unavailable(Some("keys store lock poisoned")),
+    };
+    // Runtime bind-matrix warning: deleting/toggling away
+    // the last active key while bound non-loopback means a
+    // restart will refuse the bind.
+    if !keys::is_loopback(state.bind_ip)
+        && matches!(op, "delete" | "bulk_delete" | "toggle")
+        && outcome.status == 200
+    {
+        let active = state.keys.lock().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .and_then(|store| store.counts().ok().map(|(_, active)| active))
+        });
+        if active == Some(0) {
+            let note =
+                "restart will refuse the non-loopback bind until an active client key exists";
+            match outcome.body.get("warning").and_then(Value::as_str) {
+                Some(existing) => {
+                    outcome.body["warning"] = json!(format!("{existing}; {note}"));
+                }
+                None => {
+                    outcome.body["warning"] = json!(note);
+                }
+            }
+            tracing::warn!(
+                "last active client key gone on a non-loopback bind; restart will refuse"
+            );
+        }
+    }
+    reply_response(
+        outcome.status,
+        Some("application/json"),
+        outcome.body.to_string().into_bytes(),
+    )
+}
+
+async fn api_keys(req: HttpRequest, State(state): State) -> Response {
+    run_keys(&req, &state, "list", "", "")
+}
+
+async fn api_keys_create(req: HttpRequest, State(state): State, body: String) -> Response {
+    run_keys(&req, &state, "create", "", &body)
+}
+
+async fn api_keys_bulk_delete(req: HttpRequest, State(state): State, body: String) -> Response {
+    run_keys(&req, &state, "bulk_delete", "", &body)
+}
+
+async fn api_keys_import(req: HttpRequest, State(state): State, body: String) -> Response {
+    run_keys(&req, &state, "import", "", &body)
+}
+
+async fn api_keys_delete(
+    req: HttpRequest,
+    State(state): State,
+    path: web::Path<String>,
+) -> Response {
+    run_keys(
+        &req,
+        &state,
+        "delete",
+        &dashboard_stub::unescape_segment(&path.into_inner()),
+        "",
+    )
+}
+
+async fn api_keys_update(
+    req: HttpRequest,
+    State(state): State,
+    path: web::Path<String>,
+    body: String,
+) -> Response {
+    run_keys(
+        &req,
+        &state,
+        "update",
+        &dashboard_stub::unescape_segment(&path.into_inner()),
+        &body,
+    )
+}
+
+async fn api_keys_toggle(
+    req: HttpRequest,
+    State(state): State,
+    path: web::Path<String>,
+    body: String,
+) -> Response {
+    run_keys(
+        &req,
+        &state,
+        "toggle",
+        &dashboard_stub::unescape_segment(&path.into_inner()),
+        &body,
+    )
+}
+
+async fn api_keys_rotate(
+    req: HttpRequest,
+    State(state): State,
+    path: web::Path<String>,
+) -> Response {
+    run_keys(
+        &req,
+        &state,
+        "rotate",
+        &dashboard_stub::unescape_segment(&path.into_inner()),
+        "",
+    )
+}
+
+async fn api_keys_reset_quota(
+    req: HttpRequest,
+    State(state): State,
+    path: web::Path<String>,
+) -> Response {
+    run_keys(
+        &req,
+        &state,
+        "reset_quota",
+        &dashboard_stub::unescape_segment(&path.into_inner()),
+        "",
+    )
+}
+
+async fn api_keys_models(
+    req: HttpRequest,
+    State(state): State,
+    path: web::Path<String>,
+) -> Response {
+    run_keys(
+        &req,
+        &state,
+        "models_get",
+        &dashboard_stub::unescape_segment(&path.into_inner()),
+        "",
+    )
+}
+
+async fn api_keys_budget(
+    req: HttpRequest,
+    State(state): State,
+    path: web::Path<String>,
+) -> Response {
+    run_keys(
+        &req,
+        &state,
+        "budget",
+        &dashboard_stub::unescape_segment(&path.into_inner()),
+        "",
+    )
+}
+
+async fn api_plans(req: HttpRequest, State(state): State) -> Response {
+    run_keys(&req, &state, "plans", "", "")
 }
 
 async fn api_notifications(State(state): State, uri: Uri) -> Response {
@@ -922,6 +1894,12 @@ fn persist_raw(
         }
         raw.remove("plugins");
     }
+    // Legacy auth keys never persist (1a-iii): the auth
+    // store owns requireLogin/password; tokenVersion is
+    // Go's JWT epoch and means nothing here.
+    for key in ["requireLogin", "password", "tokenVersion"] {
+        raw.remove(key);
+    }
     let overlay = pricing_overlay_from_raw(&raw);
     let body = format!(
         "{}\n",
@@ -985,7 +1963,19 @@ fn fresh_raw(state: &AppState) -> serde_json::Map<String, Value> {
     raw_config_map(&fresh_stored(state))
 }
 
-async fn api_settings_write(State(state): State, body: String) -> Response {
+/// SSO config fields whose non-empty values are a named
+/// 501 gap (empty values are a no-op the profile form
+/// sends routinely).
+const SSO_CONFIG_FIELDS: [&str; 5] = [
+    "oidcIssuerUrl",
+    "oidcClientId",
+    "oidcClientSecret",
+    "samlEntryPoint",
+    "samlCert",
+];
+
+#[allow(clippy::too_many_lines)] // auth intercept + settings merge sequence
+async fn api_settings_write(req: HttpRequest, State(state): State, body: String) -> Response {
     let previous_logo = fresh_raw(&state)
         .get("appLogoUrl")
         .and_then(Value::as_str)
@@ -999,17 +1989,197 @@ async fn api_settings_write(State(state): State, body: String) -> Response {
                 .map(str::is_empty)
         })
         .unwrap_or(false);
-    let outcome = dashboard_writes::settings_write(&fresh_raw(&state), &body);
+    // 1a-iii intercept: auth fields are pulled out before
+    // the raw-map core runs; they never land in config.json.
+    let mut updates = serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|value| value.as_object().cloned());
+    let (mut require_login, mut new_password, mut current_password) = (None, None, None);
+    let mut sso_gap = false;
+    if let Some(map) = updates.as_mut() {
+        if let Some(value) = map.remove("requireLogin") {
+            require_login = Some(value);
+        }
+        if let Some(value) = map.remove("newPassword") {
+            new_password = Some(value);
+        }
+        if let Some(value) = map.remove("currentPassword") {
+            current_password = Some(value);
+        }
+        // Derived overlays are not writable.
+        map.remove("requireApiKey");
+        map.remove("hasPassword");
+        if let Some(mode) = map.get("authMode").and_then(Value::as_str)
+            && mode != "password"
+        {
+            sso_gap = true;
+        }
+        if let Some(sso_type) = map.get("ssoType").and_then(Value::as_str)
+            && !matches!(sso_type, "" | "oidc")
+        {
+            sso_gap = true;
+        }
+        for field in SSO_CONFIG_FIELDS {
+            match map.get(field).and_then(Value::as_str) {
+                Some(value) if !value.trim().is_empty() => sso_gap = true,
+                Some(_) => {
+                    map.remove(field);
+                }
+                None => {}
+            }
+        }
+    }
+    let sanitized_body = updates.as_ref().map_or_else(
+        || body.clone(),
+        |map| Value::Object(map.clone()).to_string(),
+    );
+    let outcome = dashboard_writes::settings_write(&fresh_raw(&state), &sanitized_body);
+    if outcome.status != 200 {
+        // Protected keys / sessionTimeout / validation all
+        // refuse before any auth state changes (Go order).
+        return run_write(&state, outcome);
+    }
+    if sso_gap {
+        return envelope_error_response(501, auth::SSO_GAP);
+    }
+    let require_value: Option<bool> = match &require_login {
+        None => None,
+        Some(Value::Bool(value)) => Some(*value),
+        Some(_) => return envelope_error_response(400, "requireLogin must be a boolean"),
+    };
+    let new_password_text: Option<String> = match &new_password {
+        None => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(_) => return envelope_error_response(400, "newPassword is required"),
+    };
+    if let Some(text) = &new_password_text
+        && let Err(message) = auth::validate_new_password(text)
+    {
+        return envelope_error_response(400, &message);
+    }
+    let mut cookie: Option<String> = None;
+    let mut warning: Option<&str> = None;
+    if require_value.is_some() || new_password_text.is_some() {
+        let snapshot = match auth_snapshot(&state) {
+            Ok(snapshot) => snapshot,
+            Err(response) => return *response,
+        };
+        // While login is off/undecided there is no session
+        // to authorize an auth change: loopback guard only.
+        // (Login on: the gate already demanded a session.)
+        if !snapshot.gate_requires_session() && !loopback_guard_ok(&req) {
+            return envelope_error_response(
+                403,
+                "dashboard auth changes are loopback-only while login is off",
+            );
+        }
+        if require_value == Some(false)
+            && snapshot.state == auth::SetupState::On
+            && !keys::is_loopback(state.bind_ip)
+        {
+            return envelope_error_response(
+                409,
+                &format!(
+                    "refusing to turn requireLogin off while bound to non-loopback {}; \
+                     restart on loopback first",
+                    state.bind_ip
+                ),
+            );
+        }
+        if require_value == Some(true) && new_password_text.is_none() && !snapshot.has_password {
+            return envelope_error_response(400, "set a dashboard password before requiring login");
+        }
+        if let Some(text) = &new_password_text {
+            let current = current_password
+                .as_ref()
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let stored_hash = state.auth.lock().ok().and_then(|guard| {
+                guard
+                    .as_ref()
+                    .and_then(|store| store.password_hash().ok().flatten())
+            });
+            let Ok(_permit) = state.verify_semaphore.clone().try_acquire_owned() else {
+                return auth_json_response(
+                    429,
+                    json!({"error": {"message": "too many authentication attempts", "type": "rate_limit_error", "code": "rate_limit_exceeded"}, "retryAfter": 1}),
+                    None,
+                    Some(1),
+                );
+            };
+            let new_text = text.clone();
+            let checked = tokio::task::spawn_blocking(move || {
+                let current_ok = match &stored_hash {
+                    Some(hash) => {
+                        !current.is_empty()
+                            && current.len() <= auth::MAX_PASSWORD_LEN
+                            && auth::verify_password(&current, hash)
+                    }
+                    // First set: empty current only — there
+                    // is no default password to type.
+                    None => current.is_empty(),
+                };
+                if current_ok {
+                    auth::hash_password(&new_text).map(Some)
+                } else {
+                    Ok(None)
+                }
+            })
+            .await;
+            let hash = match checked {
+                Ok(Ok(Some(hash))) => hash,
+                Ok(Ok(None)) => {
+                    return envelope_error_response(401, "Invalid current password");
+                }
+                _ => return envelope_error_response(500, "Failed to hash password"),
+            };
+            let applied = state.auth.lock().ok().and_then(|mut guard| {
+                guard
+                    .as_mut()
+                    .map(|store| store.set_password(&hash, require_value, now_ms()))
+            });
+            if !matches!(applied, Some(Ok(()))) {
+                return envelope_error_response(500, "Failed to change password");
+            }
+            if require_value == Some(false) {
+                warning = Some(auth::WARN_REQUIRE_LOGIN_OFF);
+                cookie = Some(auth::clear_cookie(cookie_secure_for(&req)));
+            } else {
+                // Revoked every session; re-issue the caller.
+                cookie = issue_session_cookie(&state, &req);
+            }
+        } else if let Some(value) = require_value {
+            let already = matches!(
+                (snapshot.state, value),
+                (auth::SetupState::On, true) | (auth::SetupState::Off, false)
+            );
+            if !already {
+                let applied = state.auth.lock().ok().and_then(|mut guard| {
+                    guard
+                        .as_mut()
+                        .map(|store| store.set_require_login(value, now_ms()))
+                });
+                if !matches!(applied, Some(Ok(()))) {
+                    return envelope_error_response(500, "Failed to update requireLogin");
+                }
+                if value {
+                    cookie = issue_session_cookie(&state, &req);
+                } else {
+                    warning = Some(auth::WARN_REQUIRE_LOGIN_OFF);
+                    cookie = Some(auth::clear_cookie(cookie_secure_for(&req)));
+                }
+            } else if !value {
+                warning = Some(auth::WARN_REQUIRE_LOGIN_OFF);
+            }
+        }
+    }
     if clears_logo
-        && outcome.status == 200
         && let Some(previous) = previous_logo
         && let Some(name) = previous.strip_prefix("/uploads/")
         && name.starts_with("logo.")
     {
         let _ = std::fs::remove_file(state.data_dir.join("uploads").join(name));
-    }
-    if outcome.status != 200 {
-        return run_write(&state, outcome);
     }
     // Go answers the full sanitized settings (GET shape).
     if let Some(raw) = &outcome.raw
@@ -1017,12 +2187,11 @@ async fn api_settings_write(State(state): State, body: String) -> Response {
     {
         return *response;
     }
-    let stored = fresh_stored(&state);
-    Json(dashboard_api::settings_view(
-        &raw_config_map(&stored),
-        &stored.plugins,
-    ))
-    .into_response()
+    let mut view = settings_view_now(&state);
+    if let Some(warning) = warning {
+        view["warning"] = json!(warning);
+    }
+    auth_json_response(200, view, cookie, None)
 }
 
 async fn api_combo_create(State(state): State, body: String) -> Response {
@@ -1093,6 +2262,135 @@ async fn api_combo_reconcile(State(state): State, uri: Uri) -> Response {
     )
 }
 
+/// `POST /api/tokensaver/caveman/test` (T1a): dashboard-gated
+/// like every `/api/*` route (session once login is on, CSRF
+/// on mutation); the sample text is answered, never logged.
+async fn api_caveman_test(body: String) -> Response {
+    let (status, value) = tokensaver::caveman_test(&body);
+    reply_response(
+        status,
+        Some("application/json"),
+        value.to_string().into_bytes(),
+    )
+}
+
+/// `POST /api/tokensaver/rtk/test` (T1b): dashboard-gated
+/// like caveman/test (session once login is on, CSRF on
+/// mutation, client key never grants); the payload rides
+/// the route table cap (2MiB + 256KiB) via the `String`
+/// extractor and the sample is answered, never logged or
+/// persisted.
+async fn api_rtk_test(State(state): State, body: String) -> Response {
+    let stored = stored_snapshot(&state);
+    let raw = raw_config_map(&stored);
+    let (status, value) = rtk::rtk_test(&body, &raw, &stored.plugins.rtk.level);
+    reply_response(
+        status,
+        Some("application/json"),
+        value.to_string().into_bytes(),
+    )
+}
+
+/// `GET /api/tokensaver/rtk/filters` (T1b): the filter
+/// catalog with stored categories/filters applied,
+/// dashboard-gated like `rtk/test`.
+async fn api_rtk_filters(State(state): State) -> Response {
+    let stored = stored_snapshot(&state);
+    let raw = raw_config_map(&stored);
+    let (status, value) = rtk::rtk_filters(&raw, &stored.plugins.rtk.level);
+    reply_response(
+        status,
+        Some("application/json"),
+        value.to_string().into_bytes(),
+    )
+}
+
+/// Guardrails dashboard routes (log-only unit): one core
+/// over the store; a store that failed to open answers an
+/// honest 500 instead of bricking the server.
+fn guardrails_reply(
+    state: &AppState,
+    method: &str,
+    path: &str,
+    id: Option<&str>,
+    query: Option<&str>,
+    body: &str,
+) -> Response {
+    let outcome = state.guardrails.lock().map_or_else(
+        |_| {
+            (
+                500,
+                json!({"error": {"message": "guardrails store lock poisoned",
+                        "type": "server_error", "code": "internal_server_error"}}),
+            )
+        },
+        |guard| match guard.as_ref() {
+            Some(store) => guardrails::dashboard_op(store, method, path, id, query, body, now_ms()),
+            None => (
+                500,
+                json!({"error": {"message": format!(
+                            "guardrails store unavailable: {}",
+                            state.guardrails_error.as_deref().unwrap_or("unknown error")),
+                        "type": "server_error", "code": "internal_server_error"}}),
+            ),
+        },
+    );
+    reply_response(
+        outcome.0,
+        Some("application/json"),
+        outcome.1.to_string().into_bytes(),
+    )
+}
+
+async fn api_guardrails(req: HttpRequest, State(state): State, uri: Uri, body: String) -> Response {
+    guardrails_reply(
+        &state,
+        req.method().as_str(),
+        req.path(),
+        None,
+        uri.query(),
+        &body,
+    )
+}
+
+async fn api_guardrails_id(
+    req: HttpRequest,
+    State(state): State,
+    uri: Uri,
+    path: web::Path<String>,
+    body: String,
+) -> Response {
+    guardrails_reply(
+        &state,
+        req.method().as_str(),
+        "/api/guardrails/policies",
+        Some(&path),
+        uri.query(),
+        &body,
+    )
+}
+
+/// Inbound guardrails tap (log-only, fail-open): audit any
+/// detector firing under the resolved policy; the request
+/// body is never mutated and never blocked.
+fn guardrails_inbound(state: &AppState, identity: Option<&keys::AuthIdentity>, body: &str) {
+    let raw = fresh_raw(state);
+    if !guardrails::guardrails_enabled(&raw) {
+        return;
+    }
+    if let Ok(guard) = state.guardrails.lock()
+        && let Some(store) = guard.as_ref()
+    {
+        guardrails::inbound_scan(
+            store,
+            &raw,
+            identity.map_or("", |identity| identity.id.as_str()),
+            body,
+            now_ms(),
+        );
+    }
+}
+
 /// Playground: validate + rebuild, then forward through the
 /// same chat machinery (combo/failover/activity included);
 /// the reply is the chat lane's verbatim, SSE when streamed.
@@ -1110,7 +2408,18 @@ async fn api_playground_chat(
         return error_response(400, "", "invalid request body", 0);
     };
     let started = std::time::Instant::now();
-    match forward_chat(&state, &caller_headers, &parsed, "playground", started).await {
+    // Dashboard playground: not a client-key surface (1a-iii
+    // session governs it); attribution is the local bucket.
+    match forward_chat(
+        &state,
+        &caller_headers,
+        &parsed,
+        "playground",
+        started,
+        None,
+    )
+    .await
+    {
         Ok(reply) => {
             let request = parsed.clone();
             let (status, content_type, body) =
@@ -1444,6 +2753,7 @@ async fn probe_model(state: &std::sync::Arc<AppState>, model: &str) -> Value {
             &parsed,
             "probe",
             started,
+            None,
         ),
     )
     .await;
@@ -2291,7 +3601,49 @@ async fn api_database_vacuum(State(state): State) -> Json<Value> {
     }))
 }
 
-async fn api_database_export(State(state): State) -> Response {
+/// `x-9r-password` re-verification for database
+/// export/import when the caller has no session and a
+/// password is set (Go export step-up; import too, a
+/// stated hardening). `None` = authorized.
+async fn database_password_check(req: &HttpRequest, state: &AppState) -> Option<Response> {
+    if has_valid_session(state, req) {
+        return None;
+    }
+    let stored_hash = state.auth.lock().ok().and_then(|guard| {
+        guard
+            .as_ref()
+            .and_then(|store| store.password_hash().ok().flatten())
+    })?;
+    let presented = header_str(req, "x-9r-password").unwrap_or("").to_string();
+    let Ok(_permit) = state.verify_semaphore.clone().try_acquire_owned() else {
+        return Some(auth_json_response(
+            429,
+            json!({"error": {"message": "too many authentication attempts", "type": "rate_limit_error", "code": "rate_limit_exceeded"}, "retryAfter": 1}),
+            None,
+            Some(1),
+        ));
+    };
+    let verified = tokio::task::spawn_blocking(move || {
+        !presented.is_empty()
+            && presented.len() <= auth::MAX_PASSWORD_LEN
+            && auth::verify_password(&presented, &stored_hash)
+    })
+    .await
+    .unwrap_or(false);
+    if verified {
+        None
+    } else {
+        Some(envelope_error_response(
+            401,
+            "Unauthorized: dashboard password required",
+        ))
+    }
+}
+
+async fn api_database_export(req: HttpRequest, State(state): State) -> Response {
+    if let Some(response) = database_password_check(&req, &state).await {
+        return response;
+    }
     let exported = dashboard_stub::database_export(&fresh_raw(&state));
     let date = dashboard_api::format_rfc3339(now_ms());
     let filename = format!("9router-backup-{}.json", &date[..10.min(date.len())]);
@@ -2314,7 +3666,15 @@ async fn api_database_export(State(state): State) -> Response {
     response
 }
 
-async fn api_database_import(State(state): State, uri: Uri, body: web::Bytes) -> Response {
+async fn api_database_import(
+    req: HttpRequest,
+    State(state): State,
+    uri: Uri,
+    body: web::Bytes,
+) -> Response {
+    if let Some(response) = database_password_check(&req, &state).await {
+        return response;
+    }
     let dry_run = matches!(
         dashboard::query_get(uri.query(), "dryRun").as_str(),
         "1" | "true" | "yes"
@@ -2537,9 +3897,18 @@ async fn api_usage_dashboard(State(state): State) -> Json<Value> {
     ))
 }
 
-async fn api_usage_api_keys(uri: Uri) -> Json<Value> {
+async fn api_usage_api_keys(State(state): State, uri: Uri) -> Json<Value> {
     let period = dashboard::query_get(uri.query(), "period");
+    let (events, _) = activity_snapshot(&state, now_ms());
+    let live = state
+        .keys
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(keys::KeyStore::live_labels))
+        .unwrap_or_default();
     Json(dashboard_usage::usage_api_keys_view(
+        &events,
+        &live,
         &period,
         now_ms(),
         &activity::Tz::local(),
@@ -3019,7 +4388,157 @@ fn to_header_map(headers: &BTreeMap<String, String>) -> wreq::header::HeaderMap 
     map
 }
 
-async fn models(State(state): State) -> Json<Value> {
+/// Engine lane for the 401 envelope: `OpenAI` shape for
+/// chat/models, Anthropic shape for messages, Responses shape
+/// (param/retryable) for responses. Messages are Go's
+/// `RequireApiKey` strings verbatim on every lane.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AuthLane {
+    OpenAi,
+    Anthropic,
+    Responses,
+}
+
+fn auth_refusal(
+    lane: AuthLane,
+    status: u16,
+    message: &str,
+    retry_after_secs: Option<u64>,
+) -> Response {
+    let mut response = match lane {
+        AuthLane::Anthropic => anthropic_error_response(status, message),
+        AuthLane::OpenAi => {
+            let (typ, code) = match status {
+                401 => ("authentication_error", "invalid_api_key"),
+                429 => ("rate_limit_error", "rate_limit_exceeded"),
+                503 => ("api_error", "service_unavailable"),
+                _ => ("api_error", "internal_server_error"),
+            };
+            reply_response(
+                status,
+                Some("application/json"),
+                json!({"error": {"message": message, "type": typ, "code": code}})
+                    .to_string()
+                    .into_bytes(),
+            )
+        }
+        AuthLane::Responses => {
+            let (typ, code) = match status {
+                401 => ("authentication_error", "invalid_api_key"),
+                429 => ("rate_limit_error", "rate_limit_exceeded"),
+                503 => ("api_error", "service_unavailable"),
+                _ => ("api_error", "internal_server_error"),
+            };
+            reply_response(
+                status,
+                Some("application/json"),
+                json!({"error": {
+                    "message": message, "type": typ, "param": null,
+                    "code": code, "retryable": status == 429 || status == 503,
+                }})
+                .to_string()
+                .into_bytes(),
+            )
+        }
+    };
+    if let Some(secs) = retry_after_secs
+        && let Ok(value) = header::HeaderValue::from_str(&secs.to_string())
+    {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    response
+}
+
+/// 1a-ii enforcement gate for one engine request. Stored
+/// count > 0 enforces with no loopback exemption; zero stored
+/// keys is auth off (`Ok(None)`, local-no-key attribution).
+/// A keys store that could not open (corrupt/unreadable DB)
+/// fails closed with a named 503 — never open. Failed
+/// attempts feed the per-IP backoff (429 + `Retry-After`
+/// past the threshold); a correct key always works and
+/// clears the window. The presented secret is never logged,
+/// echoed, or recorded; failed auth carries no `apiKeyId`.
+fn authenticate(
+    state: &AppState,
+    req: &HttpRequest,
+    lane: AuthLane,
+    stream_request: bool,
+) -> Result<Option<keys::AuthIdentity>, Box<Response>> {
+    let header = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok());
+    let presented = keys::extract_presented(
+        header("authorization"),
+        header("x-api-key"),
+        req.uri().query(),
+        stream_request,
+    );
+    let verdict = match state.keys.lock() {
+        Ok(mut guard) => match guard.as_mut() {
+            Some(store) => store.authenticate(presented.as_deref(), now_ms()),
+            // Absent DB opens empty at boot (auth off); a
+            // store that failed to open is corrupt/unreadable
+            // and fails closed.
+            None => keys::AuthVerdict::StoreDown,
+        },
+        Err(_) => keys::AuthVerdict::StoreDown,
+    };
+    let peer = req
+        .peer_addr()
+        .map_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), |a| {
+            a.ip()
+        });
+    match verdict {
+        keys::AuthVerdict::Off => Ok(None),
+        keys::AuthVerdict::Allowed(identity) => {
+            if let Ok(mut backoff) = state.auth_backoff.lock() {
+                backoff.record_success(peer);
+            }
+            Ok(Some(identity))
+        }
+        keys::AuthVerdict::StoreDown => Err(Box::new(auth_refusal(
+            lane,
+            503,
+            keys::MSG_STORE_DOWN,
+            None,
+        ))),
+        refusal => {
+            let retry = state
+                .auth_backoff
+                .lock()
+                .ok()
+                .and_then(|mut backoff| backoff.record_failure(peer, now_ms()));
+            // Count-only attribution: no apiKeyId, no secret.
+            tracing::warn!(
+                peer = %peer,
+                backoff = retry.is_some(),
+                "client-key authentication failed"
+            );
+            let message = refusal.refusal_message().unwrap_or(keys::MSG_INVALID);
+            match retry {
+                Some(secs) => Err(Box::new(auth_refusal(
+                    lane,
+                    429,
+                    keys::MSG_BACKOFF,
+                    Some(secs),
+                ))),
+                None => Err(Box::new(auth_refusal(lane, 401, message, None))),
+            }
+        }
+    }
+}
+
+/// Whether a chat-shaped request body asks for streaming
+/// (the only turns a query-string key may authenticate).
+fn body_stream_flag(body: &str) -> bool {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|value| value.get("stream").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
+async fn models(req: HttpRequest, State(state): State) -> Response {
+    if let Err(refusal) = authenticate(&state, &req, AuthLane::OpenAi, false) {
+        return *refusal;
+    }
     let models = fetch_catalog(&state).await;
     let user = pricing_snapshot(&state);
     let synced = synced_snapshot(&state);
@@ -3055,7 +4574,7 @@ async fn models(State(state): State) -> Json<Value> {
         }
         data.push(object);
     }
-    Json(json!({ "object": "list", "data": data }))
+    Json(json!({ "object": "list", "data": data })).into_response()
 }
 
 fn error_response(status: i64, typ: &str, message: &str, retry_after_ms: i64) -> Response {
@@ -3144,15 +4663,30 @@ fn forward_error_for(model: &ModelDef, status: i64, message: String) -> ForwardE
 }
 
 async fn chat_completions(
+    req: HttpRequest,
     State(state): State,
     caller_headers: CallerHeaders,
     body: String,
 ) -> Response {
     let started = std::time::Instant::now();
+    let identity = match authenticate(&state, &req, AuthLane::OpenAi, body_stream_flag(&body)) {
+        Ok(identity) => identity,
+        Err(refusal) => return *refusal,
+    };
+    guardrails_inbound(&state, identity.as_ref(), &body);
     let Some(parsed) = parse_request_body(&body) else {
         return error_response(400, "", "invalid request body", 0);
     };
-    match forward_chat(&state, &caller_headers, &parsed, "chat", started).await {
+    match forward_chat(
+        &state,
+        &caller_headers,
+        &parsed,
+        "chat",
+        started,
+        identity.as_ref(),
+    )
+    .await
+    {
         Ok(reply) => {
             // CPU-bound wire translation (responses decode, tool
             // filter) off the async workers.
@@ -3226,7 +4760,18 @@ async fn forward_chat(
     parsed: &router_translator::value::Value,
     kind: &str,
     started: std::time::Instant,
+    identity: Option<&keys::AuthIdentity>,
 ) -> Result<UpstreamReply, ForwardError> {
+    let (api_key_id, api_key_name, api_key_display) = identity.map_or_else(
+        || (String::new(), String::new(), String::new()),
+        |identity| {
+            (
+                identity.id.clone(),
+                identity.name.clone(),
+                identity.display.clone(),
+            )
+        },
+    );
     let requested = parsed
         .get("model")
         .and_then(|m| m.as_str())
@@ -3254,7 +4799,7 @@ async fn forward_chat(
             upstream: source_of(&requested),
         })
     });
-    let result = forward_chat_inner(state, caller_headers, parsed).await;
+    let result = forward_chat_inner(state, caller_headers, parsed, identity).await;
     let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
     if let Ok(mut store) = state.activity.lock() {
         store.end_request(flight);
@@ -3280,6 +4825,9 @@ async fn forward_chat(
                     status: leg.status.clone(),
                     status_code: leg.status_code,
                     client: client.clone(),
+                    api_key_id: api_key_id.clone(),
+                    api_key_name: api_key_name.clone(),
+                    api_key_display: api_key_display.clone(),
                     ..activity::Input::default()
                 },
                 now_ms(),
@@ -3315,6 +4863,9 @@ async fn forward_chat(
                             requested.clone()
                         },
                         client,
+                        api_key_id: api_key_id.clone(),
+                        api_key_name: api_key_name.clone(),
+                        api_key_display: api_key_display.clone(),
                     },
                     now_ms(),
                 );
@@ -3340,6 +4891,9 @@ async fn forward_chat(
                         status: "error".to_string(),
                         status_code: Some(error.status),
                         client,
+                        api_key_id,
+                        api_key_name,
+                        api_key_display,
                         ..activity::Input::default()
                     },
                     now_ms(),
@@ -3997,6 +5551,7 @@ async fn forward_chat_inner(
     state: &std::sync::Arc<AppState>,
     caller_headers: &CallerHeaders,
     parsed: &router_translator::value::Value,
+    identity: Option<&keys::AuthIdentity>,
 ) -> Result<UpstreamReply, ForwardError> {
     let requested = parsed
         .get("model")
@@ -4010,6 +5565,61 @@ async fn forward_chat_inner(
     })
     .cloned();
     let mut body = parsed.clone();
+    // T1a style savers (Go applyTokenSavers persona order),
+    // once per request before combo custom-prompt prefixing;
+    // the X-9Router-Token-Saver opt-out header skips them.
+    let bypass = caller_headers
+        .get("x-9router-token-saver")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(tokensaver::token_saver_bypass_value);
+    if !bypass {
+        let stored = stored_snapshot(state);
+        let raw = raw_config_map(&stored);
+        // T1b RTK (Go applyTokenSavers order: RTK before the
+        // style savers). Default off (plugin toggle); when
+        // off or nothing compresses the body is untouched.
+        if stored.plugins.rtk.enabled {
+            let cfg = rtk::stored_config(&raw, &stored.plugins.rtk.level);
+            body = rtk::compress_messages(&body, &cfg).0;
+        }
+        let scopes = tokensaver::resolve_caveman_scopes(raw.get("cavemanScopes"));
+        let (caveman_enabled, caveman_level) = tokensaver::caveman_scoped(
+            &scopes,
+            stored.plugins.caveman.enabled,
+            &stored.plugins.caveman.level,
+            identity.map_or("", |identity| identity.id.as_str()),
+            &requested,
+        );
+        let raw_str = |key: &str| {
+            raw.get(key)
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+        };
+        let cfg = tokensaver::StyleSavers {
+            caveman_enabled,
+            caveman_level,
+            caveman_language: raw_str("cavemanLanguage").unwrap_or_else(|| "en".to_string()),
+            caveman_auto_clarity: raw
+                .get("cavemanAutoClarity")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            caveman_input_mode: raw
+                .get("cavemanInputMode")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            caveman_preserve_keywords: raw_str("cavemanPreserveKeywords").unwrap_or_default(),
+            ponytail_enabled: stored.plugins.ponytail.enabled,
+            ponytail_level: stored.plugins.ponytail.level.clone(),
+            adhd_enabled: stored.plugins.adhd.enabled,
+            adhd_level: stored.plugins.adhd.level.clone(),
+        };
+        // This lane's bodies are chat-shaped by here (Anthropic
+        // and Responses lowered upstream), so the chat injector
+        // is the live one; the Claude-slot injector is recorded
+        // for the native shape.
+        body = tokensaver::apply_style_savers(&body, &cfg, false);
+    }
     let Some(combo) = &combo else {
         return attempt_driver(
             state,
@@ -5246,8 +6856,18 @@ fn transform_anthropic_reply(
 
 /// `POST /v1/messages`: Anthropic request -> chat forward ->
 /// Anthropic reply.
-async fn messages(State(state): State, caller_headers: CallerHeaders, body: String) -> Response {
+async fn messages(
+    req: HttpRequest,
+    State(state): State,
+    caller_headers: CallerHeaders,
+    body: String,
+) -> Response {
     let started = std::time::Instant::now();
+    let identity = match authenticate(&state, &req, AuthLane::Anthropic, body_stream_flag(&body)) {
+        Ok(identity) => identity,
+        Err(refusal) => return *refusal,
+    };
+    guardrails_inbound(&state, identity.as_ref(), &body);
     // Go seeds (len(body)+3)/4 as the terminal-usage input
     // fallback (chat_messages.go @82f140b).
     let prompt_estimate = i64::try_from(body.len().div_ceil(4)).unwrap_or(0);
@@ -5283,7 +6903,15 @@ async fn messages(State(state): State, caller_headers: CallerHeaders, body: Stri
         Err(_) => return anthropic_error_response(500, "translation failed"),
     };
     let _ = &model;
-    let reply = match forward_chat(&state, &caller_headers, &chat_body, "anthropic", started).await
+    let reply = match forward_chat(
+        &state,
+        &caller_headers,
+        &chat_body,
+        "anthropic",
+        started,
+        identity.as_ref(),
+    )
+    .await
     {
         Ok(reply) => reply,
         Err(e) => {
@@ -5428,8 +7056,18 @@ fn transform_responses_reply(
 
 /// `POST /v1/responses`: Responses turn -> chat forward -> Responses
 /// reply.
-async fn responses(State(state): State, caller_headers: CallerHeaders, body: String) -> Response {
+async fn responses(
+    req: HttpRequest,
+    State(state): State,
+    caller_headers: CallerHeaders,
+    body: String,
+) -> Response {
     let started = std::time::Instant::now();
+    let identity = match authenticate(&state, &req, AuthLane::Responses, body_stream_flag(&body)) {
+        Ok(identity) => identity,
+        Err(refusal) => return *refusal,
+    };
+    guardrails_inbound(&state, identity.as_ref(), &body);
     let parsed = tokio::task::spawn_blocking(move || {
         let value = TtValue::parse(&body).map_err(|_| "invalid JSON body".to_string())?;
         let envelope = router_translator::responses::parse_responses_turn(&value);
@@ -5476,7 +7114,15 @@ async fn responses(State(state): State, caller_headers: CallerHeaders, body: Str
     let Ok(chat_body) = chat_body else {
         return responses_err_body(500, "translation failed");
     };
-    let reply = match forward_chat(&state, &caller_headers, &chat_body, "responses", started).await
+    let reply = match forward_chat(
+        &state,
+        &caller_headers,
+        &chat_body,
+        "responses",
+        started,
+        identity.as_ref(),
+    )
+    .await
     {
         Ok(reply) => reply,
         Err(e) => return responses_forward_error(e.status, &e.message),
@@ -5505,21 +7151,28 @@ async fn responses(State(state): State, caller_headers: CallerHeaders, body: Str
 /// # Errors
 /// Returns the bind/serve IO error.
 pub fn serve(config: &Config) -> Result<(), router_core::Error> {
-    config.ensure_loopback_bind()?;
+    // Bind revisit (1a-iii): re-evaluated from the auth +
+    // keys stores here in the serving process, so the
+    // `start --bg` child can never inherit a stale verdict.
+    auth::bind_verdict(&config.data_dir, config.bind.ip()).map_err(router_core::Error::Config)?;
+    if !keys::is_loopback(config.bind.ip()) {
+        tracing::warn!("{}", auth::PLAIN_HTTP_WARNING);
+    }
     health::start_stall_recorder();
     let state = build_state(config);
     let bind = config.bind;
     let sync_state = state.clone();
     actix_web::rt::System::new().block_on(async move {
         // models.dev pricing sync, off the request path: first
-        // pass 30s after boot, then 24h (Go cadence). The
+        // pass 30s after boot (promptly for a pre-schema
+        // cache heal), then 24h (Go cadence). The
         // kill-switch stops the refresh only; a seeded cache
         // still loads and prices.
         if catalog_sync::sync_disabled() {
             tracing::info!("pricing catalog sync off (ROUTER_CATALOG_SYNC=off)");
         } else {
             tokio::spawn(async move {
-                tokio::time::sleep(catalog_sync::FIRST_SYNC_DELAY).await;
+                tokio::time::sleep(catalog_sync::first_sync_delay(&sync_state.synced)).await;
                 loop {
                     if let Err(error) =
                         catalog_sync::sync_once(&sync_state.synced, &sync_state.data_dir).await
@@ -5564,9 +7217,13 @@ mod tests {
                 .configure(routes),
         )
         .await;
+        // The harness models the loopback dashboard caller
+        // (keys routes are loopback-only pre-login).
         let mut request = actix_web::test::TestRequest::default()
             .method(actix_web::http::Method::from_bytes(method.as_bytes()).expect("method"))
-            .uri(uri);
+            .uri(uri)
+            .peer_addr("127.0.0.1:12345".parse().expect("peer"))
+            .insert_header(("host", "127.0.0.1:20128"));
         if let Some(body) = body {
             request = request.set_payload(body.to_string());
         }
@@ -6101,6 +7758,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn caveman_levels_round_trip_put_restart() {
+        // Device nit c8aabd9: PUT cavemanLevel=full after
+        // wenyan-ultra, restart read wenyan-ultra back. Every
+        // level must survive PUT -> persist -> reload (the
+        // restart read), with inputMode flipping alongside.
+        let dir = std::env::temp_dir().join(format!("caveman-level-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let seed = br#"{"cavemanEnabled":true,"cavemanLevel":"wenyan-ultra"}"#;
+        std::fs::write(dir.join("config.json"), seed).expect("seed writes");
+        let (stored, invalid) = router_core::config_store::load_from_bytes(Some(seed));
+        assert!(!invalid);
+        let config = Config {
+            data_dir: dir.clone(),
+            stored,
+            ..Config::default()
+        };
+        for (index, level) in [
+            "wenyan-ultra",
+            "full",
+            "lite",
+            "ultra",
+            "wenyan-lite",
+            "wenyan",
+            "wenyan-full",
+            "full",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let input_mode = index % 2 == 0;
+            let body = json!({
+                "cavemanEnabled": true,
+                "cavemanLevel": level,
+                "cavemanInputMode": input_mode,
+            })
+            .to_string();
+            let (status, _) = call(&config, "PUT", "/api/settings", Some(&body)).await;
+            assert_eq!(status, StatusCode::OK, "PUT {level}");
+            // Restart read: reload the persisted file fresh.
+            let persisted = std::fs::read(dir.join("config.json")).expect("persisted");
+            let (reloaded, invalid) = router_core::config_store::load_from_bytes(Some(&persisted));
+            assert!(!invalid, "reload {level}");
+            assert_eq!(reloaded.plugins.caveman.level, *level, "level {level}");
+            assert!(reloaded.plugins.caveman.enabled, "enabled {level}");
+            let restarted = Config {
+                data_dir: dir.clone(),
+                stored: reloaded,
+                ..Config::default()
+            };
+            let (status, text) = call(&restarted, "GET", "/api/settings", None).await;
+            assert_eq!(status, StatusCode::OK);
+            let view: Value = serde_json::from_str(&text).expect("settings json");
+            assert_eq!(view["cavemanLevel"], json!(level), "view {level}");
+            assert_eq!(
+                view["cavemanInputMode"],
+                json!(input_mode),
+                "inputMode {level}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     #[allow(clippy::too_many_lines)] // one boot-contract pass over every read
     async fn dashboard_api_reads() {
         async fn get(config: &Config, uri: &str) -> (StatusCode, Value) {
@@ -6388,10 +8109,13 @@ mod tests {
                 StatusCode::NOT_IMPLEMENTED,
             ),
             (
+                // Always-protected (1a-iii): session required
+                // even login-off, so the 501 gap sits behind
+                // the gate here.
                 "POST",
                 "/api/version/update",
                 Some("{}"),
-                StatusCode::NOT_IMPLEMENTED,
+                StatusCode::UNAUTHORIZED,
             ),
             (
                 "POST",
@@ -6429,6 +8153,1050 @@ mod tests {
                 .is_some_and(|models| models.iter().any(|m| m == "combo/fast")),
             "{text}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// 1a-ii route enumeration: every enforced engine route
+    /// 401s without a key once one is stored (loopback peer —
+    /// no exemption), health stays public, lane envelopes and
+    /// Go messages are exact, query keys work only on stream
+    /// turns, and a good key passes (models 200; chat-shaped
+    /// lanes prove auth by reaching body validation, no
+    /// upstream call).
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // route enumeration table
+    async fn enforcement_route_enumeration() {
+        let dir = std::env::temp_dir().join(format!("enforcement-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let config = Config {
+            data_dir: dir.clone(),
+            ..Config::default()
+        };
+        // No keys: models open (auth off).
+        let (status, _) = call(&config, "GET", "/v1/models", None).await;
+        assert_eq!(status, StatusCode::OK);
+        // Seed one key directly in the store.
+        let secret = format!("sk-{}", "ab".repeat(32));
+        {
+            let mut store = keys::KeyStore::open(&dir).expect("keys store");
+            let created = keys::apply_op(
+                &mut store,
+                "create",
+                "",
+                r#"{"name":"Probe"}"#,
+                "2026-12-23T00:00:00Z",
+                &|| {
+                    Ok((
+                        "11111111-2222-4333-8444-555555555555".to_string(),
+                        format!("sk-{}", "ab".repeat(32)),
+                    ))
+                },
+            );
+            assert_eq!(created.status, 200);
+        }
+        // Health public minimal, both spellings.
+        for uri in ["/health", "/api/health"] {
+            let (status, _) = call(&config, "GET", uri, None).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+        }
+        // Every enforced route, no key: 401 + Go missing message.
+        for (method, uri, body) in [
+            ("GET", "/v1/models", None),
+            (
+                "POST",
+                "/v1/chat/completions",
+                Some(r#"{"model":"m","messages":[]}"#),
+            ),
+            (
+                "POST",
+                "/v1/messages",
+                Some(r#"{"model":"m","messages":[]}"#),
+            ),
+            (
+                "POST",
+                "/v1/responses",
+                Some(r#"{"model":"m","input":"hi"}"#),
+            ),
+            ("POST", "/responses", Some(r#"{"model":"m","input":"hi"}"#)),
+        ] {
+            let (status, text) = call(&config, method, uri, body).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}: {text}");
+            assert!(text.contains("Authentication required."), "{uri}: {text}");
+            assert!(!text.contains(&secret), "{uri}");
+        }
+        // Lane envelopes: messages is Anthropic-shaped,
+        // responses carries param/retryable, chat/models OpenAI.
+        let (_, text) = call(&config, "POST", "/v1/messages", Some("{}")).await;
+        assert!(text.contains(r#""type":"error""#), "{text}");
+        assert!(text.contains("authentication_error"), "{text}");
+        let (_, text) = call(&config, "POST", "/v1/responses", Some("{}")).await;
+        assert!(text.contains(r#""param":null"#), "{text}");
+        assert!(text.contains("invalid_api_key"), "{text}");
+        let (_, text) = call(&config, "GET", "/v1/models", None).await;
+        assert!(text.contains("invalid_api_key"), "{text}");
+        // Bad key: invalid, indistinguishable from rotated.
+        let app = actix_web::test::init_service(
+            App::new()
+                .app_data(web::Data::new(build_state(&config)))
+                .configure(routes),
+        )
+        .await;
+        let request = actix_web::test::TestRequest::get()
+            .uri("/v1/models")
+            .peer_addr("127.0.0.1:12345".parse().expect("peer"))
+            .insert_header(("authorization", "Bearer sk-wrong"))
+            .to_request();
+        let response = actix_web::test::call_service(&app, request).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let text =
+            String::from_utf8(actix_web::test::read_body(response).await.to_vec()).expect("utf8");
+        assert!(text.contains("Invalid API key."), "{text}");
+        // x-goog-api-key rejected (missing, Go parity).
+        let request = actix_web::test::TestRequest::get()
+            .uri("/v1/models")
+            .peer_addr("127.0.0.1:12345".parse().expect("peer"))
+            .insert_header(("x-goog-api-key", secret.as_str()))
+            .to_request();
+        let response = actix_web::test::call_service(&app, request).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        // Good key: models 200 via Bearer and via X-API-Key.
+        for (name, value) in [
+            ("authorization", format!("Bearer {secret}")),
+            ("x-api-key", secret.clone()),
+        ] {
+            let request = actix_web::test::TestRequest::get()
+                .uri("/v1/models")
+                .peer_addr("127.0.0.1:12345".parse().expect("peer"))
+                .insert_header((name, value.as_str()))
+                .to_request();
+            let response = actix_web::test::call_service(&app, request).await;
+            assert_eq!(response.status(), StatusCode::OK, "{name}");
+        }
+        // Non-stream query key rejected; stream query key
+        // passes auth (400 body validation proves it, and the
+        // secret is not echoed).
+        let uri = format!("/v1/chat/completions?key={secret}");
+        let (status, text) = call(
+            &config,
+            "POST",
+            &uri,
+            Some(r#"{"model":"m","messages":[],"stream":false}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+        assert!(!text.contains(&secret), "{text}");
+        let uri = format!("/v1/messages?key={secret}");
+        let (status, text) = call(
+            &config,
+            "POST",
+            &uri,
+            Some(r#"{"model":"m","stream":true}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert!(!text.contains(&secret), "{text}");
+        let uri = format!("/v1/responses?apiKey={secret}");
+        let (status, text) = call(
+            &config,
+            "POST",
+            &uri,
+            Some(r#"{"stream":true,"input":"hi"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        // Dashboard keys CRUD still loopback-guarded, client
+        // key grants no dashboard access change (unchanged
+        // until 1a-iii): list works from loopback harness.
+        let (status, text) = call(&config, "GET", "/api/keys", None).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert!(!text.contains(&secret), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Corrupt keys DB at boot: /v1 fails closed 503, health
+    /// still answers, nothing opens.
+    #[tokio::test]
+    async fn corrupt_keys_db_fails_closed() {
+        let dir = std::env::temp_dir().join(format!("enforcement-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(dir.join("keys.sqlite3"), b"not a database").expect("seed corrupt");
+        let config = Config {
+            data_dir: dir.clone(),
+            ..Config::default()
+        };
+        for (method, uri, body) in [
+            ("GET", "/v1/models", None),
+            ("POST", "/v1/chat/completions", Some("{}")),
+            ("POST", "/v1/messages", Some("{}")),
+            ("POST", "/v1/responses", Some("{}")),
+            ("POST", "/responses", Some("{}")),
+        ] {
+            let (status, text) = call(&config, method, uri, body).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}: {text}");
+            assert!(text.contains("fail-closed"), "{uri}: {text}");
+        }
+        let (status, _) = call(&config, "GET", "/health", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One request against a shared state (sessions/backoff
+    /// persist across calls), returning status, body and
+    /// the `Set-Cookie` header if any.
+    #[allow(clippy::too_many_arguments)]
+    async fn call_state(
+        state: &std::sync::Arc<AppState>,
+        method: &str,
+        uri: &str,
+        body: Option<&str>,
+        cookie: Option<&str>,
+        extra: &[(&str, &str)],
+        peer: &str,
+    ) -> (StatusCode, String, Option<String>) {
+        let app = actix_web::test::init_service(
+            App::new()
+                .app_data(web::Data::new(state.clone()))
+                .configure(routes),
+        )
+        .await;
+        let mut request = actix_web::test::TestRequest::default()
+            .method(actix_web::http::Method::from_bytes(method.as_bytes()).expect("method"))
+            .uri(uri)
+            .peer_addr(peer.parse().expect("peer"))
+            .insert_header(("host", "127.0.0.1:20128"));
+        if let Some(cookie) = cookie {
+            request = request.insert_header(("cookie", cookie));
+        }
+        for (name, value) in extra {
+            request = request.insert_header((*name, *value));
+        }
+        if let Some(body) = body {
+            request = request.set_payload(body.to_string());
+        }
+        let response = actix_web::test::call_service(&app, request.to_request()).await;
+        let status = response.status();
+        let set_cookie = response
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let bytes = actix_web::test::read_body(response).await;
+        (
+            status,
+            String::from_utf8(bytes.to_vec()).expect("utf8 body"),
+            set_cookie,
+        )
+    }
+
+    #[allow(clippy::ref_option)] // test helper mirrors call sites
+    fn cookie_pair(set_cookie: &Option<String>) -> String {
+        let raw = set_cookie
+            .as_ref()
+            .map(String::as_str)
+            .expect("set-cookie present");
+        assert!(raw.contains("HttpOnly"), "{raw}");
+        assert!(raw.contains("SameSite=Lax"), "{raw}");
+        assert!(raw.contains("Path=/"), "{raw}");
+        raw.split(';').next().expect("pair").to_string()
+    }
+
+    /// T1b RTK routes: real engine behind the dashboard
+    /// gate. Auth-off and session-authorized callers get
+    /// compression + the 68-filter catalog; login-on
+    /// without a session (client key included) is gated
+    /// like caveman/test; cross-origin POST is
+    /// CSRF-refused; wrong methods are the router's 405;
+    /// oversized payloads hit the route cap; the sample
+    /// marker only ever appears in the authorized test
+    /// response itself (never in refusals).
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // gate fixture table
+    async fn rtk_routes_dashboard_gated_engine() {
+        let lo = "127.0.0.1:12345";
+        let parse = |text: &str| serde_json::from_str::<Value>(text).expect("json");
+        let sample_text = format!(
+            "On branch main\nChanges not staged for commit:\n  (use \"git add\" to update)\n\tmodified: RTK-SAMPLE-MARKER-7f3a.ts\n{}",
+            "\tmodified: src/app.ts\n".repeat(40)
+        );
+        let sample = serde_json::json!({ "text": sample_text }).to_string();
+        let assert_engine = |method: &str, status: StatusCode, text: &str| {
+            assert_eq!(status, StatusCode::OK, "{method}: {text}");
+            let view = parse(text);
+            if method == "POST" {
+                assert_eq!(view["matchedFilter"], json!("git-status"), "{text}");
+                assert!(view["savedTokens"].as_u64().expect("saved") > 0, "{text}");
+                assert!(
+                    view["text"]
+                        .as_str()
+                        .expect("text")
+                        .contains("RTK-SAMPLE-MARKER"),
+                    "{text}"
+                );
+            } else {
+                let filters = view["filters"].as_array().expect("filters");
+                assert_eq!(filters.len(), 68, "{text}");
+                assert!(
+                    filters
+                        .iter()
+                        .any(|f| f["id"] == json!("git-status") && f["enabled"] == json!(true)),
+                    "{text}"
+                );
+                assert!(!text.contains("RTK-SAMPLE-MARKER"), "{text}");
+            }
+        };
+
+        // Login off (explicit skip): both routes answer,
+        // slash spellings included; caveman/test too.
+        let dir =
+            std::env::temp_dir().join(format!("rtk-off-test-{}-{}", std::process::id(), now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let config = Config {
+            data_dir: dir.clone(),
+            ..Config::default()
+        };
+        let state = build_state(&config);
+        let (status, text, _) = call_state(
+            &state,
+            "POST",
+            "/api/setup",
+            Some(r#"{"skipPassword":true}"#),
+            None,
+            &[],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        for (method, uri, body) in [
+            ("POST", "/api/tokensaver/rtk/test", Some(sample.as_str())),
+            ("POST", "/api/tokensaver/rtk/test/", Some(sample.as_str())),
+            ("GET", "/api/tokensaver/rtk/filters", None),
+            ("GET", "/api/tokensaver/rtk/filters/", None),
+        ] {
+            let (status, text, _) = call_state(&state, method, uri, body, None, &[], lo).await;
+            assert_engine(method, status, &text);
+        }
+        // Invalid JSON is Go's 400 envelope, sample absent.
+        let (status, text, _) = call_state(
+            &state,
+            "POST",
+            "/api/tokensaver/rtk/test",
+            Some("RTK-SAMPLE-MARKER not json"),
+            None,
+            &[],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert!(!text.contains("RTK-SAMPLE-MARKER"), "{text}");
+        // Wrong methods: router 405.
+        for (method, uri, body) in [
+            ("GET", "/api/tokensaver/rtk/test", None),
+            ("POST", "/api/tokensaver/rtk/filters", Some("{}")),
+            ("DELETE", "/api/tokensaver/rtk/filters", None),
+        ] {
+            let (status, text, _) = call_state(&state, method, uri, body, None, &[], lo).await;
+            assert_eq!(
+                status,
+                StatusCode::METHOD_NOT_ALLOWED,
+                "{method} {uri}: {text}"
+            );
+            assert!(!text.contains("RTK-SAMPLE-MARKER"), "{text}");
+        }
+        // Payload cap (route-table 2MiB + 256KiB).
+        let oversized = "x".repeat(2 * 1024 * 1024 + 512 * 1024);
+        let (status, text, _) = call_state(
+            &state,
+            "POST",
+            "/api/tokensaver/rtk/test",
+            Some(&oversized),
+            None,
+            &[],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Login on: no session and client-key callers gated
+        // (401 like caveman/test), cross-origin POST CSRF
+        // 403, session caller reaches the engine.
+        let dir =
+            std::env::temp_dir().join(format!("rtk-on-test-{}-{}", std::process::id(), now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let config = Config {
+            data_dir: dir.clone(),
+            ..Config::default()
+        };
+        let state = build_state(&config);
+        let (status, text, set_cookie) = call_state(
+            &state,
+            "POST",
+            "/api/setup",
+            Some(r#"{"password":"wizard-password-1"}"#),
+            None,
+            &[],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let session = cookie_pair(&set_cookie);
+        for (method, uri, body) in [
+            ("POST", "/api/tokensaver/rtk/test", Some(sample.as_str())),
+            ("GET", "/api/tokensaver/rtk/filters", None),
+            (
+                "POST",
+                "/api/tokensaver/caveman/test",
+                Some(sample.as_str()),
+            ),
+        ] {
+            let (status, text, _) = call_state(&state, method, uri, body, None, &[], lo).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}: {text}");
+            assert!(!text.contains("RTK-SAMPLE-MARKER"), "{text}");
+        }
+        // Client API key never grants the dashboard routes.
+        let (status, text, _) = call_state(
+            &state,
+            "POST",
+            "/api/keys",
+            Some(r#"{"name":"rtk"}"#),
+            Some(&session),
+            &[],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let secret = parse(&text)["key"].as_str().expect("secret").to_string();
+        let bearer = format!("Bearer {secret}");
+        for (method, uri, body) in [
+            ("POST", "/api/tokensaver/rtk/test", Some(sample.as_str())),
+            ("GET", "/api/tokensaver/rtk/filters", None),
+        ] {
+            let (status, text, _) = call_state(
+                &state,
+                method,
+                uri,
+                body,
+                None,
+                &[("authorization", &bearer)],
+                lo,
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}: {text}");
+            assert!(!text.contains("RTK-SAMPLE-MARKER"), "{text}");
+            assert!(!text.contains(&secret), "{text}");
+        }
+        // CSRF: cross-origin POST refused even with session.
+        let (status, text, _) = call_state(
+            &state,
+            "POST",
+            "/api/tokensaver/rtk/test",
+            Some(&sample),
+            Some(&session),
+            &[("origin", "http://evil.example")],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
+        assert!(!text.contains("RTK-SAMPLE-MARKER"), "{text}");
+        // Session-authorized: engine answers both routes.
+        for (method, uri, body) in [
+            ("POST", "/api/tokensaver/rtk/test", Some(sample.as_str())),
+            ("GET", "/api/tokensaver/rtk/filters", None),
+        ] {
+            let (status, text, _) =
+                call_state(&state, method, uri, body, Some(&session), &[], lo).await;
+            assert_engine(method, status, &text);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 1a-iii gate enumeration: fresh wizard state, setup,
+    /// session gate, client-key separation, CSRF, backoff,
+    /// logout/change revocation, require-login toggle,
+    /// always-protected + TOTP gap, no remote reset.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // gate enumeration
+    async fn dashboard_auth_gate_enumeration() {
+        let dir = std::env::temp_dir().join(format!(
+            "auth-gate-test-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let config = Config {
+            data_dir: dir.clone(),
+            ..Config::default()
+        };
+        let state = build_state(&config);
+        let lo = "127.0.0.1:12345";
+        let parse = |text: &str| serde_json::from_str::<Value>(text).expect("json");
+
+        // Fresh: wizard-eligible, login reported required,
+        // not authenticated; dashboard API open loopback
+        // until decided; always-protected already gated.
+        let (status, text, _) =
+            call_state(&state, "GET", "/api/auth/status", None, None, &[], lo).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let view = parse(&text);
+        assert_eq!(view["requireLogin"], json!(true));
+        assert_eq!(view["hasPassword"], json!(false));
+        assert_eq!(view["authenticated"], json!(false));
+        assert_eq!(view["initialPasswordSet"], json!(false));
+        assert_eq!(view["requestIsLocal"], json!(true));
+        let (status, text, _) = call_state(&state, "GET", "/api/setup", None, None, &[], lo).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(parse(&text)["status"], json!(true));
+        let (status, _, _) = call_state(&state, "GET", "/api/settings", None, None, &[], lo).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) =
+            call_state(&state, "GET", "/api/security/lockouts", None, None, &[], lo).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // No default password: 123456 never logs in.
+        let (status, text, _) = call_state(
+            &state,
+            "POST",
+            "/api/auth/login",
+            Some(r#"{"password":"123456"}"#),
+            None,
+            &[],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+        assert_eq!(parse(&text)["remainingBeforeLock"], json!(4));
+        // Setup from a non-loopback peer is refused.
+        let (status, _, _) = call_state(
+            &state,
+            "POST",
+            "/api/setup",
+            Some(r#"{"password":"wizard-password-1"}"#),
+            None,
+            &[],
+            "192.168.1.50:12345",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // Cross-site setup is refused.
+        let (status, _, _) = call_state(
+            &state,
+            "POST",
+            "/api/setup",
+            Some(r#"{"password":"wizard-password-1"}"#),
+            None,
+            &[("origin", "http://evil.example")],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // Short password refused; proper setup wins + cookie.
+        let (status, _, _) = call_state(
+            &state,
+            "POST",
+            "/api/setup",
+            Some(r#"{"password":"short"}"#),
+            None,
+            &[],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, text, set_cookie) = call_state(
+            &state,
+            "POST",
+            "/api/setup",
+            Some(r#"{"password":"wizard-password-1"}"#),
+            None,
+            &[],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let session = cookie_pair(&set_cookie);
+        // Second setup: already decided.
+        let (status, _, _) = call_state(
+            &state,
+            "POST",
+            "/api/setup",
+            Some(r#"{"password":"wizard-password-2"}"#),
+            None,
+            &[],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Gate on: no session 401, session 200, page 302.
+        let (status, text, _) =
+            call_state(&state, "GET", "/api/settings", None, None, &[], lo).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+        let (status, text, _) = call_state(
+            &state,
+            "GET",
+            "/api/settings",
+            None,
+            Some(&session),
+            &[],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(parse(&text)["requireLogin"], json!(true));
+        assert_eq!(parse(&text)["hasPassword"], json!(true));
+        let (status, _, _) =
+            call_state(&state, "GET", "/dashboard/keys", None, None, &[], lo).await;
+        assert_eq!(status, StatusCode::FOUND);
+        let (status, _, _) = call_state(&state, "GET", "/health", None, None, &[], lo).await;
+        assert_eq!(status, StatusCode::OK);
+        // Always-protected + TOTP gap behind the session.
+        let (status, text, _) = call_state(
+            &state,
+            "GET",
+            "/api/auth/totp",
+            None,
+            Some(&session),
+            &[],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(parse(&text)["enabled"], json!(false));
+        let (status, text, _) = call_state(
+            &state,
+            "POST",
+            "/api/auth/totp",
+            Some(r#"{"action":"setup"}"#),
+            Some(&session),
+            &[],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{text}");
+        // No remote reset endpoint.
+        let (status, _, _) = call_state(
+            &state,
+            "POST",
+            "/api/auth/reset-password",
+            Some("{}"),
+            Some(&session),
+            &[],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // CSRF: cross-origin mutation with session refused.
+        let (status, _, _) = call_state(
+            &state,
+            "POST",
+            "/api/combos",
+            Some(r#"{"name":"x","models":[]}"#),
+            Some(&session),
+            &[("origin", "http://evil.example")],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Client key never grants dashboard; session never /v1.
+        let (status, text, _) = call_state(
+            &state,
+            "POST",
+            "/api/keys",
+            Some(r#"{"name":"gate"}"#),
+            Some(&session),
+            &[],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let secret = parse(&text)["key"].as_str().expect("secret").to_string();
+        let bearer = format!("Bearer {secret}");
+        let (status, _, _) = call_state(
+            &state,
+            "GET",
+            "/api/settings",
+            None,
+            None,
+            &[("authorization", &bearer)],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) =
+            call_state(&state, "GET", "/v1/models", None, Some(&session), &[], lo).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = call_state(
+            &state,
+            "GET",
+            "/v1/models",
+            None,
+            None,
+            &[("authorization", &bearer)],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        // Keys CRUD from LAN peer with session + same-origin.
+        let (status, _, _) = call_state(
+            &state,
+            "GET",
+            "/api/keys",
+            None,
+            Some(&session),
+            &[("origin", "http://127.0.0.1:20128")],
+            "192.168.1.50:12345",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Backoff: five 401s counting down, sixth 429, then
+        // the correct password still works and clears.
+        for remaining in [3, 2, 1, 0] {
+            let (status, text, _) = call_state(
+                &state,
+                "POST",
+                "/api/auth/login",
+                Some(r#"{"password":"wrong-password"}"#),
+                None,
+                &[],
+                lo,
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+            assert_eq!(parse(&text)["remainingBeforeLock"], json!(remaining));
+            assert!(parse(&text).get("resetHint").is_none(), "{text}");
+        }
+        let (status, text, _) = call_state(
+            &state,
+            "POST",
+            "/api/auth/login",
+            Some(r#"{"password":"wrong-password"}"#),
+            None,
+            &[],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{text}");
+        assert!(
+            parse(&text)["resetHint"]
+                .as_str()
+                .is_some_and(|hint| hint.contains("auth reset-password"))
+        );
+        // Lockouts list + unlock behind the session.
+        let (status, text, _) = call_state(
+            &state,
+            "GET",
+            "/api/security/lockouts",
+            None,
+            Some(&session),
+            &[],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(parse(&text)["lockouts"].as_array().map(Vec::len), Some(1));
+        let (status, text, set_cookie) = call_state(
+            &state,
+            "POST",
+            "/api/auth/login",
+            Some(r#"{"password":"wizard-password-1"}"#),
+            None,
+            &[],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let session2 = cookie_pair(&set_cookie);
+
+        // Logout revokes immediately.
+        let (status, _, _) = call_state(
+            &state,
+            "POST",
+            "/api/auth/logout",
+            Some("{}"),
+            Some(&session2),
+            &[],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = call_state(
+            &state,
+            "GET",
+            "/api/settings",
+            None,
+            Some(&session2),
+            &[],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Password change: wrong current 401, right current
+        // revokes the old session and re-issues the caller.
+        let (status, _, _) = call_state(
+            &state,
+            "PUT",
+            "/api/settings",
+            Some(r#"{"currentPassword":"nope-nope","newPassword":"changed-password-2"}"#),
+            Some(&session),
+            &[],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, text, set_cookie) = call_state(
+            &state,
+            "PUT",
+            "/api/settings",
+            Some(r#"{"currentPassword":"wizard-password-1","newPassword":"changed-password-2"}"#),
+            Some(&session),
+            &[],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let session3 = cookie_pair(&set_cookie);
+        let (status, _, _) = call_state(
+            &state,
+            "GET",
+            "/api/settings",
+            None,
+            Some(&session),
+            &[],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = call_state(
+            &state,
+            "GET",
+            "/api/settings",
+            None,
+            Some(&session3),
+            &[],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Require-login off: warning + sessions revoked.
+        let (status, text, _) = call_state(
+            &state,
+            "PUT",
+            "/api/settings",
+            Some(r#"{"requireLogin":false}"#),
+            Some(&session3),
+            &[],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert!(
+            parse(&text)["warning"]
+                .as_str()
+                .is_some_and(|w| w.contains("requireLogin is OFF"))
+        );
+        let (status, _, _) = call_state(&state, "GET", "/api/settings", None, None, &[], lo).await;
+        assert_eq!(status, StatusCode::OK);
+        // Back on (password exists): fresh cookie issued.
+        let (status, text, set_cookie) = call_state(
+            &state,
+            "PUT",
+            "/api/settings",
+            Some(r#"{"requireLogin":true}"#),
+            None,
+            &[],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let session4 = cookie_pair(&set_cookie);
+        let (status, _, _) = call_state(&state, "GET", "/api/settings", None, None, &[], lo).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // CLI reset core revokes + opens (server running).
+        auth::cli_reset_password(&dir, now_ms()).expect("cli reset");
+        let (status, _, _) = call_state(
+            &state,
+            "GET",
+            "/api/settings",
+            None,
+            Some(&session4),
+            &[],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, text, _) =
+            call_state(&state, "GET", "/api/auth/status", None, None, &[], lo).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(parse(&text)["hasPassword"], json!(false));
+        assert_eq!(parse(&text)["requireLogin"], json!(false));
+        // Secrets never landed in config.json.
+        let config_text = std::fs::read_to_string(dir.join("config.json")).unwrap_or_default();
+        assert!(!config_text.contains("wizard-password"), "{config_text}");
+        assert!(!config_text.contains("argon2"), "{config_text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Existing install upgrade: no lockout, no wizard,
+    /// auto-session covers always-protected routes, first
+    /// password set via Settings decides login on.
+    #[tokio::test]
+    async fn dashboard_auth_existing_install_no_lockout() {
+        let dir = std::env::temp_dir().join(format!(
+            "auth-existing-test-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(
+            dir.join("config.json"),
+            br#"{"requireLogin":true,"password":"legacy-hash","tokenVersion":7}"#,
+        )
+        .expect("seed config");
+        let config = Config {
+            data_dir: dir.clone(),
+            ..Config::default()
+        };
+        let state = build_state(&config);
+        let lo = "127.0.0.1:12345";
+        let parse = |text: &str| serde_json::from_str::<Value>(text).expect("json");
+        // Legacy raw requireLogin/password ignored.
+        let (status, text, set_cookie) =
+            call_state(&state, "GET", "/api/auth/status", None, None, &[], lo).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let view = parse(&text);
+        assert_eq!(view["requireLogin"], json!(false));
+        assert_eq!(view["hasPassword"], json!(false));
+        assert_eq!(view["authenticated"], json!(true));
+        let auto = cookie_pair(&set_cookie);
+        let (status, _, _) = call_state(
+            &state,
+            "GET",
+            "/api/security/lockouts",
+            None,
+            Some(&auto),
+            &[],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, text, _) = call_state(&state, "GET", "/api/setup", None, None, &[], lo).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(parse(&text)["status"], json!(false));
+        // Require-login on without a password: 400.
+        let (status, _, _) = call_state(
+            &state,
+            "PUT",
+            "/api/settings",
+            Some(r#"{"requireLogin":true}"#),
+            None,
+            &[],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // SSO config: named 501 gap.
+        let (status, _, _) = call_state(
+            &state,
+            "PUT",
+            "/api/settings",
+            Some(r#"{"authMode":"sso","oidcIssuerUrl":"https://idp.example"}"#),
+            None,
+            &[],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        // First set via Settings (empty current): decides
+        // on, revokes the auto-session, issues the caller.
+        let (status, text, set_cookie) = call_state(
+            &state,
+            "PUT",
+            "/api/settings",
+            Some(r#"{"currentPassword":"","newPassword":"first-password-9"}"#),
+            None,
+            &[],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let session = cookie_pair(&set_cookie);
+        let (status, _, _) = call_state(&state, "GET", "/api/settings", None, None, &[], lo).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) =
+            call_state(&state, "GET", "/api/settings", None, Some(&auto), &[], lo).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = call_state(
+            &state,
+            "GET",
+            "/api/settings",
+            None,
+            Some(&session),
+            &[],
+            lo,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        // Legacy keys stripped on persist.
+        let config_text = std::fs::read_to_string(dir.join("config.json")).expect("config");
+        assert!(!config_text.contains("legacy-hash"), "{config_text}");
+        assert!(!config_text.contains("tokenVersion"), "{config_text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Concurrent setup POSTs: exactly one winner.
+    #[tokio::test]
+    async fn dashboard_auth_setup_race_single_winner() {
+        let dir = std::env::temp_dir().join(format!(
+            "auth-race-test-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let config = Config {
+            data_dir: dir.clone(),
+            ..Config::default()
+        };
+        let state = build_state(&config);
+        let lo = "127.0.0.1:12345";
+        let first = call_state(
+            &state,
+            "POST",
+            "/api/setup",
+            Some(r#"{"password":"race-password-a"}"#),
+            None,
+            &[],
+            lo,
+        );
+        let second = call_state(
+            &state,
+            "POST",
+            "/api/setup",
+            Some(r#"{"skipPassword":true}"#),
+            None,
+            &[],
+            lo,
+        );
+        let ((status_a, _, cookie_a), (status_b, _, cookie_b)) = tokio::join!(first, second);
+        let winners = [status_a, status_b]
+            .iter()
+            .filter(|status| **status == StatusCode::OK)
+            .count();
+        assert_eq!(winners, 1, "{status_a} {status_b}");
+        let loser_cookie = if status_a == StatusCode::OK {
+            cookie_b
+        } else {
+            cookie_a
+        };
+        assert!(loser_cookie.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

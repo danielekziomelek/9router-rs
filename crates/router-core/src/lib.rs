@@ -7,6 +7,7 @@
 
 pub mod config_store;
 pub mod pricing;
+pub mod sha256;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -122,31 +123,6 @@ impl Config {
         }
         Ok(config)
     }
-
-    /// Bind gate (Jayden 2026-12-23): while dashboard auth is
-    /// off, refuse any non-loopback bind unconditionally. There
-    /// is no escape hatch — the former
-    /// `unsafeAllowNonLoopbackBind` setting is dropped with a
-    /// warning (see `config_store::load_config_warnings`).
-    /// Loopback includes `127.0.0.0/8` and `::1` (`is_loopback`);
-    /// `0.0.0.0/::` are refused. Hostnames are rejected: only IP
-    /// literals parse (`ROUTER_HOST` errors, stored bind warns
-    /// and keeps the loopback default). Revisit when keys/auth land.
-    ///
-    /// # Errors
-    /// Returns [`Error::Config`] naming the refused address.
-    pub fn ensure_loopback_bind(&self) -> Result<(), Error> {
-        if self.bind.ip().is_loopback() {
-            Ok(())
-        } else {
-            Err(Error::Config(format!(
-                "refusing non-loopback bind {}: dashboard auth is off, \
-                 so 9router-rs only binds loopback (127.0.0.1/::1). \
-                 Remove ROUTER_HOST / stored bind, or wait for keys/auth",
-                self.bind
-            )))
-        }
-    }
 }
 
 /// Errors shared across crates. Each crate wraps this with its own context
@@ -170,20 +146,6 @@ mod tests {
         assert!(config.bind.ip().is_loopback());
         assert_eq!(config.stored.combos.len(), 0);
         assert!(!config.config_invalid);
-    }
-
-    #[test]
-    fn bind_gate_refuses_non_loopback() {
-        let mut config = Config::default();
-        assert!(config.ensure_loopback_bind().is_ok());
-        config.bind.set_ip("::1".parse().unwrap());
-        assert!(config.ensure_loopback_bind().is_ok());
-        for ip in ["0.0.0.0", "::", "192.168.1.5", "10.0.0.2"] {
-            config.bind.set_ip(ip.parse().unwrap());
-            let err = config.ensure_loopback_bind().unwrap_err().to_string();
-            assert!(err.contains("refusing non-loopback bind"), "{err}");
-            assert!(err.contains(ip), "{err}");
-        }
     }
 
     #[test]

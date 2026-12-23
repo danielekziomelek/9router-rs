@@ -35,6 +35,23 @@ enum Command {
     Status,
     /// Print resolved configuration and provider lanes, then exit.
     Doctor,
+    /// Dashboard auth maintenance (local file access only).
+    Auth {
+        #[command(subcommand)]
+        command: AuthCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuthCommand {
+    /// Clear the dashboard password, turn requireLogin off
+    /// and revoke every session. Local only: there is no
+    /// remote reset endpoint. Works while the server runs.
+    ResetPassword {
+        /// Skip the confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 fn pid_file(config: &Config) -> PathBuf {
@@ -64,7 +81,11 @@ fn pid_alive(pid: u32) -> bool {
 }
 
 fn start_bg(config: &Config) -> anyhow::Result<()> {
-    config.ensure_loopback_bind()?;
+    // Fail fast on the bind matrix; the child `serve`
+    // re-evaluates it from the stores (no stale verdict
+    // rides the env handoff).
+    router_server::auth::bind_verdict(&config.data_dir, config.bind.ip())
+        .map_err(anyhow::Error::msg)?;
     if let Some((pid, _)) = read_pid(config)
         && pid_alive(pid)
     {
@@ -255,6 +276,33 @@ fn print_stored_config(config: &Config) {
     );
 }
 
+/// `auth reset-password`: local file access only, confirm
+/// unless `--yes`, works while the server runs.
+fn reset_password(yes: bool) -> anyhow::Result<()> {
+    let config = Config::from_env()?;
+    if !yes {
+        use std::io::Write as _;
+        print!(
+            "Clear the dashboard password in {}, turn requireLogin off and revoke all sessions? [y/N] ",
+            config.data_dir.display()
+        );
+        std::io::stdout().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            println!("aborted");
+            return Ok(());
+        }
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    let summary = router_server::auth::cli_reset_password(&config.data_dir, now_ms)
+        .map_err(anyhow::Error::msg)?;
+    println!("{summary}");
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -302,17 +350,28 @@ fn main() -> anyhow::Result<()> {
             println!("9router-rs {}", env!("CARGO_PKG_VERSION"));
             println!("bind:     {}", config.bind);
             println!(
-                "bind gate: {}",
-                match config.ensure_loopback_bind() {
-                    Ok(()) => "loopback only (auth off) — ok".to_string(),
-                    Err(err) => format!("REFUSED — {err}"),
-                }
+                "{}",
+                router_server::auth::bind_doctor_line(&config.data_dir, config.bind)
+            );
+            println!(
+                "{}",
+                router_server::auth::doctor_line(
+                    &config.data_dir,
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX)),
+                )
             );
             println!("data dir: {}", config.data_dir.display());
             println!("{}", router_server::activity::doctor_line(&config.data_dir));
             println!(
                 "{}",
                 router_server::catalog_sync::doctor_line(&config.data_dir)
+            );
+            println!("{}", router_server::keys::doctor_line(&config.data_dir));
+            println!(
+                "{}",
+                router_server::guardrails::doctor_line(&config.data_dir)
             );
             print_stored_config(&config);
             for provider in router_providers::descriptors() {
@@ -328,6 +387,9 @@ fn main() -> anyhow::Result<()> {
             router_providers::fingerprint::bun_client()?;
             println!("fingerprint client: ok (Bun ClientHello, JA4 t13d1713h1)");
         }
+        Command::Auth {
+            command: AuthCommand::ResetPassword { yes },
+        } => reset_password(yes)?,
     }
     Ok(())
 }

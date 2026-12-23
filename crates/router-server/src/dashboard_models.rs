@@ -29,6 +29,10 @@
 //!   latency ring is wired into this view yet) and meta
 //!   covers the whole catalog, where Go only emits
 //!   latency/custom rows.
+//! - Synced-catalog modalities/limits overlay the models
+//!   list (Go capability overlay + catalog-limits fill):
+//!   modalities only turn on, limits fill unset sides.
+//!   Caps/meta views do not read the synced snapshot yet.
 //! - Breakers come from failover cooldowns only: state is
 //!   always `cooling`, `failures` is 0 and `cooldowns` 1,
 //!   because `Cooldowns` tracks no failure counters.
@@ -298,7 +302,9 @@ fn thinking_levels(reasoning: bool) -> Vec<&'static str> {
 #[allow(clippy::struct_excessive_bools)] // mirrors Go Capabilities flags
 struct CapsFlags {
     vision: bool,
+    pdf: bool,
     audio_input: bool,
+    video_input: bool,
     search: bool,
     tools: bool,
     reasoning: bool,
@@ -309,9 +315,9 @@ struct CapsFlags {
 fn capabilities_value(flags: &CapsFlags, context_window: i64, max_output: i64) -> Value {
     let mut caps = json!({
         "vision": flags.vision,
-        "pdf": false,
+        "pdf": flags.pdf,
         "audioInput": flags.audio_input,
-        "videoInput": false,
+        "videoInput": flags.video_input,
         "imageOutput": false,
         "audioOutput": false,
         "search": flags.search,
@@ -330,6 +336,51 @@ fn capabilities_value(flags: &CapsFlags, context_window: i64, max_output: i64) -
         caps["maxOutput"] = json!(max_output);
     }
     caps
+}
+
+/// One catalog row's effective caps/limits with the synced
+/// catalog overlaid (Go `GetCapabilitiesForModel` step 5 +
+/// `GetCapabilitiesDetailForModel` catalog-limits fill):
+/// synced modalities only turn vision/pdf/audio/video on,
+/// synced limits fill only a side the catalog row leaves
+/// unset, then the 128k/4k defaults. Provider keying is
+/// the canonical lane provider, so the Zen lane reads
+/// models.dev `opencode` rows and the Kilo lane keeps
+/// Go's keying gap (kc/kilocode never reach `kilo` rows).
+fn synced_overlay(model: &ModelDef, synced: &SyncedPricing) -> (CapsFlags, i64, i64) {
+    let provider = canonical_provider(&model.source);
+    let declared = synced.lookup_modalities(&provider, &model.id);
+    let limits = synced.lookup_limits(&provider, &model.id);
+    let fill = |own: i64, synced_side: Option<i64>, default: i64| {
+        if own > 0 {
+            own
+        } else if let Some(side) = synced_side.filter(|side| *side > 0) {
+            side
+        } else {
+            default
+        }
+    };
+    (
+        CapsFlags {
+            vision: model_vision(model) || declared.is_some_and(|m| m.vision),
+            pdf: declared.is_some_and(|m| m.pdf),
+            audio_input: model_audio(model) || declared.is_some_and(|m| m.audio_input),
+            video_input: declared.is_some_and(|m| m.video_input),
+            tools: model.supports_tools.unwrap_or(true),
+            reasoning: model.reasoning,
+            ..CapsFlags::default()
+        },
+        fill(
+            model.context_window,
+            limits.map(|l| l.context_window),
+            DEFAULT_CONTEXT_WINDOW,
+        ),
+        fill(
+            model.max_tokens,
+            limits.map(|l| l.max_output),
+            DEFAULT_MAX_OUTPUT,
+        ),
+    )
 }
 
 /// Leaf models of a combo (nested combos recurse, unknown
@@ -366,6 +417,7 @@ fn combo_aggregate(
     catalog: &[ModelDef],
     combos: &[Combo],
     combo: &Combo,
+    synced: &SyncedPricing,
 ) -> Option<(i64, i64, Value)> {
     let mut leaves = Vec::new();
     combo_leaves(catalog, combos, combo, 0, &mut leaves);
@@ -375,28 +427,22 @@ fn combo_aggregate(
     let mut context = i64::MAX;
     let mut output = i64::MAX;
     let mut vision = false;
+    let mut pdf = false;
     let mut audio = false;
+    let mut video = false;
     let mut reasoning = false;
     let mut tools = true;
     for leaf in leaves {
         let (leaf_context, leaf_output) = match leaf {
             Some(model) => {
-                vision |= model_vision(model);
-                audio |= model_audio(model);
+                let (flags, context, output) = synced_overlay(model, synced);
+                vision |= flags.vision;
+                pdf |= flags.pdf;
+                audio |= flags.audio_input;
+                video |= flags.video_input;
                 reasoning |= model.reasoning;
                 tools &= model.supports_tools.unwrap_or(true);
-                (
-                    if model.context_window > 0 {
-                        model.context_window
-                    } else {
-                        DEFAULT_CONTEXT_WINDOW
-                    },
-                    if model.max_tokens > 0 {
-                        model.max_tokens
-                    } else {
-                        DEFAULT_MAX_OUTPUT
-                    },
-                )
+                (context, output)
             }
             None => (DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT),
         };
@@ -409,7 +455,9 @@ fn combo_aggregate(
         capabilities_value(
             &CapsFlags {
                 vision,
+                pdf,
                 audio_input: audio,
+                video_input: video,
                 tools,
                 reasoning,
                 ..CapsFlags::default()
@@ -507,7 +555,9 @@ pub fn models_list_view(
                     "object": "model",
                     "owned_by": "combo",
                 });
-                if let Some((context, output, caps)) = combo_aggregate(catalog, combos, combo) {
+                if let Some((context, output, caps)) =
+                    combo_aggregate(catalog, combos, combo, synced)
+                {
                     object["capabilities"] = caps;
                     object["context_length"] = json!(context);
                     object["max_completion_tokens"] = json!(output);
@@ -518,31 +568,12 @@ pub fn models_list_view(
                 object
             }
             Published::Model(model) => {
-                let context = if model.context_window > 0 {
-                    model.context_window
-                } else {
-                    DEFAULT_CONTEXT_WINDOW
-                };
-                let output = if model.max_tokens > 0 {
-                    model.max_tokens
-                } else {
-                    DEFAULT_MAX_OUTPUT
-                };
+                let (flags, context, output) = synced_overlay(model, synced);
                 let mut object = json!({
                     "id": id,
                     "object": "model",
                     "owned_by": model.source,
-                    "capabilities": capabilities_value(
-                        &CapsFlags {
-                            vision: model_vision(model),
-                            audio_input: model_audio(model),
-                            tools: model.supports_tools.unwrap_or(true),
-                            reasoning: model.reasoning,
-                            ..CapsFlags::default()
-                        },
-                        context,
-                        output,
-                    ),
+                    "capabilities": capabilities_value(&flags, context, output),
                     "context_length": context,
                     "max_completion_tokens": output,
                 });
@@ -1508,6 +1539,63 @@ mod tests {
         assert_eq!(kilo["capabilities"]["vision"], true);
         assert_eq!(kilo["capabilities"]["contextWindow"], 200_000);
         assert_eq!(kilo["thinking_levels"], json!(REASONING_LEVELS));
+    }
+
+    #[test]
+    fn models_list_synced_modalities_limits_overlay() {
+        let synced = SyncedPricing::parse_models_dev(
+            br#"{
+              "opencode": {"models": {"zen-x": {
+                "modalities": {"input": ["image", "pdf", "video"]},
+                "limit": {"context": 333000, "output": 22222}}}},
+              "kilo": {"models": {"kilo-x": {
+                "modalities": {"input": ["audio"]},
+                "limit": {"context": 444000, "output": 11111}}}}
+            }"#,
+            0,
+        )
+        .expect("synced");
+        let catalog = vec![
+            ModelDef {
+                id: "zen-x".to_string(),
+                name: "zen-x".to_string(),
+                source: "zen".to_string(),
+                ..ModelDef::default()
+            },
+            ModelDef {
+                id: "kilo-x".to_string(),
+                name: "kilo-x".to_string(),
+                source: "kilo".to_string(),
+                ..ModelDef::default()
+            },
+        ];
+        let view = models_list_view(
+            &catalog,
+            &[combo("both", &["zen-x", "kilo-x"])],
+            &raw(json!({})),
+            &UserPricing::empty(),
+            &synced,
+        );
+        let data = view["data"].as_array().expect("data");
+        let zen = data.iter().find(|e| e["id"] == "zen-x").expect("zen");
+        // Modalities turn on; unset limits fill from synced.
+        assert_eq!(zen["capabilities"]["vision"], true);
+        assert_eq!(zen["capabilities"]["pdf"], true);
+        assert_eq!(zen["capabilities"]["videoInput"], true);
+        assert_eq!(zen["capabilities"]["audioInput"], false);
+        assert_eq!(zen["context_length"], 333_000);
+        assert_eq!(zen["max_completion_tokens"], 22_222);
+        let kilo = data.iter().find(|e| e["id"] == "kilo-x").expect("kilo");
+        // Kilo keying gap: kilocode never reaches kilo rows,
+        // so defaults stand and audio stays off.
+        assert_eq!(kilo["capabilities"]["audioInput"], false);
+        assert_eq!(kilo["context_length"], DEFAULT_CONTEXT_WINDOW);
+        assert_eq!(kilo["max_completion_tokens"], DEFAULT_MAX_OUTPUT);
+        // Combo folds per-leaf overlay, narrowest leaf wins.
+        let combo = &data[0];
+        assert_eq!(combo["id"], "combo/both");
+        assert_eq!(combo["capabilities"]["pdf"], true);
+        assert_eq!(combo["context_length"], DEFAULT_CONTEXT_WINDOW);
     }
 
     #[test]

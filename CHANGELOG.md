@@ -2,7 +2,275 @@
 
 ## Unreleased
 
+### Fixed
+
+- Guardrails follow-ups: `doctor` now reports the
+  guardrails state (on/off, log-only clamp, policy and
+  audit-log counts, retention bound, scope note);
+  audit rows are retained 90 days / newest 10,000
+  (pruned best-effort on insert and serve-open,
+  fail-open); policy views carry a `scopeNote`
+  (inbound resolves global + API key only —
+  provider/model/chain policies are stored, not
+  resolved inbound); the Security panel no longer
+  claims enforcing/masking/blocking (warn/mask/block
+  are stored, effective action log only) and its
+  toggle defaults off like the typed setting.
+- RTK settings view: fresh installs showed RTK
+  Active/`standard` while doctor/effective were off —
+  the TokenSaver component defaulted on and read
+  `!== false`; it now defaults off and reads
+  `=== true`, matching the settings API
+  (`rtkEnabled: false` fresh, fixture-proven).
+  Device PASS 2026-12-24 at `4c68cdc` for the
+  guardrails follow-ups: doctor line exact (off,
+  log-only clamp, policies 0/0 → 1/1, retention
+  90d/10,000, scope note), provider policy
+  `effectiveAction: log_only` + `scopeNote`, RTK
+  true/false PUT → restart read exact, real restore
+  health 200. **RTK anomaly NOT closed:** fresh
+  isolated device read `rtkEnabled: true` /
+  `standard` with doctor `plugins: rtk/full` (want
+  false/all off) while sandbox fresh read false —
+  sandbox/device discrepancy open for Pax.
+
+- Caveman level persistence: switching level (e.g.
+  `wenyan-ultra` back to `full`) now persists across
+  restart. The settings write landed in nested
+  `plugins` while the stale flat `cavemanLevel` from
+  the previous save stayed in raw config, and persist's
+  canonical-wins flat expansion shadowed the new level;
+  written toggle fields now drop their stale flat twins
+  (all plugin toggles, wholesale `plugins` updates too).
+  Fixture round-trips every caveman level
+  PUT → persist → reload with `cavemanInputMode`
+  flipping alongside.
+  Device PASS 2026-12-23: `wenyan-ultra`, `full` and
+  `lite` each survived restart exactly (level nit
+  closed).
+- Catalog cache-schema resync: installs whose
+  models.dev cache predates modalities/limits (pricing
+  rows only, empty `models`/`providers`) now heal on
+  serve — a prompt unconditional resync (the persisted
+  ETag is withheld, so a 304 cannot keep modalities/
+  limits empty) stamps the cache schema and populates
+  modalities/limits. A failed heal keeps the old
+  pricing, retries on the normal cadence/next boot
+  (never a loop), and `doctor` labels the schema state;
+  with `ROUTER_CATALOG_SYNC=off` nothing syncs and
+  doctor says the resync is pending but off. Foreign
+  cache sections are never clobbered by the heal.
+  Device PASS 2026-12-23: seeded pre-schema cache
+  healed to `schema current` (rows 12980, modalities
+  9688, limits 10035, `schemaVersion 2`); real cache
+  healed the same.
+
 ### Added
+
+- RTK tool-output compression (tokensaver T1b): the
+  TokenSaver RTK toggle now runs the real engine —
+  68 filters (git/build/test/package/docker/system
+  lanes, coverage/hexdump/base64/lockfile/devserver/
+  npm-ls special lanes, normalize + dedup stages)
+  compress large tool results in chat/Responses/Claude
+  shapes before the style savers, with protected
+  (read/grep/edit/…) and error results left untouched
+  and `X-9Router-Token-Saver` bypassing everything.
+  `POST /api/tokensaver/rtk/test` and
+  `GET /api/tokensaver/rtk/filters` answer for real
+  (dashboard-gated, sample never logged or stored),
+  replacing the T1a 501 named gaps. Default off;
+  all-off traffic is byte-identical.
+  Device PASS-with-anomaly 2026-12-23: filters 68
+  incl. `git-status`, rtk/test saved 92.7% (357 → 26
+  tokens), chats 200 off/on/bypass/disabled, sample
+  marker absent from log, real restore health 200.
+  Anomaly (open nit): fresh settings read
+  `rtkEnabled: true` / `standard` while `doctor`
+  reported `plugins: all off` — settings view vs
+  effective state inconsistent; default-off view not
+  claimed PASS pending Pax investigation.
+
+- Guardrails (log-only): inbound PII / prompt-injection /
+  secrets detectors with policy CRUD and audit logs/stats
+  in the Security panel (`/api/guardrails/*`). Policies
+  keep their configured warn/mask/block action, but this
+  unit enforces log-only: requests are never mutated or
+  blocked, policy views report `effectiveAction:
+  "log_only"`, and audit rows name the clamp. The tap is
+  opt-in (`guardrailsEnabled`, default off) and matched
+  text is never logged — findings carry detector, span
+  and severity only. Outbound scanning, masking and
+  blocking are deferred.
+  Device PASS 2026-12-23: default off, block policy
+  reported `effectiveAction: "log_only"`, seeded chat
+  still 200 with one clamp-reason log row, matched
+  text absent from logs and the whole data dir, stats
+  counted it, disabling stopped new rows.
+- Synced-catalog modalities/limits (models.dev): the
+  background catalog sync now also ports input modalities
+  (vision/pdf/audio/video) and token limits, not just
+  pricing. `/api/models` capabilities gain pdf/videoInput
+  from the synced catalog (modalities only ever turn a
+  capability on), and context/output fill from synced
+  limits when the catalog row leaves them unset, before
+  the 128k/4k defaults; combos fold the same per-leaf
+  overlay. Cache `models`/`providers` sections are typed
+  (Go shape); a foreign section that cannot parse typed
+  is still preserved verbatim, never clobbered. Doctor
+  reports modality/limit row counts. Keying honesty is
+  unchanged: the Zen lane reads models.dev `opencode`
+  rows, and the Kilo lane keeps Go's keying gap
+  (kc/kilocode never reach models.dev `kilo` rows), so
+  synced modalities/limits do not cover the Kilo lane.
+  Caps/meta views and `/v1/models` do not read the synced
+  snapshot yet.
+
+  Device PASS 2026-12-23: `/api/models` 12 entries,
+  capability fields present, context/output populated,
+  hy4-flash-free vision on. Live synced modalities since
+  device-proven by the cache-schema heal above
+  (modalities 9688, limits 10035, real cache same).
+- Token saver style prompts (unit T1a): the Caveman,
+  Ponytail and ADHD dashboard toggles now actually inject
+  their system prompts (lite/full/ultra, caveman wenyan and
+  Indonesian variants included), in that order, once per
+  request, with per-key/per-model caveman scopes, the
+  auto-clarity bypass for security/destructive/detail
+  requests, optional caveman input-prompt compression
+  (English + Indonesian filler, preserve keywords), and the
+  `X-9Router-Token-Saver: off` per-request opt-out.
+  `POST /api/tokensaver/caveman/test` powers the dashboard
+  preview/test (sample text is never logged). RTK
+  compression is the next unit (T1b); until it lands, its
+  dashboard test/filter endpoints answer an explicit
+  dashboard-gated 501 naming RTK/T1b instead of 404. Caveman wenyan levels now persist
+  instead of silently reverting to full. Device PASS
+  2026-12-23: defaults off, caveman/test compress
+  16→8 tokens (50% saved), RTK 501×2, wenyan persists,
+  caveman/bypass/input-mode chats 200, sample absent
+  from log. (The level-switch-back persistence nit
+  found in that batch is fixed above.)
+
+- Dashboard login + bind revisit (unit 1a-iii): a fresh
+  install gets a loopback-only setup wizard (set a
+  password or explicitly skip); existing installs upgrade
+  with login off and are never locked out. There is no
+  default password. Passwords are Argon2id (OWASP
+  parameters) in a separate `auth.sqlite3`; sessions are
+  opaque, server-side and revocable (logout, password
+  change, require-login toggle and the new local-only
+  `9router-rs auth reset-password` CLI all revoke
+  immediately; there is no remote reset endpoint). Once
+  login is on, the dashboard API requires the session
+  cookie — a client API key never grants dashboard
+  access, and a session never grants `/v1` — with CSRF
+  checks on mutations and per-IP failed-login backoff
+  (the correct password always works). Always-protected
+  routes (shutdown, restart, lockouts, TOTP, database
+  export/import) require a session even with login off,
+  apart from Go's storage-maintenance exception. TOTP,
+  SSO and CLI-token are named 501 gaps. Non-loopback
+  binds are now possible only with requireLogin on, a
+  password set and at least one active client key;
+  otherwise the bind is refused naming each missing
+  piece, with no escape hatch, and doctor/start warn
+  that plain HTTP on a LAN is sniffable (use a tunnel or
+  TLS reverse proxy). Settings report the real
+  `requireApiKey`/`requireLogin`/`hasPassword` state.
+  Device PASS 2026-12-23: bind refuse naming pieces,
+  wizard setup, 401 separations, Argon2id login
+  123/121/120ms, bind allow + plain-HTTP warning,
+  CLI reset kills old password, existing install
+  restored login-off (no lockout).
+
+- Client API key enforcement (unit 1a-ii): once any key is
+  stored, the engine lanes (`GET /v1/models`,
+  `POST /v1/chat/completions`, `POST /v1/messages`,
+  `POST /v1/responses`, `POST /responses`) require it — no
+  loopback exemption — while `/health` stays public and the
+  dashboard is unchanged until login lands (1a-iii). With
+  zero stored keys auth stays off, so existing installs are
+  never locked out, and deleting the last key reopens the
+  lanes; a toggled-off key keeps enforcement on and answers
+  inactive. Keys are accepted via `Authorization: Bearer`
+  or `X-API-Key`, and via `?key=`/`?apiKey=` only on
+  streaming turns (the secret is never logged — request
+  traces carry the path without the query string). A
+  corrupt or unreadable keys database fails closed with a
+  named 503 instead of opening the lanes. Revocation is
+  immediate (database lookup every request, no cache).
+  Repeated failed attempts from one IP back off with
+  429 + `Retry-After` after 10 failures in 60 seconds,
+  while a correct key from that IP always works. Usage is
+  attributed per key: activity events carry the key id and
+  a name snapshot (deleted keys keep a labeled history
+  bucket), the usage-by-key view is real, and
+  `usedCount`/`lastUsedAt` update coalesced (one write per
+  5 seconds per key, never through the credential backup).
+  The two silent state changes warn explicitly: deleting
+  the last key returns a `warning` that auth is now off
+  (plus an audit log line), toggling off the last active
+  key returns a `warning` that `/v1` will 401, and
+  `doctor` mirrors the no-active-key state. The dashboard
+  does not surface these warnings yet (1a-iii). Device
+  PASS 2026-12-23 (Termux): CI run 51312287192, artifact
+  sha256:881e7367… attestation verified on device; health
+  ok, doctor bind loopback ok / keys none; no-keys models
+  200, create 200, no-key 401 on all five lanes, health
+  200, bad key 401, good-key models/chat 200, stream
+  query-key 200, secret absent from responses and log,
+  usage bucket `probe-1aii` active (2 requests);
+  toggle-off-last warning + doctor WARNING (0 active) +
+  401 inactive, toggle-on no warning, rotate old 401 /
+  new 200, delete-last warning (auth off) + models 200
+  with deleted history retained inactive; corrupt-DB leg
+  (backup taken first) health 200 / models 503 / doctor
+  ERROR, restored health/models 200, doctor keys none,
+  final health ok.
+
+- Client API keys, storage + dashboard CRUD (unit 1a-i;
+  enforcement is 1a-ii): keys now live in their own
+  `<data_dir>/keys.sqlite3` (0600, WAL), separate from the
+  activity DB so an activity rollback can never take
+  credentials with it, with a numbered 0600 snapshot before
+  every mutation (retention 3; a failed backup fails the
+  write). Secrets are minted server-side (`sk-` + 256-bit
+  hex), shown exactly once at create/rotate, and stored
+  only as a SHA-256 hash plus masked display — the list
+  always answers `key: ""`, which the dashboard already
+  handles (no reveal button, copy errors honestly instead
+  of copying the mask). Create/list/delete/bulk-delete
+  (per-key partial failure)/toggle/rotate/name+note edit
+  match the dashboard contract; rotate replaces the hash
+  in one statement so the old secret stops resolving on
+  the next lookup (no auth cache). Per-key governance
+  (quota/budget/rate limits/allowlists/plans/expiry) is
+  deliberately not stored yet: writes carrying it, and the
+  policy/models/budget/plans/import/reset-quota routes,
+  answer an explicit 501 named gap instead of silently
+  ignoring values nothing enforces. Caller-supplied
+  secrets/ids are rejected. `doctor` reports
+  `keys: N stored, M active` (counts only). Auth stays off
+  until 1a-ii enforcement lands; creating a key does not
+  yet gate `/v1/*`. Until dashboard login lands, the
+  keys API itself is loopback-only: non-loopback peers,
+  non-loopback `Host` headers (DNS rebinding) and
+  cross-origin browser requests are refused with 403,
+  while local tools (curl) keep working. Backup snapshots
+  coalesce within 60 seconds so a burst of edits cannot
+  rotate away every good backup, and `doctor` reports a
+  corrupt keys database as an explicit error. Device PASS
+  2026-12-23 ~16:55 WIB (Termux, port 20128): stale pid
+  handled, start/health ok, empty list, bad-Host and
+  cross-origin Origin refusals 403, create/rotate shown
+  once, masked list (`key: ""`, `sk-a•••d5a4`), toggle
+  false/true, governance `tokenQuota` create 501,
+  `keys.sqlite3`/shm/wal/`bak.1` all `-rw-------`, doctor
+  `keys: 1 stored, 1 active (enforcement in 1a-ii)`,
+  delete ok, empty list, health ok. UI reveal/copy and
+  attestation/headSha were not in the pasted output and
+  are not claimed.
 
 - Synced-catalog pricing from models.dev: the router now
   syncs list prices in the background (first pass 30s after

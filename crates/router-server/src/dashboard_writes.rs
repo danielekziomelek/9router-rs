@@ -18,10 +18,13 @@
 //! - Combo `id` is the combo name (the read view's id), so a
 //!   client-supplied create id is honored only as the name
 //!   lookup key in the response; creates answer `id: <name>`.
-//! - Auth is off and keys are undecided: password change and
-//!   SSO lockout gating are named gaps — `newPassword` is
-//!   refused, never fake-applied. Secret settings are stored
-//!   but never echoed (the settings view strips them).
+//! - Dashboard auth (1a-iii) is intercepted in `lib.rs`
+//!   before this core runs: `newPassword`/`currentPassword`/
+//!   `requireLogin`/SSO fields never reach the raw map (the
+//!   core strips them defensively), and the password hash
+//!   lives only in `auth.sqlite3`. Secret settings are
+//!   stored but never echoed (the settings view strips
+//!   them).
 //! - There is no semantic cache: cache deletes validate like
 //!   Go and report the empty-cache counts Go reports when no
 //!   cache is configured.
@@ -177,7 +180,7 @@ const PLUGIN_TOGGLES: [(&str, &str, &str); 5] = [
 
 /// `PUT|PATCH /api/settings`: merge the object key-by-key
 /// into the raw map with Go's validation order (protected
-/// keys, sessionTimeout, password refusal, providerThinking,
+/// keys, sessionTimeout, providerThinking,
 /// hooks, numeric keys, blank-secret drop). The response body
 /// is built by the caller through `settings_view` (the same
 /// sanitized shape as GET); here it is a placeholder the
@@ -205,15 +208,12 @@ pub fn settings_write(raw: &Map<String, Value>, body: &str) -> WriteOutcome {
             return error(400, "sessionTimeout must be one of 15m, 1h, 24h, 7d, never");
         }
     }
-    // Auth is off: a password change cannot be honored, and
-    // faking it would lock nobody out while claiming success.
-    if updates.contains_key("newPassword") {
-        return error(
-            400,
-            "password change is not supported while dashboard auth is off",
-        );
-    }
+    // Auth fields are intercepted in lib.rs (1a-iii); strip
+    // defensively so a password or login toggle can never
+    // land in raw config.json through this core.
+    updates.remove("newPassword");
     updates.remove("currentPassword");
+    updates.remove("requireLogin");
     if let Some(thinking) = updates.get_mut("providerThinking") {
         let Some(providers) = thinking.as_object_mut() else {
             return error(400, "providerThinking must be an object");
@@ -321,6 +321,31 @@ pub fn settings_write(raw: &Map<String, Value>, body: &str) -> WriteOutcome {
         }
     }
     let mut next = raw.clone();
+    // A written toggle must not leave its stale flat key in
+    // raw: persist expands nested `plugins` to flat only
+    // when the flat key is absent (C1 canonical-wins), so a
+    // leftover flat `cavemanLevel=wenyan-ultra` shadowed a
+    // later PUT `full` and the restart read wenyan back
+    // (device nit c8aabd9). Drop the flat twin (any case,
+    // the loader folds) for each field actually written;
+    // untouched fields keep their flat value as effective.
+    let drop_flat = |next: &mut Map<String, Value>, key: &str| {
+        next.retain(|existing, _| !existing.eq_ignore_ascii_case(key));
+    };
+    // Same shadowing via a wholesale nested `plugins`
+    // update: fields it carries supersede their flat twins.
+    if let Some(plugins) = updates.get("plugins").and_then(Value::as_object) {
+        for (enabled_key, level_key, plugin) in PLUGIN_TOGGLES {
+            if let Some(entry) = plugins.get(plugin).and_then(Value::as_object) {
+                if entry.contains_key("enabled") {
+                    drop_flat(&mut next, enabled_key);
+                }
+                if entry.contains_key("level") {
+                    drop_flat(&mut next, level_key);
+                }
+            }
+        }
+    }
     // Plugin toggles land in raw `plugins` (the overlay
     // source), not as flat keys the view would shadow.
     for (enabled_key, level_key, plugin) in PLUGIN_TOGGLES {
@@ -329,15 +354,28 @@ pub fn settings_write(raw: &Map<String, Value>, body: &str) -> WriteOutcome {
         if enabled.is_none() && level.is_none() {
             continue;
         }
+        if enabled.as_ref().is_some_and(Value::is_boolean) {
+            drop_flat(&mut next, enabled_key);
+        }
+        if level.as_ref().is_some_and(Value::is_string) {
+            drop_flat(&mut next, level_key);
+        }
         let plugins = raw_object_mut(&mut next, "plugins");
         let entry = raw_object_mut(plugins, plugin);
         if let Some(enabled) = enabled.and_then(|v| v.as_bool()) {
             entry.insert("enabled".to_string(), json!(enabled));
         }
         if let Some(level) = level.and_then(|v| v.as_str().map(str::to_string)) {
+            // Caveman wenyan levels pass through (T1a);
+            // every other plugin keeps lite/full/ultra.
             let level = match level.as_str() {
                 "minimal" | "lite" => "lite",
                 "aggressive" | "ultra" => "ultra",
+                "wenyan-lite" | "wenyan" | "wenyan-full" | "wenyan-ultra"
+                    if plugin == "caveman" =>
+                {
+                    level.as_str()
+                }
                 _ => "full",
             };
             entry.insert("level".to_string(), json!(level));
@@ -2347,6 +2385,17 @@ mod tests {
             toggle.raw.expect("persisted")["plugins"]["rtk"],
             json!({ "enabled": true, "level": "ultra" })
         );
+        // Written fields drop their stale flat twins (else
+        // persist's canonical-wins expansion shadows the new
+        // nested value); untouched fields keep theirs.
+        let stale =
+            raw(r#"{"cavemanEnabled":true,"CavemanLevel":"wenyan-ultra","ponytailLevel":"lite"}"#);
+        let out = settings_write(&stale, r#"{"cavemanLevel":"full"}"#);
+        let next = out.raw.expect("persisted");
+        assert_eq!(next["plugins"]["caveman"]["level"], json!("full"));
+        assert!(next.get("CavemanLevel").is_none());
+        assert_eq!(next["cavemanEnabled"], json!(true));
+        assert_eq!(next["ponytailLevel"], json!("lite"));
     }
 
     #[test]

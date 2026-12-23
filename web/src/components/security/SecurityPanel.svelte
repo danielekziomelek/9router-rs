@@ -13,9 +13,9 @@
 
   const SCOPES = [
     { id: 'global', label: 'Global', hint: 'Applies to every request' },
-    { id: 'provider', label: 'Provider', hint: 'One provider, e.g. openai' },
-    { id: 'model', label: 'Model', hint: 'One model id, e.g. gpt-4o-mini' },
-    { id: 'chain', label: 'Chain', hint: 'One combo / chain' },
+    { id: 'provider', label: 'Provider', hint: 'Stored, not resolved inbound (global + API key only)' },
+    { id: 'model', label: 'Model', hint: 'Stored, not resolved inbound (global + API key only)' },
+    { id: 'chain', label: 'Chain', hint: 'Stored, not resolved inbound (global + API key only)' },
     { id: 'apikey', label: 'API key', hint: 'One client key' }
   ] as const
 
@@ -29,9 +29,9 @@
   const ACTIONS = [
     { id: 'allow', label: 'Allow', hint: 'Detect but never act' },
     { id: 'log_only', label: 'Log only', hint: 'Record the decision (default)' },
-    { id: 'warn', label: 'Warn', hint: 'Record and warn' },
-    { id: 'mask', label: 'Mask', hint: 'Redact matches before dispatch' },
-    { id: 'block', label: 'Block', hint: 'Reject the request with 400' }
+    { id: 'warn', label: 'Warn', hint: 'Stored; effective action is log only' },
+    { id: 'mask', label: 'Mask', hint: 'Stored; effective action is log only (no masking yet)' },
+    { id: 'block', label: 'Block', hint: 'Stored; effective action is log only (no blocking yet)' }
   ] as const
 
   let vault = $state<VaultStatus | null>(null)
@@ -52,9 +52,9 @@
   let totpDisableCode = $state('')
   let isTotpBusy = $state(false)
 
-  // Mirrors settings.guardrailsEnabled. Default true: a policy row is an
-  // explicit decision, so an unwritten setting must not read as "off".
-  let guardrailsEnabled = $state(true)
+  // Mirrors settings.guardrailsEnabled. Default false: the tap is
+  // opt-in (log-only), so an unwritten setting reads as off.
+  let guardrailsEnabled = $state(false)
   let isToggling = $state(false)
 
   let scopeFilter = $state('all')
@@ -107,7 +107,7 @@
         .flatMap((group) => group ?? [])
         .sort((a, b) => scopeRank(a.scope) - scopeRank(b.scope) || a.name.localeCompare(b.name))
       const raw = (settingsRes as Record<string, unknown> | undefined)?.guardrailsEnabled
-      guardrailsEnabled = typeof raw === 'boolean' ? raw : true
+      guardrailsEnabled = raw === true
     } catch (err) {
       error = err instanceof Error ? err.message : String(err)
     } finally {
@@ -125,8 +125,7 @@
     return idx === -1 ? SCOPES.length : idx
   }
 
-  // The kill-switch is the escape hatch for a false positive that is blocking
-  // real traffic. It has to stop enforcement without deleting the policy,
+  // The switch stops the log-only tap without deleting the policy,
   // because deleting the policy also deletes the audit trail that explains why
   // it was turned on in the first place.
   async function toggleGuardrails(next: boolean) {
@@ -135,7 +134,7 @@
     try {
       await api.updateSettings({ guardrailsEnabled: next })
       guardrailsEnabled = next
-      notice = next ? 'Guardrails are enforcing.' : 'Guardrails paused — policies kept.'
+      notice = next ? 'Guardrails logging (log-only).' : 'Guardrails paused — policies kept.'
     } catch (err) {
       error = err instanceof Error ? err.message : String(err)
     } finally {
@@ -527,7 +526,7 @@
       <div class="font-code text-[10px] uppercase tracking-wider text-text-subtle">Guardrails</div>
       <div class="mt-1 text-2xl font-semibold text-text-main">{policies.length}</div>
       <p class="mt-1 text-xs text-text-muted">
-        {guardrailsEnabled ? 'Policies enforcing' : 'Policies paused'}
+        {guardrailsEnabled ? 'Policies logging (log-only)' : 'Policies paused'}
       </p>
     </div>
   </div>
@@ -665,8 +664,8 @@
       </div>
     </Card>
 
-    <!-- Guardrail enforcement -->
-    <Card title="Guardrails" subtitle="Offline detection, no external service" padding="md" elev>
+    <!-- Guardrails (log-only) -->
+    <Card title="Guardrails" subtitle="Offline detection, log-only — never masks or blocks" padding="md" elev>
       {#snippet icon()}
         <ShieldCheck size={16} />
       {/snippet}
@@ -674,7 +673,7 @@
         <Toggle
           checked={guardrailsEnabled}
           disabled={isToggling}
-          label="Enforce guardrails"
+          label="Enable guardrails logging"
           onchange={toggleGuardrails}
         />
       {/snippet}
@@ -682,13 +681,13 @@
       <div class="space-y-3">
         <p class="text-sm text-text-muted">
           {guardrailsEnabled
-            ? 'Policies are scanning prompts and responses on every request.'
-            : 'Policies are kept but not enforced — the escape hatch for a false positive.'}
+            ? 'Policies scan inbound requests and log findings only — requests are never masked or blocked (warn/mask/block are stored, effective action log only).'
+            : 'Policies are kept but not scanning.'}
         </p>
         <p class="text-xs leading-relaxed text-text-subtle">
-          Policies layer from least to most specific (global → provider → model → chain → API key).
-          The most specific matching policy wins; a request with no policy passes through
-          unscanned.
+          Inbound resolution is global → API key only; provider/model/chain policies are
+          stored but not resolved inbound. Audit rows are retained 90 days (max 10,000);
+          matched text is never logged.
         </p>
       </div>
     </Card>
@@ -941,7 +940,7 @@
       <div>
         <h2 class="text-base font-semibold text-text-main">Guardrail policies</h2>
         <p class="mt-0.5 text-sm text-text-muted">
-          One policy per scope — the resolver takes the most specific match.
+          One policy per scope — inbound resolves global + API key; other scopes are stored only.
         </p>
       </div>
       <div class="flex items-center gap-2">
@@ -1019,6 +1018,12 @@
                 </td>
                 <td class="px-4 py-3">
                   <Badge tone={actionTone(cfg.action)} size="sm">{cfg.action}</Badge>
+                  {#if policy.effectiveAction && policy.effectiveAction !== cfg.action}
+                    <div class="mt-0.5 text-xs text-text-subtle">effective: {policy.effectiveAction}</div>
+                  {/if}
+                  {#if policy.scopeNote && policy.scope !== 'global' && policy.scope !== 'apikey'}
+                    <div class="mt-0.5 text-xs text-text-subtle">{policy.scopeNote}</div>
+                  {/if}
                 </td>
                 <td class="hidden px-4 py-3 font-code text-xs text-text-subtle md:table-cell">
                   {formatWhen(policy.createdAt)}

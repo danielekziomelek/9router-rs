@@ -1,12 +1,20 @@
-//! models.dev synced-catalog pricing: parse, cache shape, and
-//! lookup keying.
+//! models.dev synced catalog: pricing, modalities, and token
+//! limits — parse, cache shape, and lookup keying.
 //!
 //! Ported from 9router-go `internal/providers/catalog_sync.go`
-//! and `aliases.go` at pin `82f140b` (the pricing slice only:
-//! modalities and token limits are not ported; a foreign
-//! cache's `models`/`providers` sections are preserved
-//! verbatim as raw JSON across our rewrites, never clobbered
-//! with empty maps). The source is
+//! and `aliases.go` at pin `82f140b`, three-way checked
+//! against decolua/9router `src/lib/modelCatalog/sync.js` +
+//! `open-sse/providers/catalogOverride.js` at pin `44e0aa4`.
+//! Modalities key `"<provider>:<base>"` under every alias
+//! spelling (Go/JS agree gateways disagree, so no bare-model
+//! stacking at write time; a bare key a foreign writer left
+//! still resolves at read time, as in Go). Limits key by raw
+//! provider id -> base id (Go; JS stores only deltas against
+//! its registry tables with a 10% tolerance — not ported,
+//! the Go full-limit shape is the shipped cache contract).
+//! A foreign cache section this port cannot parse typed is
+//! still preserved verbatim as raw JSON across rewrites,
+//! never clobbered with empty maps. The source is
 //! <https://models.dev/api.json> (MIT; Go/JS MIT).
 //!
 //! Keying consequence, stated plainly: pricing seeds
@@ -33,9 +41,12 @@
 //! - Per-row lenient parse: a malformed, negative, or
 //!   missing-input/output price row is dropped and counted in
 //!   [`SyncedPricing::malformed`]; Go fails the whole sync on
-//!   a type error and passes negative rates through. A
-//!   whole-body bad JSON still errors, retaining the old
-//!   snapshot (the server layer owns that decision).
+//!   a type error and passes negative rates through. The same
+//!   leniency covers a malformed `modalities`/`limit` object
+//!   (that aspect drops and counts; the row's other aspects
+//!   still land). A whole-body bad JSON still errors,
+//!   retaining the old snapshot (the server layer owns that
+//!   decision).
 //! - Deterministic order: providers/models are visited in
 //!   document order (first-seen dedupe per provider+base,
 //!   later provider wins a key collision) and reverse-alias
@@ -342,13 +353,44 @@ impl SyncedPrice {
     }
 }
 
-/// The synced price snapshot: `"<provider>:<base>"` (plus
-/// bare-model fallback keys a foreign writer may have left)
-/// -> row, when it synced, and how many rows the parse
-/// dropped as malformed/negative/incomplete.
+/// Synced input modalities for one provider/model (Go
+/// `SyncedModelModalities`): only ever turns a capability
+/// on, never off (Go/JS overlay rule).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[allow(clippy::struct_excessive_bools)] // mirrors Go SyncedModelModalities flags
+pub struct SyncedModalities {
+    pub vision: bool,
+    pub pdf: bool,
+    pub audio_input: bool,
+    pub video_input: bool,
+}
+
+impl SyncedModalities {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Synced token limits for one provider/model (Go
+/// `SyncedModelLimits`); zero means undeclared for that
+/// side and never fills a gap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SyncedLimits {
+    pub context_window: i64,
+    pub max_output: i64,
+}
+
+/// The synced catalog snapshot: prices and modalities keyed
+/// `"<provider>:<base>"` (plus bare-model fallback keys a
+/// foreign writer may have left), limits keyed by raw
+/// provider id -> base id, when it synced, and how many
+/// rows/aspects the parse dropped as malformed.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SyncedPricing {
     pub prices: BTreeMap<String, SyncedPrice>,
+    pub modalities: BTreeMap<String, SyncedModalities>,
+    pub limits: BTreeMap<String, BTreeMap<String, SyncedLimits>>,
     pub synced_at_ms: Option<i64>,
     pub malformed: usize,
 }
@@ -372,27 +414,39 @@ impl SyncedPricing {
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.prices.is_empty()
+        self.prices.is_empty() && self.modalities.is_empty() && self.limits.is_empty()
+    }
+
+    #[must_use]
+    pub fn modality_rows(&self) -> usize {
+        self.modalities.len()
+    }
+
+    #[must_use]
+    pub fn limit_rows(&self) -> usize {
+        self.limits.values().map(BTreeMap::len).sum()
     }
 
     /// Parse a models.dev `api.json` body (Go
-    /// `SyncModelCatalog`'s decode + price extraction):
-    /// provider -> models -> cost, a row only when both
-    /// input and output are present, keyed under every
-    /// [`catalog_provider_keys`] spelling plus the raw
-    /// provider id. Whole-body bad JSON (or a non-object
-    /// top level) is an error; bad rows drop and count.
+    /// `SyncModelCatalog`'s decode + extraction): provider
+    /// -> models -> modalities/limit/cost, each aspect
+    /// independent (a model with no price still contributes
+    /// modalities/limits, as in Go). Prices and modalities
+    /// key under every [`catalog_provider_keys`] spelling
+    /// (prices also the raw provider id); limits key by the
+    /// raw provider id. Whole-body bad JSON (or a non-object
+    /// top level) is an error; bad rows/aspects drop and
+    /// count.
     pub fn parse_models_dev(body: &[u8], synced_at_ms: i64) -> Result<Self, String> {
         // Borrowed raw slices, no whole-body DOM: peak stays
-        // near body + price map instead of ~13x body (see
-        // module docs). Only each small `cost` object is
+        // near body + catalog maps instead of ~13x body (see
+        // module docs). Only each small aspect object is
         // materialized as a `Value`.
         let providers: RawObject = serde_json::from_slice(body)
             .map_err(|error| format!("decode catalog json: {error}"))?;
         let mut out = Self {
-            prices: BTreeMap::new(),
             synced_at_ms: Some(synced_at_ms),
-            malformed: 0,
+            ..Self::default()
         };
         for (prov_id, prov_data) in &providers.0 {
             if prov_data.get().trim() == "null" {
@@ -414,7 +468,8 @@ impl SyncedPricing {
             };
             // Several upstream ids normalize to the same base
             // and must not stack (Go `seen`): first-seen wins,
-            // even when the first carries no price.
+            // even when the first carries no price. Document
+            // order here; Go map order is nondeterministic.
             let mut seen: BTreeSet<String> = BTreeSet::new();
             for (model_id, model_data) in &models.0 {
                 let base = catalog_base_id(model_id);
@@ -428,6 +483,44 @@ impl SyncedPricing {
                     out.malformed += 1;
                     continue;
                 };
+                // Modalities: declared input flags only, and
+                // only a non-empty declaration is stored (Go).
+                if let Some(raw) = model.get("modalities")
+                    && raw.get().trim() != "null"
+                {
+                    match serde_json::from_str::<Value>(raw.get())
+                        .ok()
+                        .and_then(|value| parse_modalities(&value))
+                    {
+                        Some(declared) if !declared.is_empty() => {
+                            for key in catalog_provider_keys(prov_id) {
+                                out.modalities.insert(format!("{key}:{base}"), declared);
+                            }
+                        }
+                        Some(_) => {}
+                        None => out.malformed += 1,
+                    }
+                }
+                // Limits belong to the gateway: raw provider
+                // id -> base, stored when either side is
+                // positive (the other side verbatim, Go).
+                if let Some(raw) = model.get("limit")
+                    && raw.get().trim() != "null"
+                {
+                    match serde_json::from_str::<Value>(raw.get())
+                        .ok()
+                        .and_then(|value| parse_limit(&value))
+                    {
+                        Some(limits) if limits.context_window > 0 || limits.max_output > 0 => {
+                            out.limits
+                                .entry(prov_id.clone())
+                                .or_default()
+                                .insert(base.clone(), limits);
+                        }
+                        Some(_) => {}
+                        None => out.malformed += 1,
+                    }
+                }
                 let Some(cost_raw) = model.get("cost") else {
                     continue;
                 };
@@ -452,6 +545,54 @@ impl SyncedPricing {
             }
         }
         Ok(out)
+    }
+
+    /// Go `GetCatalogModalities`: provider-alias keys x the
+    /// base id only (no candidate spellings), then the bare
+    /// base key a foreign/older writer may have left.
+    #[must_use]
+    pub fn lookup_modalities(&self, provider: &str, model: &str) -> Option<SyncedModalities> {
+        if model.is_empty() || self.modalities.is_empty() {
+            return None;
+        }
+        let base = catalog_base_id(model);
+        for key in catalog_provider_keys(&provider.to_lowercase()) {
+            if let Some(declared) = self.modalities.get(&format!("{key}:{base}")) {
+                return Some(*declared);
+            }
+        }
+        self.modalities.get(&base).copied()
+    }
+
+    /// Go `GetCatalogLimits`: provider-alias keys x model
+    /// candidates, limits filed under the raw provider id.
+    /// `MiniMax` is never lent another gateway's numbers: Go
+    /// scopes unregistered `MiniMax` ids to its own map, and
+    /// this router has no `MiniMax` registry to prove
+    /// registration, so `MiniMax` always reads only its own
+    /// map (strongest/no-lending; classified divergence).
+    #[must_use]
+    pub fn lookup_limits(&self, provider: &str, model: &str) -> Option<SyncedLimits> {
+        if model.is_empty() || self.limits.is_empty() {
+            return None;
+        }
+        let candidates = model_candidates(model);
+        if provider.eq_ignore_ascii_case("minimax") {
+            let by_model = self.limits.get("minimax")?;
+            return candidates
+                .iter()
+                .find_map(|candidate| by_model.get(candidate).copied());
+        }
+        for key in catalog_provider_keys(provider) {
+            if let Some(by_model) = self.limits.get(&key)
+                && let Some(limits) = candidates
+                    .iter()
+                    .find_map(|candidate| by_model.get(candidate).copied())
+            {
+                return Some(limits);
+            }
+        }
+        None
     }
 
     /// Go `GetCatalogPricing`: provider-alias keys x model
@@ -484,25 +625,75 @@ impl SyncedPricing {
 /// synced snapshot plus the persisted `ETag` and last sync
 /// error. Go shape `{syncedAt, models, providers, prices}`;
 /// `etag` is the JS field, `lastError`/`malformed` are
-/// extras foreign loaders ignore. A foreign writer's
-/// `models`/`providers` sections (modalities/limits this
-/// pricing-only port does not read) are carried as raw JSON
-/// and re-emitted verbatim: a pricing-only sync rewrite
-/// must never clobber them with empty maps.
+/// extras foreign loaders ignore, as is `schemaVersion`
+/// (see [`CatalogCache::needs_schema_resync`]). The
+/// `models`/`providers`
+/// sections parse typed into the snapshot; a section whose
+/// shape cannot parse typed is still carried as raw JSON
+/// and re-emitted verbatim, never clobbered with empty
+/// maps. When the snapshot carries typed rows, the typed
+/// Go shape is written (unknown foreign keys inside those
+/// sections drop, as a Go load+rewrite drops them).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CatalogCache {
     pub synced: SyncedPricing,
     pub etag: Option<String>,
+    /// Rust cache schema version (`schemaVersion` extra;
+    /// absent in caches written before modalities/limits
+    /// landed and in foreign Go/JS caches).
+    pub schema_version: Option<u64>,
     pub last_error: String,
     /// Raw JSON of the cache's `models` section, preserved
-    /// verbatim; `None` writes the empty object.
+    /// verbatim when no typed modality rows supersede it;
+    /// `None` writes the empty object.
     pub models: Option<Arc<str>>,
     /// Raw JSON of the cache's `providers` section,
-    /// preserved verbatim; `None` writes the empty object.
+    /// preserved verbatim when no typed limit rows
+    /// supersede it; `None` writes the empty object.
     pub providers: Option<Arc<str>>,
 }
 
+fn section_empty(raw: Option<&str>) -> bool {
+    match raw {
+        None => true,
+        Some(text) => matches!(text.trim(), "" | "{}" | "null"),
+    }
+}
+
 impl CatalogCache {
+    /// Current Rust cache schema: 1 was the pricing-only
+    /// cache (implicit, never written); 2 carries typed
+    /// modalities/limits. Written on every successful sync
+    /// so a healed cache is never re-detected, even if an
+    /// upstream body ever carried pricing only.
+    pub const CURRENT_SCHEMA_VERSION: u64 = 2;
+
+    /// Pre-schema cache detection: price rows present but
+    /// no modality or limit rows and no current schema
+    /// stamp — the shape a pricing-only-era cache has.
+    /// Such a cache must resync unconditionally: sending
+    /// its persisted `ETag` would let a 304 keep
+    /// modalities/limits empty forever (JS
+    /// `syncModelCatalog` gates `if-none-match` on
+    /// `fileVersion === CATALOG_VERSION` for exactly this;
+    /// Go never restores the `ETag`, so it cannot hit it).
+    /// A foreign cache whose sections are populated —
+    /// typed, or raw-preserved in a shape this build does
+    /// not parse typed — is current by content and does
+    /// not trigger (healing must never clobber foreign
+    /// sections); an
+    /// empty/absent cache takes the normal first sync.
+    #[must_use]
+    pub fn needs_schema_resync(&self) -> bool {
+        self.schema_version
+            .is_none_or(|version| version < Self::CURRENT_SCHEMA_VERSION)
+            && self.synced.rows() > 0
+            && self.synced.modality_rows() == 0
+            && self.synced.limit_rows() == 0
+            && section_empty(self.models.as_deref())
+            && section_empty(self.providers.as_deref())
+    }
+
     /// Parse a cache file. `syncedAt` accepts an ISO string
     /// (Go writer) or epoch milliseconds (JS writer) or
     /// absence. Bad rows drop and count; a non-object top
@@ -556,6 +747,17 @@ impl CatalogCache {
                 None
             }
         };
+        let schema_version = match field("schemaVersion") {
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                if let Some(version) = value.as_u64() {
+                    Some(version)
+                } else {
+                    malformed += 1;
+                    None
+                }
+            }
+        };
         let last_error = field("lastError")
             .as_ref()
             .and_then(Value::as_str)
@@ -582,18 +784,23 @@ impl CatalogCache {
                 }
             }
         }
+        let modalities = parse_cache_models(&object, &mut malformed);
+        let limits = parse_cache_providers(&object, &mut malformed);
         // Preserved verbatim, whatever shape a foreign
-        // writer left; this port never reads them.
+        // writer left; typed rows supersede on write.
         let preserved = |key: &str| -> Option<Arc<str>> {
             object.get(key).map(|raw| Arc::from(raw.get().trim()))
         };
         Ok(Self {
             synced: SyncedPricing {
                 prices,
+                modalities,
+                limits,
                 synced_at_ms,
                 malformed,
             },
             etag,
+            schema_version,
             last_error,
             models: preserved("models"),
             providers: preserved("providers"),
@@ -601,10 +808,12 @@ impl CatalogCache {
     }
 
     /// Serialize in the Go cache shape (2-space indent, as
-    /// Go's writer). Preserved `models`/`providers` raw JSON
-    /// is re-emitted verbatim; only a cache that never had
-    /// them writes empty objects. Absent rates are omitted;
-    /// an explicit zero is emitted.
+    /// Go's writer). Typed modality/limit rows write the Go
+    /// section shape; with no typed rows, preserved raw
+    /// JSON is re-emitted verbatim, and only a cache that
+    /// never had the sections writes empty objects. Absent
+    /// rates are omitted; an explicit zero rate or limit
+    /// side is emitted, as recorded Go output does.
     #[must_use]
     pub fn to_cache_json(&self) -> String {
         fn indent(pretty: &str) -> String {
@@ -617,17 +826,42 @@ impl CatalogCache {
                 serde_json::to_string(etag).unwrap_or_else(|_| "\"\"".into())
             ));
         }
+        if let Some(version) = self.schema_version {
+            parts.push(format!("  \"schemaVersion\": {version}"));
+        }
         if let Some(ms) = self.synced.synced_at_ms {
             parts.push(format!("  \"syncedAt\": \"{}\"", format_rfc3339_ms(ms)));
         }
-        parts.push(format!(
-            "  \"models\": {}",
-            self.models.as_deref().unwrap_or("{}")
-        ));
-        parts.push(format!(
-            "  \"providers\": {}",
-            self.providers.as_deref().unwrap_or("{}")
-        ));
+        let models_section = if self.synced.modalities.is_empty() {
+            self.models.as_deref().unwrap_or("{}").to_string()
+        } else {
+            let mut models = Map::new();
+            for (key, declared) in &self.synced.modalities {
+                models.insert(key.clone(), cache_modalities_json(*declared));
+            }
+            indent(
+                &serde_json::to_string_pretty(&Value::Object(models))
+                    .unwrap_or_else(|_| "{}".into()),
+            )
+        };
+        parts.push(format!("  \"models\": {models_section}"));
+        let providers_section = if self.synced.limits.is_empty() {
+            self.providers.as_deref().unwrap_or("{}").to_string()
+        } else {
+            let mut providers = Map::new();
+            for (prov_id, by_model) in &self.synced.limits {
+                let mut rows = Map::new();
+                for (base, limits) in by_model {
+                    rows.insert(base.clone(), cache_limits_json(limits));
+                }
+                providers.insert(prov_id.clone(), Value::Object(rows));
+            }
+            indent(
+                &serde_json::to_string_pretty(&Value::Object(providers))
+                    .unwrap_or_else(|_| "{}".into()),
+            )
+        };
+        parts.push(format!("  \"providers\": {providers_section}"));
         let mut prices = Map::new();
         for (key, row) in &self.synced.prices {
             prices.insert(key.clone(), cache_row_json(row));
@@ -645,6 +879,183 @@ impl CatalogCache {
             parts.push(format!("  \"malformed\": {}", self.synced.malformed));
         }
         format!("{{\n{}\n}}\n", parts.join(",\n"))
+    }
+}
+
+/// Typed `models` cache section (Go shape). A section
+/// that is not an object counts once and stays
+/// raw-preserved by the caller; bad entries drop and
+/// count per entry; any foreign-shaped entry discards
+/// the typed section (no-clobber).
+fn parse_cache_models(
+    object: &RawObject,
+    malformed: &mut usize,
+) -> BTreeMap<String, SyncedModalities> {
+    let mut modalities = BTreeMap::new();
+    match object.get("models") {
+        None => {}
+        Some(raw) if raw.get().trim() == "null" => {}
+        Some(raw) => match serde_json::from_str::<RawObject>(raw.get()) {
+            Ok(rows) => {
+                let mut foreign = false;
+                for (key, row_raw) in &rows.0 {
+                    let parsed = serde_json::from_str::<Value>(row_raw.get())
+                        .map_or(CacheRow::Malformed, |row| parse_cache_modalities(&row));
+                    match parsed {
+                        CacheRow::Typed(parsed) => {
+                            modalities.insert(key.clone(), parsed);
+                        }
+                        // Foreign shape: the whole section
+                        CacheRow::Foreign => foreign = true,
+                        CacheRow::Malformed => *malformed += 1,
+                    }
+                }
+                if foreign {
+                    modalities.clear();
+                }
+            }
+            Err(_) => *malformed += 1,
+        },
+    }
+    modalities
+}
+
+/// Typed `providers` cache section; same rules as
+/// [`parse_cache_models`].
+fn parse_cache_providers(
+    object: &RawObject,
+    malformed: &mut usize,
+) -> BTreeMap<String, BTreeMap<String, SyncedLimits>> {
+    let mut limits: BTreeMap<String, BTreeMap<String, SyncedLimits>> = BTreeMap::new();
+    match object.get("providers") {
+        None => {}
+        Some(raw) if raw.get().trim() == "null" => {}
+        Some(raw) => match serde_json::from_str::<RawObject>(raw.get()) {
+            Ok(providers) => {
+                let mut foreign = false;
+                for (prov_id, by_model_raw) in &providers.0 {
+                    if by_model_raw.get().trim() == "null" {
+                        continue;
+                    }
+                    let Ok(by_model) = serde_json::from_str::<RawObject>(by_model_raw.get()) else {
+                        *malformed += 1;
+                        continue;
+                    };
+                    for (base, row_raw) in &by_model.0 {
+                        let parsed = serde_json::from_str::<Value>(row_raw.get())
+                            .map_or(CacheRow::Malformed, |row| parse_cache_limits(&row));
+                        match parsed {
+                            CacheRow::Typed(parsed) => {
+                                limits
+                                    .entry(prov_id.clone())
+                                    .or_default()
+                                    .insert(base.clone(), parsed);
+                            }
+                            CacheRow::Foreign => foreign = true,
+                            CacheRow::Malformed => *malformed += 1,
+                        }
+                    }
+                }
+                if foreign {
+                    limits.clear();
+                }
+            }
+            Err(_) => *malformed += 1,
+        },
+    }
+    limits
+}
+
+fn cache_modalities_json(declared: SyncedModalities) -> Value {
+    let mut object = Map::new();
+    object.insert("vision".to_string(), Value::from(declared.vision));
+    object.insert("pdf".to_string(), Value::from(declared.pdf));
+    object.insert("audioInput".to_string(), Value::from(declared.audio_input));
+    object.insert("videoInput".to_string(), Value::from(declared.video_input));
+    Value::Object(object)
+}
+
+fn cache_limits_json(limits: &SyncedLimits) -> Value {
+    // Both sides always emitted: recorded Go cache output
+    // carries an explicit zero side despite the struct's
+    // `omitempty` tags (jsontext marshal path).
+    let mut object = Map::new();
+    object.insert(
+        "contextWindow".to_string(),
+        Value::from(limits.context_window),
+    );
+    object.insert("maxOutput".to_string(), Value::from(limits.max_output));
+    Value::Object(object)
+}
+
+/// One cache-section row: typed Go shape, a foreign shape
+/// (the whole section stays raw-preserved, never
+/// clobbered), or malformed to drop+count.
+enum CacheRow<T> {
+    Typed(T),
+    Foreign,
+    Malformed,
+}
+
+/// Cache modality row -> flags. A row with no known flag
+/// key is foreign; a present flag that is not a boolean
+/// is malformed (Go decode fails the whole load). Missing
+/// flags are false; an all-false row is kept, as Go keeps
+/// it.
+fn parse_cache_modalities(row: &Value) -> CacheRow<SyncedModalities> {
+    let Some(row) = row.as_object() else {
+        return CacheRow::Foreign;
+    };
+    if !["vision", "pdf", "audioInput", "videoInput"]
+        .iter()
+        .any(|key| row.contains_key(*key))
+    {
+        return CacheRow::Foreign;
+    }
+    let flag = |key: &str| -> Option<bool> {
+        match row.get(key) {
+            None | Some(Value::Null) => Some(false),
+            Some(value) => value.as_bool(),
+        }
+    };
+    match (|| {
+        Some(SyncedModalities {
+            vision: flag("vision")?,
+            pdf: flag("pdf")?,
+            audio_input: flag("audioInput")?,
+            video_input: flag("videoInput")?,
+        })
+    })() {
+        Some(typed) => CacheRow::Typed(typed),
+        None => CacheRow::Malformed,
+    }
+}
+
+/// Cache limit row -> limits: neither known side key is
+/// foreign; a present side that is not an integer is
+/// malformed. Values are kept verbatim (Go load keeps
+/// zero/negative; only positive sides fill a gap).
+fn parse_cache_limits(row: &Value) -> CacheRow<SyncedLimits> {
+    let Some(row) = row.as_object() else {
+        return CacheRow::Foreign;
+    };
+    if !row.contains_key("contextWindow") && !row.contains_key("maxOutput") {
+        return CacheRow::Foreign;
+    }
+    let side = |key: &str| -> Option<i64> {
+        match row.get(key) {
+            None | Some(Value::Null) => Some(0),
+            Some(value) => value.as_i64(),
+        }
+    };
+    match (|| {
+        Some(SyncedLimits {
+            context_window: side("contextWindow")?,
+            max_output: side("maxOutput")?,
+        })
+    })() {
+        Some(typed) => CacheRow::Typed(typed),
+        None => CacheRow::Malformed,
     }
 }
 
@@ -695,6 +1106,51 @@ fn rate_of(object: &Map<String, Value>, key: &str) -> Result<Option<f64>, ()> {
             _ => Err(()),
         },
     }
+}
+
+/// models.dev `modalities` object -> declared flags, or
+/// `None` to drop+count that aspect: non-object, `input`
+/// present but not an array, or a non-string entry (Go
+/// fails the whole sync on the type error). Unknown input
+/// names are ignored exactly as Go/JS ignore them; output
+/// modalities are not read (Go/JS sync reads input only).
+fn parse_modalities(value: &Value) -> Option<SyncedModalities> {
+    let object = value.as_object()?;
+    let mut declared = SyncedModalities::default();
+    match object.get("input") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(inputs)) => {
+            for input in inputs {
+                match input.as_str()? {
+                    "image" => declared.vision = true,
+                    "pdf" => declared.pdf = true,
+                    "audio" => declared.audio_input = true,
+                    "video" => declared.video_input = true,
+                    _ => {}
+                }
+            }
+        }
+        Some(_) => return None,
+    }
+    Some(declared)
+}
+
+/// models.dev `limit` object -> limits, or `None` to
+/// drop+count that aspect: non-object, or a present
+/// context/output that is not an integer (Go `int` decode
+/// fails the whole sync). Absent/null sides are zero.
+fn parse_limit(value: &Value) -> Option<SyncedLimits> {
+    let object = value.as_object()?;
+    let side = |key: &str| -> Option<i64> {
+        match object.get(key) {
+            None | Some(Value::Null) => Some(0),
+            Some(value) => value.as_i64(),
+        }
+    };
+    Some(SyncedLimits {
+        context_window: side("context")?,
+        max_output: side("output")?,
+    })
 }
 
 /// models.dev cost object -> row, or `None` to drop+count:
@@ -1204,6 +1660,230 @@ mod tests {
         for provider in ["kilo", "kilo-gateway", "kgw"] {
             assert!(parsed.lookup(provider, "kilo-x").is_some(), "{provider}");
         }
+    }
+
+    #[test]
+    fn modalities_limits_parse_and_lookup() {
+        let parsed = synced(
+            r#"{
+              "anthropic": {"models": {
+                "claude-x": {"modalities": {"input": ["text", "image", "pdf"]},
+                             "limit": {"context": 200000, "output": 8192},
+                             "cost": {"input": 3, "output": 15}},
+                "text-x": {"modalities": {"input": ["text"]},
+                           "limit": {"context": 0, "output": 0}}
+              }},
+              "kilo": {"models": {
+                "kilo-x": {"modalities": {"input": ["audio", "video"]},
+                           "limit": {"context": 262144, "output": 32768}}
+              }},
+              "opencode": {"models": {
+                "vendor/zen-x:free": {"modalities": {"input": ["image"]},
+                                      "limit": {"context": 128000}}
+              }}
+            }"#,
+        );
+        assert_eq!(parsed.malformed, 0);
+        for provider in ["anthropic", "claude", "cc", "ant"] {
+            let m = parsed
+                .lookup_modalities(provider, "claude-x")
+                .expect(provider);
+            assert!(m.vision && m.pdf && !m.audio_input && !m.video_input);
+            let l = parsed
+                .lookup_limits(provider, "vendor/claude-x:free")
+                .expect(provider);
+            assert_eq!((l.context_window, l.max_output), (200_000, 8_192));
+        }
+        // Text-only declaration stores nothing (Go).
+        assert!(parsed.lookup_modalities("anthropic", "text-x").is_none());
+        assert!(parsed.lookup_limits("anthropic", "text-x").is_none());
+        // Kilo keying gap is exact for modalities/limits too:
+        // kc/kilocode never reach models.dev kilo rows.
+        for provider in ["kilocode", "kc"] {
+            assert!(
+                parsed.lookup_modalities(provider, "kilo-x").is_none(),
+                "{provider}"
+            );
+            assert!(
+                parsed.lookup_limits(provider, "kilo-x").is_none(),
+                "{provider}"
+            );
+        }
+        for provider in ["kilo", "kilo-gateway", "kgw"] {
+            let m = parsed
+                .lookup_modalities(provider, "kilo-x")
+                .expect(provider);
+            assert!(m.audio_input && m.video_input);
+            assert_eq!(
+                parsed
+                    .lookup_limits(provider, "kilo-x")
+                    .expect(provider)
+                    .context_window,
+                262_144
+            );
+        }
+        // Zen lane via opencode canonicalization; direct zen misses.
+        assert!(parsed.lookup_modalities("oc", "zen-x").expect("oc").vision);
+        assert_eq!(
+            parsed
+                .lookup_limits("opencode", "zen-x")
+                .expect("oc")
+                .max_output,
+            0
+        );
+        assert!(parsed.lookup_modalities("zen", "zen-x").is_none());
+        assert!(parsed.lookup_limits("zen", "zen-x").is_none());
+    }
+
+    #[test]
+    fn modalities_limits_malformed_aspects_drop_and_count() {
+        let parsed = synced(
+            r#"{"p": {"models": {
+              "bad-mod": {"modalities": {"input": "image"},
+                          "limit": {"context": 1000, "output": 10},
+                          "cost": {"input": 1, "output": 2}},
+              "bad-limit": {"modalities": {"input": ["image"]},
+                            "limit": {"context": 1.5, "output": 10}},
+              "neg-ctx": {"limit": {"context": -5, "output": 1024}}
+            }}}"#,
+        );
+        // Each bad aspect drops alone; the rest still lands.
+        assert!(parsed.lookup_modalities("p", "bad-mod").is_none());
+        assert_eq!(
+            parsed
+                .lookup_limits("p", "bad-mod")
+                .expect("limit")
+                .context_window,
+            1000
+        );
+        assert!(parsed.lookup("p", "bad-mod").is_some());
+        assert!(
+            parsed
+                .lookup_modalities("p", "bad-limit")
+                .expect("mod")
+                .vision
+        );
+        assert!(parsed.lookup_limits("p", "bad-limit").is_none());
+        // Go stores a negative side verbatim when the other
+        // side is positive; only positive sides fill gaps.
+        let neg = parsed.lookup_limits("p", "neg-ctx").expect("neg");
+        assert_eq!((neg.context_window, neg.max_output), (-5, 1024));
+        assert_eq!(parsed.malformed, 2);
+    }
+
+    #[test]
+    fn minimax_limits_never_lent() {
+        let parsed = synced(
+            r#"{"zai": {"models": {"glm-5": {"limit": {"context": 9999, "output": 999}}}},
+                "minimax": {"models": {"own-x": {"limit": {"context": 1000, "output": 100}}}}}"#,
+        );
+        assert!(parsed.lookup_limits("minimax", "glm-5").is_none());
+        assert_eq!(
+            parsed
+                .lookup_limits("minimax", "own-x")
+                .expect("own")
+                .context_window,
+            1000
+        );
+        assert_eq!(
+            parsed
+                .lookup_limits("glm", "glm-5")
+                .expect("glm")
+                .context_window,
+            9999
+        );
+    }
+
+    #[test]
+    fn cache_typed_sections_round_trip() {
+        let cache = CatalogCache {
+            synced: synced(
+                r#"{"anthropic": {"models": {"claude-x": {
+                    "modalities": {"input": ["image"]},
+                    "limit": {"context": 200000, "output": 8192},
+                    "cost": {"input": 3, "output": 15}}}}}"#,
+            ),
+            ..CatalogCache::default()
+        };
+        let text = cache.to_cache_json();
+        assert!(text.contains("\"vision\": true"), "{text}");
+        assert!(text.contains("\"contextWindow\": 200000"), "{text}");
+        let back = CatalogCache::parse_cache(text.as_bytes()).expect("round trip");
+        assert_eq!(back.synced.modalities, cache.synced.modalities);
+        assert_eq!(back.synced.limits, cache.synced.limits);
+        assert_eq!(back.synced.malformed, 0);
+        // Bare modality key + all-false row from a foreign
+        // writer still resolve (Go load keeps both).
+        let foreign = CatalogCache::parse_cache(
+            br#"{"models":{"bare-x":{"vision":false,"pdf":false,"audioInput":true,"videoInput":false}},
+                 "providers":{"kilo":{"kilo-x":{"contextWindow":262144}}},"prices":{}}"#,
+        )
+        .expect("foreign typed");
+        assert!(
+            foreign
+                .synced
+                .lookup_modalities("any", "bare-x")
+                .expect("bare")
+                .audio_input
+        );
+        assert_eq!(
+            foreign
+                .synced
+                .lookup_limits("kilo", "kilo-x")
+                .expect("kilo")
+                .max_output,
+            0
+        );
+    }
+
+    #[test]
+    fn schema_resync_detection_matrix() {
+        // Pre-schema pricing-only cache: prices, empty
+        // sections, persisted ETag, no stamp.
+        let pre = CatalogCache::parse_cache(
+            br#"{"etag":"\"v1\"","syncedAt":"2026-01-01T00:00:00Z","models":{},"providers":{},
+                 "prices":{"opencode:x":{"input":1,"output":2}}}"#,
+        )
+        .expect("pre-schema");
+        assert!(pre.needs_schema_resync());
+        assert_eq!(pre.schema_version, None);
+        // Healed stamp round-trips and clears detection
+        // even with pricing-only content.
+        let healed = CatalogCache {
+            schema_version: Some(CatalogCache::CURRENT_SCHEMA_VERSION),
+            ..pre.clone()
+        };
+        let back = CatalogCache::parse_cache(healed.to_cache_json().as_bytes()).expect("healed");
+        assert_eq!(
+            back.schema_version,
+            Some(CatalogCache::CURRENT_SCHEMA_VERSION)
+        );
+        assert!(!back.needs_schema_resync());
+        // Populated foreign sections are current by content.
+        let foreign = CatalogCache::parse_cache(
+            br#"{"models":{"bare-x":{"vision":true}},"providers":{},
+                 "prices":{"opencode:x":{"input":1,"output":2}}}"#,
+        )
+        .expect("foreign");
+        assert!(!foreign.needs_schema_resync());
+        // Raw-preserved foreign sections exempt too.
+        let raw_foreign = CatalogCache::parse_cache(
+            br#"{"models":{"x":{"limit":{"context":128000}}},"providers":{"p":{"name":"P"}},
+                 "prices":{"opencode:x":{"input":1,"output":2}}}"#,
+        )
+        .expect("raw foreign");
+        assert!(!raw_foreign.needs_schema_resync());
+        // Empty cache takes the normal first sync.
+        assert!(!CatalogCache::default().needs_schema_resync());
+        // Bad stamp counts malformed and still detects.
+        let bad = CatalogCache::parse_cache(
+            br#"{"schemaVersion":"two","models":{},"providers":{},
+                 "prices":{"opencode:x":{"input":1,"output":2}}}"#,
+        )
+        .expect("bad stamp");
+        assert_eq!(bad.schema_version, None);
+        assert_eq!(bad.synced.malformed, 1);
+        assert!(bad.needs_schema_resync());
     }
 
     #[test]

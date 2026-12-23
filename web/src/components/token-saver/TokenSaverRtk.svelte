@@ -21,7 +21,7 @@
   }
 
   // State
-  let rtkEnabled = $state(true)
+  let rtkEnabled = $state(false)
   let rtkMode = $state<'simple' | 'advance'>('simple')
   let rtkIntensity = $state<'minimal' | 'standard' | 'aggressive'>('standard')
   let rtkMaxLines = $state(100)
@@ -222,7 +222,7 @@ f6e5d4c3b2a1   redis:7-alpine "docker-entrypoint.s…"   2 hours ago     Up 2 ho
     try {
       const data = await api.getSettings()
       if (data) {
-        rtkEnabled = data.rtkEnabled !== false
+        rtkEnabled = data.rtkEnabled === true
         if (data.rtkMode === 'simple' || data.rtkMode === 'advance') rtkMode = data.rtkMode
         if (data.rtkIntensity === 'minimal' || data.rtkIntensity === 'standard' || data.rtkIntensity === 'aggressive') rtkIntensity = data.rtkIntensity
         if (typeof data.rtkMaxLines === 'number' && data.rtkMaxLines > 0) rtkMaxLines = data.rtkMaxLines
