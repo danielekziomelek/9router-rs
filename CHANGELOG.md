@@ -15,6 +15,9 @@
   Fixture round-trips every caveman level
   PUT → persist → reload with `cavemanInputMode`
   flipping alongside.
+  Device PASS 2026-12-23: `wenyan-ultra`, `full` and
+  `lite` each survived restart exactly (level nit
+  closed).
 - Catalog cache-schema resync: installs whose
   models.dev cache predates modalities/limits (pricing
   rows only, empty `models`/`providers`) now heal on
@@ -45,6 +48,11 @@
   text is never logged — findings carry detector, span
   and severity only. Outbound scanning, masking and
   blocking are deferred.
+  Device PASS 2026-12-23: default off, block policy
+  reported `effectiveAction: "log_only"`, seeded chat
+  still 200 with one clamp-reason log row, matched
+  text absent from logs and the whole data dir, stats
+  counted it, disabling stopped new rows.
 - Synced-catalog modalities/limits (models.dev): the
   background catalog sync now also ports input modalities
   (vision/pdf/audio/video) and token limits, not just
