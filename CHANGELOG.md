@@ -23,6 +23,12 @@
   Caps/meta views and `/v1/models` do not read the synced
   snapshot yet.
 
+  Device PASS 2026-12-23: `/api/models` 12 entries,
+  capability fields present, context/output populated,
+  hy4-flash-free vision on. Real cache predated the unit
+  (modalities 0 limits 0, fresh) — live synced
+  modalities populate on next sync, not yet claimed.
+
 - Dashboard login + bind revisit (unit 1a-iii): a fresh
   install gets a loopback-only setup wizard (set a
   password or explicitly skip); existing installs upgrade
@@ -49,6 +55,11 @@
   that plain HTTP on a LAN is sniffable (use a tunnel or
   TLS reverse proxy). Settings report the real
   `requireApiKey`/`requireLogin`/`hasPassword` state.
+  Device PASS 2026-12-23: bind refuse naming pieces,
+  wizard setup, 401 separations, Argon2id login
+  123/121/120ms, bind allow + plain-HTTP warning,
+  CLI reset kills old password, existing install
+  restored login-off (no lockout).
 
 - Client API key enforcement (unit 1a-ii): once any key is
   stored, the engine lanes (`GET /v1/models`,
