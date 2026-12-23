@@ -28,6 +28,11 @@
   warning). Loopback only until keys/auth land.
 
 
+- Responses stream terminal usage now carries the token details
+  upstream reported: cached and reasoning tokens, cache-write
+  counts (folded into the context total when the provider excluded
+  them), and the 5m/1h cache split, in 9router-go's exact shape.
+
 - Responses requests with a roleless message item are now refused
   locally with the exact `input[i].role` parameter named, instead
   of forwarding an empty role upstream; typeless items without
