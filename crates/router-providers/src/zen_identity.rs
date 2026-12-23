@@ -517,7 +517,16 @@ impl ZenIdentityStore {
             return;
         }
         let _ = std::fs::create_dir_all(&self.dir);
-        let _ = std::fs::write(self.identity_file(), identity.to_file_json());
+        if std::fs::write(self.identity_file(), identity.to_file_json()).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(
+                    self.identity_file(),
+                    std::fs::Permissions::from_mode(0o600),
+                );
+            }
+        }
     }
 
     fn read_identity_file(&self) -> Option<ZenIdentity> {
@@ -729,8 +738,12 @@ impl ZenIdentityStore {
         if !parent.is_empty() {
             headers.insert("x-opencode-parent-session-id".to_string(), parent.clone());
         }
+        // Upstream opencode @0c3831e model-request.ts:538-551:
+        // affinity (root/parent session) rides x-session-affinity,
+        // X-Session-Id and x-opencode-session; stable per conversation.
         let affinity = if parent.is_empty() { session } else { parent };
-        headers.insert("x-session-affinity".to_string(), affinity);
+        headers.insert("x-session-affinity".to_string(), affinity.clone());
+        headers.insert("x-session-id".to_string(), affinity);
         headers
             .entry("b3".to_string())
             .or_insert_with(|| format!("{trace_id}-{span_id}-1-{parent_span_id}"));
@@ -802,7 +815,9 @@ impl ZenIdentityStore {
             "x-session-affinity".to_string(),
             vec![identity.parent.clone()],
         );
-        out.insert("x-session-id".to_string(), vec![identity.session.clone()]);
+        // X-Session-Id carries affinity (parent), not the rotated
+        // session id (model-request.ts:548).
+        out.insert("x-session-id".to_string(), vec![identity.parent.clone()]);
         out.insert("x-opencode-project".to_string(), vec![identity.project]);
         out.insert("user-agent".to_string(), vec![ua]);
         out.insert(

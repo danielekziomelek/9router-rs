@@ -74,7 +74,7 @@ pub fn descriptors() -> Vec<ProviderDescriptor> {
         ProviderDescriptor {
             id: ProviderId::KiloFree,
             name: ProviderId::KiloFree.display_name(),
-            base_url: "https://api.kilo.ai/api/gateway",
+            base_url: "https://ai-gateway.kilo.ai/api/v1",
             requires_api_key: false,
         },
     ]

@@ -18,7 +18,7 @@ use serde_json::{Map, Value, json};
 /// Fetcher pair for the OpenCode free lane (registry entry).
 pub const OPENCODE_FETCHER_URL: &str = "https://opencode.ai/zen/v1/models";
 /// Fetcher pair for the Kilo free lane (registry entry).
-pub const KILO_FETCHER_URL: &str = "https://api.kilo.ai/api/gateway/models";
+pub const KILO_FETCHER_URL: &str = "https://ai-gateway.kilo.ai/api/v1/models";
 
 // ---------- settings ----------
 

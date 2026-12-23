@@ -32,14 +32,14 @@ pub mod failover;
 pub mod health;
 pub mod web_ui;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use actix_web::http::StatusCode;
 use actix_web::http::header::{self, HeaderMap};
 use actix_web::{App, HttpRequest, HttpResponse, HttpServer, Responder, web};
 use router_core::Config;
 use router_providers::kilo::{
-    KILO_CATALOG_URL, KILO_CHAT_URL, KiloConfig, KiloPacer, kilo_classify_catalog,
+    KILO_CATALOG_URL, KILO_CHAT_URL, KiloConfig, KiloIdentity, KiloPacer, kilo_classify_catalog,
 };
 use router_providers::zen_catalog::{
     MODELS_DEV_URL, ModelDef, ZEN_INFERENCE_URL, ZEN_MODELS_URL, zen_seed_models,
@@ -135,6 +135,9 @@ impl actix_web::FromRequest for CallerHeaders {
 struct AppState {
     store: tokio::sync::Mutex<ZenIdentityStore>,
     catalog: Mutex<Option<Vec<ModelDef>>>,
+    /// Last successful catalog fetch (ms); 5-minute TTL mirrors
+    /// upstream catalog cache (catalog-identity.ts loadLabs).
+    catalog_fetched_ms: AtomicI64,
     catalog_ready: AtomicBool,
     catalog_refreshing: AtomicBool,
     kilo_config: KiloConfig,
@@ -194,6 +197,7 @@ fn build_state(config: &Config) -> std::sync::Arc<AppState> {
     std::sync::Arc::new(AppState {
         store: tokio::sync::Mutex::new(ZenIdentityStore::new(config.data_dir.clone())),
         catalog: Mutex::new(None),
+        catalog_fetched_ms: AtomicI64::new(0),
         kilo_pacer: tokio::sync::Mutex::new(KiloPacer::new(kilo_config.pace_ms)),
         kilo_config,
         stored: Mutex::new(config.stored.clone()),
@@ -1794,6 +1798,9 @@ async fn refresh_lanes(
         state
             .catalog_ready
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        state
+            .catalog_fetched_ms
+            .store(now_ms(), std::sync::atomic::Ordering::SeqCst);
         if revived > 0 {
             let _ = persist_raw(state, &raw);
         }
@@ -2724,21 +2731,52 @@ async fn api_model_breakers(State(state): State) -> Json<Value> {
     ))
 }
 
+/// Catalog TTL: upstream caches its catalog index 5 minutes
+/// (opencode catalog-identity.ts); stale catalog is served when a
+/// refresh fails, seed only before any successful fetch.
+const CATALOG_TTL_MS: i64 = 5 * 60_000;
+
 async fn fetch_catalog(state: &AppState) -> Vec<ModelDef> {
-    if let Ok(cached) = state.catalog.lock()
-        && let Some(models) = cached.clone()
+    let cached_models = state.catalog.lock().ok().and_then(|cached| cached.clone());
+    if let Some(models) = &cached_models
+        && now_ms() - state.catalog_fetched_ms.load(Ordering::Relaxed) < CATALOG_TTL_MS
     {
-        return models;
+        return models.clone();
     }
-    state.catalog_refreshing.store(true, Ordering::Relaxed);
+    if state.catalog_refreshing.swap(true, Ordering::SeqCst) {
+        // Refresh already in flight: serve cached_models/seed, never wedge.
+        return cached_models.unwrap_or_else(zen_seed_models);
+    }
     let fetched = fetch_catalog_live(state).await;
-    let mut models = fetched.unwrap_or_else(zen_seed_models);
-    if let Some(kilo) = fetch_kilo_catalog_live(state).await {
-        models.extend(kilo);
-    }
+    let kilo = fetch_kilo_catalog_live(state).await;
+    let models = match (fetched, kilo, cached_models) {
+        (Some(mut zen), kilo, _) => {
+            if let Some(kilo) = kilo {
+                zen.extend(kilo);
+            }
+            zen
+        }
+        (None, Some(kilo), Some(cached_models)) => {
+            let mut models: Vec<ModelDef> = cached_models
+                .into_iter()
+                .filter(|m| m.source != "kilo")
+                .collect();
+            models.extend(kilo);
+            models
+        }
+        (None, None, Some(cached_models)) => cached_models,
+        (None, kilo, None) => {
+            let mut models = zen_seed_models();
+            if let Some(kilo) = kilo {
+                models.extend(kilo);
+            }
+            models
+        }
+    };
     if let Ok(mut cached) = state.catalog.lock() {
         *cached = Some(models.clone());
     }
+    state.catalog_fetched_ms.store(now_ms(), Ordering::Relaxed);
     state.catalog_ready.store(true, Ordering::Relaxed);
     state.catalog_refreshing.store(false, Ordering::Relaxed);
     models
@@ -2813,7 +2851,7 @@ async fn fetch_kilo_catalog_live_inner(state: &AppState) -> Option<Vec<ModelDef>
     let listing = client
         .get(KILO_CATALOG_URL)
         .timeout(std::time::Duration::from_secs(15))
-        .headers(to_header_map(&state.kilo_config.headers()))
+        .headers(to_header_map(&state.kilo_config.catalog_headers()))
         .send()
         .await
         .ok()?;
@@ -3552,7 +3590,19 @@ async fn send_once(
     parsed: router_translator::value::Value,
 ) -> Result<UpstreamReply, ForwardError> {
     if model.source == "kilo" {
-        return kilo_chat(state, model, parsed.clone()).await;
+        // Stable per-conversation task id: caller's session header
+        // when present, else the persisted Kilo identity task.
+        let task_id = ["x-session-id", "x-opencode-session", "x-kilocode-taskid"]
+            .iter()
+            .find_map(|name| {
+                caller_headers
+                    .get(*name)
+                    .and_then(|v| v.to_str().ok())
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        return kilo_chat(state, model, parsed.clone(), &task_id).await;
     }
 
     let caller: BTreeMap<String, Vec<String>> = caller_headers
@@ -3670,6 +3720,7 @@ async fn kilo_chat(
     state: &std::sync::Arc<AppState>,
     model: &ModelDef,
     parsed: router_translator::value::Value,
+    caller_task_id: &str,
 ) -> Result<UpstreamReply, ForwardError> {
     {
         let mut pacer = state.kilo_pacer.lock().await;
@@ -3688,7 +3739,15 @@ async fn kilo_chat(
     );
     clamp_max_tokens(&mut body, model.max_tokens, model.reasoning);
     let payload = router_translator::ordered::ordered_marshal(&body);
-    let mut headers = state.kilo_config.headers();
+    let identity = KiloIdentity::load_or_create(&state.data_dir);
+    let task_id = if caller_task_id.is_empty() {
+        identity.task_id.as_str()
+    } else {
+        caller_task_id
+    };
+    let mut headers = state
+        .kilo_config
+        .headers_with_identity(task_id, &identity.machine_id);
     headers.insert("content-type".to_string(), "application/json".to_string());
     headers.insert("accept".to_string(), "*/*".to_string());
     // Operator header overrides apply to the Kilo lane only.

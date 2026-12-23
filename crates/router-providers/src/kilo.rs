@@ -16,10 +16,13 @@ use router_translator::value::{Value, js_number, js_opt_prop, js_prop, js_truthy
 
 use crate::zen_catalog::{ModelDef, make_model_def, member, num_value};
 
-/// Kilo gateway chat endpoint.
-pub const KILO_CHAT_URL: &str = "https://api.kilo.ai/api/gateway/chat/completions";
-/// Kilo gateway model listing.
-pub const KILO_CATALOG_URL: &str = "https://api.kilo.ai/api/gateway/models";
+/// Kilo gateway chat endpoint. Upstream kilocode @`c1579ec`
+/// `packages/kilo-gateway/src/api/constants.ts:19,37` defaults to
+/// `https://ai-gateway.kilo.ai/api/v1`; the bansos-era
+/// `api.kilo.ai/api/gateway/*` surface is legacy/undocumented.
+pub const KILO_CHAT_URL: &str = "https://ai-gateway.kilo.ai/api/v1/chat/completions";
+/// Kilo gateway model listing (`{base}/models`, models.ts:241).
+pub const KILO_CATALOG_URL: &str = "https://ai-gateway.kilo.ai/api/v1/models";
 
 fn includes_str(value: &Value, want: &str) -> Result<bool, String> {
     match value {
@@ -29,13 +32,23 @@ fn includes_str(value: &Value, want: &str) -> Result<bool, String> {
     }
 }
 
-/// Is this Kilo listing entry free? Zero prompt+completion pricing, or
-/// (when pricing is absent/unparseable) the `:free` id suffix.
+/// Is this Kilo listing entry free? Upstream kilocode @`c1579ec`
+/// anonymous selection is `isFree === true` or `kilo-auto/free`
+/// (`packages/opencode/src/provider/provider.ts:1200,2411`); an
+/// explicit `isFree` boolean decides. Absent that, the bansos
+/// fallback stands: zero prompt+completion pricing, or (pricing
+/// absent/unparseable) the `:free` id suffix.
 ///
 /// # Errors
 /// The recorded `TypeError`s when `model` is nullish or its `id` is
 /// not a string on the suffix path.
 pub fn kilo_is_free(model: &Value) -> Result<bool, String> {
+    if let Some(Value::Bool(is_free)) = model.get("isFree") {
+        return Ok(*is_free || j_string(model, "id") == "kilo-auto/free");
+    }
+    if j_string(model, "id") == "kilo-auto/free" {
+        return Ok(true);
+    }
     let pricing = js_prop(model, "pricing")?;
     let prompt = js_number(&js_opt_prop(&pricing, "prompt"));
     let completion = js_number(&js_opt_prop(&pricing, "completion"));
@@ -276,25 +289,158 @@ impl KiloConfig {
         )
     }
 
-    /// Request headers: signed-out sends `Bearer anonymous` (the
-    /// gateway then rate-limits free models per IP).
+    /// Chat headers, upstream kilocode @`c1579ec` shape: signed-out
+    /// chat sends `Bearer anonymous` (constants.ts:89, loader.ts:21;
+    /// gateway rate-limits free models per IP), editor/mode/referer/
+    /// title from headers.ts:45-92 + request.ts:260. No version is
+    /// invented: editor is plain `Kilo CLI`.
     #[must_use]
     pub fn headers(&self) -> BTreeMap<String, String> {
+        self.headers_with_identity("", "")
+    }
+
+    /// Chat headers plus stable task/machine identity
+    /// (`X-KILOCODE-TASKID` = session id, request.ts:263;
+    /// `X-KILOCODE-MACHINEID` persisted UUID, identity.ts:32).
+    /// Task id is stable per conversation and never rotated on 429:
+    /// the anonymous limit is per IP, rotation cannot help.
+    #[must_use]
+    pub fn headers_with_identity(
+        &self,
+        task_id: &str,
+        machine_id: &str,
+    ) -> BTreeMap<String, String> {
         let key = if self.api_key.is_empty() {
             "anonymous"
         } else {
             &self.api_key
         };
-        BTreeMap::from([
+        let mut headers = BTreeMap::from([
             ("authorization".to_string(), format!("Bearer {key}")),
-            ("user-agent".to_string(), "bansos-router".to_string()),
-        ])
+            (
+                "user-agent".to_string(),
+                "opencode-kilo-provider".to_string(),
+            ),
+            ("x-kilocode-editorname".to_string(), "Kilo CLI".to_string()),
+            ("x-kilocode-mode".to_string(), "code".to_string()),
+            (
+                "http-referer".to_string(),
+                "https://kilocode.ai".to_string(),
+            ),
+            ("x-title".to_string(), "Kilo Code".to_string()),
+        ]);
+        if !task_id.is_empty() {
+            headers.insert("x-kilocode-taskid".to_string(), task_id.to_string());
+        }
+        if !machine_id.is_empty() {
+            headers.insert("x-kilocode-machineid".to_string(), machine_id.to_string());
+        }
+        headers
+    }
+
+    /// Catalog headers: upstream omits Authorization when no token
+    /// (models.ts:248); a real key is sent when configured.
+    #[must_use]
+    pub fn catalog_headers(&self) -> BTreeMap<String, String> {
+        let mut headers = self.headers();
+        if self.api_key.is_empty() {
+            headers.remove("authorization");
+        }
+        headers
     }
 }
 
-/// Free-model pacing state: starts of `:free`/`/free` models are
-/// queued `pace_ms` apart (shared per-minute cap upstream). Paid and
-/// non-free ids are not paced. The caller holds the pacer across the
+/// Stable Kilo task/machine identity, persisted once in the data
+/// dir (`kilo-identity.json`, 0600) and reused across restarts.
+/// Never rotated: anonymous free quota is per IP.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KiloIdentity {
+    pub task_id: String,
+    pub machine_id: String,
+}
+
+fn kilo_uuid() -> String {
+    let mut bytes = [0u8; 16];
+    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read as _;
+        let _ = file.read_exact(&mut bytes);
+    }
+    if bytes.iter().all(|b| *b == 0) {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0u128, |d| d.as_nanos())
+            ^ u128::from(std::process::id());
+        let seed_bytes = seed.to_le_bytes();
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = seed_bytes[i % 16] ^ u8::try_from(i).unwrap_or(0).wrapping_mul(0x9e);
+        }
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
+    )
+}
+
+impl KiloIdentity {
+    /// Load the persisted identity from `dir`, minting and saving
+    /// (0600 on unix) on first use. Corrupt/missing file re-mints.
+    #[must_use]
+    pub fn load_or_create(dir: &std::path::Path) -> KiloIdentity {
+        let file = dir.join("kilo-identity.json");
+        if let Ok(text) = std::fs::read_to_string(&file)
+            && let Ok(value) = Value::parse(&text)
+        {
+            let task_id = j_string(&value, "taskId").to_string();
+            let machine_id = j_string(&value, "machineId").to_string();
+            if !task_id.is_empty() && !machine_id.is_empty() {
+                return KiloIdentity {
+                    task_id,
+                    machine_id,
+                };
+            }
+        }
+        let identity = KiloIdentity {
+            task_id: kilo_uuid(),
+            machine_id: kilo_uuid(),
+        };
+        let _ = std::fs::create_dir_all(dir);
+        let body = format!(
+            "{{\"taskId\":\"{}\",\"machineId\":\"{}\"}}\n",
+            identity.task_id, identity.machine_id
+        );
+        if std::fs::write(&file, body).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+        identity
+    }
+}
+
+/// Free-model pacing state: starts of free (non-paid) models are
+/// queued `pace_ms` apart — one shared per-IP allowance upstream
+/// (usage-and-billing.md:82), so `isFree` models without a `:free`
+/// suffix pace too. Paid models are not paced. The caller holds
+/// the pacer across the
 /// wait, which is the queue.
 #[derive(Debug)]
 pub struct KiloPacer {
@@ -320,9 +466,6 @@ impl KiloPacer {
         if !(self.pace_ms > 0.0) || model.paid {
             return 0;
         }
-        if !model.id.ends_with(":free") && !model.id.ends_with("/free") {
-            return 0;
-        }
         let Some(last) = self.last_free_start_ms else {
             return 0;
         };
@@ -333,10 +476,7 @@ impl KiloPacer {
 
     /// Record a free-model start (only paced models move the clock).
     pub fn mark_start(&mut self, model: &ModelDef, now_ms: i64) {
-        if self.pace_ms > 0.0
-            && !model.paid
-            && (model.id.ends_with(":free") || model.id.ends_with("/free"))
-        {
+        if self.pace_ms > 0.0 && !model.paid {
             self.last_free_start_ms = Some(now_ms);
         }
     }
@@ -377,6 +517,56 @@ mod tests {
     }
 
     #[test]
+    fn is_free_upstream_field_and_headers() {
+        // isFree decides when present, even with nonzero pricing.
+        let m = Value::parse(
+            r#"{"id":"a/model","isFree":true,"pricing":{"prompt":"0.1","completion":"0.2"}}"#,
+        )
+        .expect("parse");
+        assert!(kilo_is_free(&m).expect("free"));
+        let paid = Value::parse(
+            r#"{"id":"a/model","isFree":false,"pricing":{"prompt":"0","completion":"0"}}"#,
+        )
+        .expect("parse");
+        assert!(!kilo_is_free(&paid).expect("paid"));
+        let auto = Value::parse(r#"{"id":"kilo-auto/free"}"#).expect("parse");
+        assert!(kilo_is_free(&auto).expect("auto free"));
+        // Chat: Bearer anonymous + editor/mode/task/machine.
+        let cfg = KiloConfig::resolve("", &[], None, None, None);
+        let headers = cfg.headers_with_identity("task-1", "machine-1");
+        assert_eq!(headers["authorization"], "Bearer anonymous");
+        assert_eq!(headers["x-kilocode-editorname"], "Kilo CLI");
+        assert_eq!(headers["x-kilocode-mode"], "code");
+        assert_eq!(headers["x-kilocode-taskid"], "task-1");
+        assert_eq!(headers["x-kilocode-machineid"], "machine-1");
+        // Catalog: no Authorization signed-out; key sent when set.
+        assert!(!cfg.catalog_headers().contains_key("authorization"));
+        let keyed = KiloConfig::resolve("k", &[], None, None, None);
+        assert_eq!(keyed.catalog_headers()["authorization"], "Bearer k");
+        assert!(KILO_CHAT_URL.starts_with("https://ai-gateway.kilo.ai/api/v1/"));
+    }
+
+    #[test]
+    fn identity_persists_stable() {
+        let dir = std::env::temp_dir().join(format!("9router-kilo-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = KiloIdentity::load_or_create(&dir);
+        let second = KiloIdentity::load_or_create(&dir);
+        assert_eq!(first, second);
+        assert_eq!(first.task_id.len(), 36);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(dir.join("kilo-identity.json"))
+                .expect("meta")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn config_and_pace() {
         let cfg = KiloConfig::resolve("", &[], None, Some("a:free, b ,a:free"), Some("abc"));
         assert_eq!(cfg.extra_ids, ["a:free", "b"]);
@@ -391,5 +581,18 @@ mod tests {
         pacer.mark_start(&model, 1000);
         assert_eq!(pacer.wait_ms(&model, 2000), 2000);
         assert_eq!(pacer.wait_ms(&model, 5000), 0);
+        // isFree non-suffix model shares the same bucket.
+        let plain = ModelDef {
+            id: "a/model".to_string(),
+            ..ModelDef::default()
+        };
+        pacer.mark_start(&plain, 5000);
+        assert_eq!(pacer.wait_ms(&plain, 6000), 2000);
+        let paid = ModelDef {
+            id: "a/paid".to_string(),
+            paid: true,
+            ..ModelDef::default()
+        };
+        assert_eq!(pacer.wait_ms(&paid, 6000), 0);
     }
 }
