@@ -16,6 +16,10 @@
   with `ROUTER_CATALOG_SYNC=off` nothing syncs and
   doctor says the resync is pending but off. Foreign
   cache sections are never clobbered by the heal.
+  Device PASS 2026-12-23: seeded pre-schema cache
+  healed to `schema current` (rows 12980, modalities
+  9688, limits 10035, `schemaVersion 2`); real cache
+  healed the same.
 
 ### Added
 
@@ -40,9 +44,9 @@
 
   Device PASS 2026-12-23: `/api/models` 12 entries,
   capability fields present, context/output populated,
-  hy4-flash-free vision on. Real cache predated the unit
-  (modalities 0 limits 0, fresh) — live synced
-  modalities populate on next sync, not yet claimed.
+  hy4-flash-free vision on. Live synced modalities since
+  device-proven by the cache-schema heal above
+  (modalities 9688, limits 10035, real cache same).
 - Token saver style prompts (unit T1a): the Caveman,
   Ponytail and ADHD dashboard toggles now actually inject
   their system prompts (lite/full/ultra, caveman wenyan and
@@ -57,7 +61,13 @@
   compression is the next unit (T1b); until it lands, its
   dashboard test/filter endpoints answer an explicit
   dashboard-gated 501 naming RTK/T1b instead of 404. Caveman wenyan levels now persist
-  instead of silently reverting to full.
+  instead of silently reverting to full. Device PASS
+  2026-12-23: defaults off, caveman/test compress
+  16→8 tokens (50% saved), RTK 501×2, wenyan persists,
+  caveman/bypass/input-mode chats 200, sample absent
+  from log. Known nit: switching level back to `full`
+  did not persist across restart (read back
+  `wenyan-ultra`) — under investigation.
 
 - Dashboard login + bind revisit (unit 1a-iii): a fresh
   install gets a loopback-only setup wizard (set a
