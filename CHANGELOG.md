@@ -18,6 +18,10 @@
   silently. Record-path SQLite lock wait is bounded
   (100ms, then counted+logged; JSONL stands) and
   `tokens`/`meta`/daily payloads carry a `_v` shape marker.
+  Device-verified 2026-12-23 (attested CI artifact,
+  doctor `reconciled`, restart persistence 42 -> 43 rows
+  after one chat); JSONL remains authoritative until the
+  read-switch unit after a device-verified release.
 
 - Fusion/smart combo execution: `fusion` runs a capped
   panel (first 5 resolved members, beyond-cap skipped with a
