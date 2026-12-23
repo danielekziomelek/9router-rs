@@ -23,6 +23,11 @@
 
 ### Fixed
 
+- Responses requests with a roleless message item are now refused
+  locally with the exact `input[i].role` parameter named, instead
+  of forwarding an empty role upstream; typeless items without
+  content are skipped instead of refused.
+
 - Anthropic translation closer to 9router-go: thinking maps
   to `reasoning_effort`, billing header stripped from system
   (cache prefix stable), invalid `max_tokens` omitted instead

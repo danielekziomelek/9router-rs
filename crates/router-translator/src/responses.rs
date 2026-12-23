@@ -1151,8 +1151,44 @@ const SKIPPED_INPUT_ITEMS: [&str; 5] = [
     "image_generation_call",
 ];
 
+/// Go `responsesItemLacksRole` @`82f140b` (`LiteLLM` rule): malformed
+/// when role is missing, null or empty and the item is either a
+/// typed message, or a typeless item carrying content. Typed tool
+/// calls/results, reasoning and role-only items keep their handling;
+/// a non-string role is not refused here (shape-error fail-open is a
+/// separate remainder — conversion still rejects it locally rather
+/// than forwarding it upstream).
+fn responses_item_lacks_role(item: &Value) -> bool {
+    if !matches!(item, Value::Object(_)) {
+        return false;
+    }
+    if let Some(role) = item.get("role")
+        && !matches!(role, Value::Null)
+        && role.as_str() != Some("")
+    {
+        return false;
+    }
+    if let Some(item_type) = item.get("type")
+        && !matches!(item_type, Value::Null)
+    {
+        return item_type.as_str() == Some("message");
+    }
+    item.get("content").is_some()
+}
+
 #[allow(clippy::too_many_lines)] // one recorded conversion pass
-fn responses_input_to_messages(input: &Value) -> Result<Vec<Value>, &'static str> {
+fn responses_input_to_messages(input: &Value) -> Result<Vec<Value>, String> {
+    // Go `rejectResponsesMissingRole`: array form only, first
+    // offending index named, before any conversion.
+    if let Value::Array(input_items) = input {
+        for (i, item) in input_items.iter().enumerate() {
+            if responses_item_lacks_role(item) {
+                return Err(format!(
+                    "missing message role: Missing required parameter: 'input[{i}].role'"
+                ));
+            }
+        }
+    }
     let input_items: Vec<Value> = if let Some(s) = as_str(input) {
         // Go: blank input becomes "..." (upstream rejects empty).
         let text = if s.trim().is_empty() { "..." } else { s };
@@ -1179,10 +1215,19 @@ fn responses_input_to_messages(input: &Value) -> Result<Vec<Value>, &'static str
     let mut thinking = String::new();
     for item in &input_items {
         if !is_obj(item) && !is_arr(item) {
-            return Err("unsupported responses input item");
+            return Err("unsupported responses input item".to_string());
         }
         let item_type = str_or(&get(item, "type"), "").to_string();
         if SKIPPED_INPUT_ITEMS.contains(&item_type.as_str()) {
+            continue;
+        }
+        // Go consumeItems: a typeless item with neither role nor
+        // content matches no case and is skipped, not refused.
+        if matches!(item, Value::Object(_))
+            && (!has(item, "type") || matches!(get(item, "type"), Value::Null))
+            && !has(item, "content")
+            && matches!(as_str(&get(item, "role")), None | Some(""))
+        {
             continue;
         }
         if item_type == "reasoning" {
@@ -1265,9 +1310,9 @@ fn responses_input_to_messages(input: &Value) -> Result<Vec<Value>, &'static str
         }
 
         let Some(role) = as_str(&get(item, "role")).map(str::to_string) else {
-            return Err("responses input item missing role");
+            return Err("responses input item missing role".to_string());
         };
-        let content = responses_content(&get(item, "content"))?;
+        let content = responses_content(&get(item, "content")).map_err(str::to_string)?;
         if role == "tool" {
             let call_id = as_str(&get(item, "tool_call_id"))
                 .unwrap_or("unknown")
@@ -1325,7 +1370,7 @@ pub fn parse_responses_turn(body: &Value) -> Value {
     }
     let messages = match responses_input_to_messages(&get(body, "input")) {
         Ok(messages) => messages,
-        Err(msg) => return err_result(msg),
+        Err(msg) => return err_result(&msg),
     };
     let mut value = obj(vec![mem("model", str_val(&model))]);
     if let Some(system) = responses_instructions(&get(body, "instructions")) {
@@ -1453,6 +1498,73 @@ mod tests {
             sanitized.to_json_string(),
             r#"{"messages":[{"role":"system","content":"x"}]}"#
         );
+    }
+
+    /// TR2 missing-role exact rule, recorded from real Go
+    /// `ResponsesToChatRequest` @`82f140b` (18 cases, evidence
+    /// local only). Go passthrough shapes (non-string role/type,
+    /// non-object item: normalize fails, body unconverted) stay a
+    /// local reject here — fail-open remainder, never forwarded.
+    #[test]
+    fn missing_role_exact_rule() {
+        let reject = [
+            (
+                r#"{"model":"m","input":[{"type":"message","content":[{"type":"input_text","text":"hi"}]}]}"#,
+                "input[0].role",
+            ),
+            (
+                r#"{"model":"m","input":[{"type":"message","role":null,"content":"hi"}]}"#,
+                "input[0].role",
+            ),
+            (
+                r#"{"model":"m","input":[{"type":"message","role":"","content":"hi"}]}"#,
+                "input[0].role",
+            ),
+            (
+                r#"{"model":"m","input":[{"content":[{"type":"input_text","text":"hi"}]}]}"#,
+                "input[0].role",
+            ),
+            (
+                r#"{"model":"m","input":[{"type":"message","role":"user","content":"ok"},{"content":"hi"}]}"#,
+                "input[1].role",
+            ),
+            (
+                r#"{"model":"m","input":[{"type":null,"content":"hi"}]}"#,
+                "input[0].role",
+            ),
+            (
+                r#"{"model":"m","input":[{"content":null}]}"#,
+                "input[0].role",
+            ),
+        ];
+        for (body, param) in reject {
+            let turn = parse_responses_turn(&parse(body));
+            assert_eq!(
+                turn.to_json_string(),
+                format!(
+                    r#"{{"ok":false,"error":"missing message role: Missing required parameter: '{param}'"}}"#
+                ),
+                "{body}"
+            );
+        }
+        // Typeless item without content is skipped (Go consumeItems
+        // matches no case), the valid message still converts.
+        let turn = parse_responses_turn(&parse(
+            r#"{"model":"m","input":[{"id":"item_1"},{"type":"message","role":"user","content":"hi"}]}"#,
+        ));
+        assert_eq!(
+            turn.to_json_string(),
+            r#"{"ok":true,"value":{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":false}}"#
+        );
+        // Tool/reasoning items carry no role and still convert.
+        for body in [
+            r#"{"model":"m","input":[{"type":"function_call","call_id":"c1","name":"f","arguments":"{}"},{"type":"function_call_output","call_id":"c1","output":"x"}]}"#,
+            r#"{"model":"m","input":[{"type":"reasoning","summary":[{"type":"summary_text","text":"thinking"}]},{"type":"message","role":"user","content":"hi"}]}"#,
+            r#"{"model":"m","input":[{"role":"user","content":"hi"}]}"#,
+        ] {
+            let turn = parse_responses_turn(&parse(body));
+            assert!(turn.to_json_string().starts_with(r#"{"ok":true"#), "{body}");
+        }
     }
 
     #[test]
