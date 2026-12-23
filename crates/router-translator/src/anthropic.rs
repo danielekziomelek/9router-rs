@@ -14,6 +14,7 @@ use crate::responses::{
     js_stringify, js_template, js_trim, mem, now_milli, nullish, obj, parse_json, str_or, str_val,
     truthy, with,
 };
+use crate::sanitize::{normalize_go_map, repair_truncated_json, sanitize_tool_args};
 use crate::value::Value;
 
 /// Go `stripAnthropicBillingHeader`: leading
@@ -69,11 +70,26 @@ fn blocks_to_text(blocks: &[Value]) -> String {
             texts.push(t.to_string());
         }
     }
-    texts.join("\n\n")
+    texts.join("\n")
+}
+
+/// `OpenAI` text part; Go `omitempty` drops an empty `text`.
+fn text_part(text: &str) -> Value {
+    if text.is_empty() {
+        obj(vec![mem("type", str_val("text"))])
+    } else {
+        obj(vec![
+            mem("type", str_val("text")),
+            mem("text", str_val(text)),
+        ])
+    }
 }
 
 /// Anthropic image block -> `OpenAI` `image_url` part, or `null` when
-/// the block is not a usable image.
+/// the block is not a usable image. Base64 sources emit even with an
+/// empty media type/data (Go `request_message.go` / JS
+/// `claude-to-openai.js:197`); a `url` source is retained as a
+/// deliberate improvement over Go/JS, which drop it.
 #[must_use]
 pub fn image_to_open_ai(block: &Value) -> Value {
     if !is_obj(block) || str_or(&get(block, "type"), "") != "image" {
@@ -83,10 +99,7 @@ pub fn image_to_open_ai(block: &Value) -> Value {
     if !is_obj(&source) {
         return Value::Null;
     }
-    if str_or(&get(&source, "type"), "") == "base64"
-        && truthy(&get(&source, "media_type"))
-        && truthy(&get(&source, "data"))
-    {
+    if str_or(&get(&source, "type"), "") == "base64" {
         let url = format!(
             "data:{};base64,{}",
             js_template(&get(&source, "media_type")),
@@ -106,23 +119,71 @@ pub fn image_to_open_ai(block: &Value) -> Value {
     Value::Null
 }
 
-fn tool_result_content(content: &Value) -> String {
+/// Anthropic document block -> `OpenAI` `file` part (Go
+/// `request_message.go:95`): base64 source only, `file_data` data
+/// URI; url/text sources drop, as in Go (JS has no document case).
+fn document_to_open_ai(block: &Value) -> Value {
+    if !is_obj(block) || str_or(&get(block, "type"), "") != "document" {
+        return Value::Null;
+    }
+    let source = get(block, "source");
+    if !is_obj(&source) || str_or(&get(&source, "type"), "") != "base64" {
+        return Value::Null;
+    }
+    let url = format!(
+        "data:{};base64,{}",
+        js_template(&get(&source, "media_type")),
+        js_template(&get(&source, "data"))
+    );
+    obj(vec![
+        mem("type", str_val("file")),
+        mem("file", obj(vec![mem("file_data", str_val(&url))])),
+    ])
+}
+
+/// Tool-result content split Go-style: text parts joined `\n`
+/// (empty text parts kept), base64 images lifted out for the
+/// following user turn (media type defaults `image/png`), and a
+/// non-string/non-array content stringified raw.
+fn tool_result_content(content: &Value) -> (String, Vec<Value>) {
     if let Some(s) = as_str(content) {
-        return s.to_string();
+        return (s.to_string(), Vec::new());
     }
     if is_arr(content) {
         let mut parts: Vec<String> = Vec::new();
+        let mut images: Vec<Value> = Vec::new();
         for b in items(content) {
-            if is_obj(&b) && str_or(&get(&b, "type"), "") == "text" {
-                let t = coalesce(get(&b, "text"), str_val(""));
-                if truthy(&t) {
-                    parts.push(js_template(&t));
+            if !is_obj(&b) {
+                continue;
+            }
+            match str_or(&get(&b, "type"), "") {
+                "text" => parts.push(str_or(&get(&b, "text"), "").to_string()),
+                "image" => {
+                    let source = get(&b, "source");
+                    if is_obj(&source) && str_or(&get(&source, "type"), "") == "base64" {
+                        let media_owned = str_or(&get(&source, "media_type"), "").to_string();
+                        let media = if media_owned.is_empty() {
+                            "image/png"
+                        } else {
+                            &media_owned
+                        };
+                        let url =
+                            format!("data:{media};base64,{}", js_template(&get(&source, "data")));
+                        images.push(obj(vec![
+                            mem("type", str_val("image_url")),
+                            mem("image_url", obj(vec![mem("url", str_val(&url))])),
+                        ]));
+                    }
                 }
+                _ => {}
             }
         }
-        return parts.join("\n");
+        return (parts.join("\n"), images);
     }
-    String::new()
+    if nullish(content) {
+        return (String::new(), Vec::new());
+    }
+    (js_stringify(content), Vec::new())
 }
 
 /// Go `emptyToolInput`: nil, empty object, or blank/`{}`/`null`
@@ -339,7 +400,14 @@ fn convert_message(m: &Value) -> Option<Vec<Value>> {
             Some(vec![obj(vec![
                 mem("role", str_val("tool")),
                 mem("tool_call_id", id),
-                mem("content", str_val(&content_text(&content))),
+                mem(
+                    "content",
+                    if content_text(&content).is_empty() {
+                        Value::Null
+                    } else {
+                        str_val(&content_text(&content))
+                    },
+                ),
             ])])
         }
         "assistant" => {
@@ -347,7 +415,6 @@ fn convert_message(m: &Value) -> Option<Vec<Value>> {
                 return Some(vec![obj(vec![
                     mem("role", str_val("assistant")),
                     mem("content", str_val(s)),
-                    mem("reasoning_content", str_val("")),
                 ])]);
             }
             let blocks = if is_arr(&content) {
@@ -355,133 +422,346 @@ fn convert_message(m: &Value) -> Option<Vec<Value>> {
             } else {
                 Vec::new()
             };
-            let text = blocks_to_text(&blocks);
+            let mut parts: Vec<Value> = Vec::new();
             let mut reasoning_parts: Vec<String> = Vec::new();
             let mut tool_calls: Vec<Value> = Vec::new();
             for b in &blocks {
-                if is_obj(b)
-                    && str_or(&get(b, "type"), "") == "thinking"
-                    && let Some(t) = as_str(&get(b, "thinking"))
-                    && !t.is_empty()
-                {
-                    reasoning_parts.push(t.to_string());
+                if !is_obj(b) {
+                    continue;
                 }
-                if is_obj(b) && str_or(&get(b, "type"), "") == "tool_use" {
-                    let input = coalesce(get(b, "input"), obj(Vec::new()));
-                    tool_calls.push(obj(vec![
-                        mem("id", get(b, "id")),
-                        mem("type", str_val("function")),
-                        mem(
-                            "function",
-                            obj(vec![
-                                mem("name", get(b, "name")),
-                                mem("arguments", str_val(&js_stringify(&input))),
-                            ]),
-                        ),
-                    ]));
+                match str_or(&get(b, "type"), "") {
+                    "text" => parts.push(text_part(str_or(&get(b, "text"), ""))),
+                    "image" => {
+                        let img = image_to_open_ai(b);
+                        if img != Value::Null {
+                            parts.push(img);
+                        }
+                    }
+                    "document" => {
+                        let doc = document_to_open_ai(b);
+                        if doc != Value::Null {
+                            parts.push(doc);
+                        }
+                    }
+                    "thinking" => {
+                        if let Some(t) = as_str(&get(b, "thinking"))
+                            && !t.is_empty()
+                        {
+                            reasoning_parts.push(t.to_string());
+                        }
+                    }
+                    "tool_use" => {
+                        let input = coalesce(get(b, "input"), obj(Vec::new()));
+                        tool_calls.push(obj(vec![
+                            mem("id", get(b, "id")),
+                            mem("type", str_val("function")),
+                            mem(
+                                "function",
+                                obj(vec![
+                                    mem("name", get(b, "name")),
+                                    mem("arguments", str_val(&js_stringify(&input))),
+                                ]),
+                            ),
+                        ]));
+                    }
+                    _ => {}
                 }
             }
             let reasoning = reasoning_parts.join("\n");
+            let text_only = parts.iter().all(|p| str_or(&get(p, "type"), "") == "text");
+            let joined = parts
+                .iter()
+                .filter(|p| str_or(&get(p, "type"), "") == "text")
+                .map(|p| str_or(&get(p, "text"), "").to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
             if !tool_calls.is_empty() {
-                let c = if text.is_empty() {
+                let c = if joined.is_empty() {
                     Value::Null
                 } else {
-                    str_val(&text)
+                    str_val(&joined)
                 };
-                return Some(vec![obj(vec![
-                    mem("role", str_val("assistant")),
-                    mem("content", c),
-                    mem("reasoning_content", str_val(&reasoning)),
-                    mem("tool_calls", Value::Array(tool_calls)),
-                ])]);
+                let mut msg = obj(vec![mem("role", str_val("assistant")), mem("content", c)]);
+                if !reasoning.is_empty() {
+                    msg = with(&msg, "reasoning_content", str_val(&reasoning));
+                }
+                msg = with(&msg, "tool_calls", Value::Array(tool_calls));
+                return Some(vec![msg]);
             }
-            Some(vec![obj(vec![
+            // Go drops assistant turns whose blocks convert to
+            // nothing (e.g. a lone url document).
+            if parts.is_empty() && reasoning.is_empty() {
+                return Some(Vec::new());
+            }
+            let content = if text_only {
+                if joined.is_empty() {
+                    Value::Null
+                } else {
+                    str_val(&joined)
+                }
+            } else {
+                Value::Array(parts)
+            };
+            let mut msg = obj(vec![
                 mem("role", str_val("assistant")),
-                mem("content", str_val(&text)),
-                mem("reasoning_content", str_val(&reasoning)),
-            ])])
+                mem("content", content),
+            ]);
+            if !reasoning.is_empty() {
+                msg = with(&msg, "reasoning_content", str_val(&reasoning));
+            }
+            Some(vec![msg])
         }
         "user" => {
-            let parts: Vec<Value> = if let Some(s) = as_str(&content) {
+            // Go `convertClaudeMessage`: parts keep document
+            // order; text-only collapses to a `\n`-joined string,
+            // any media part keeps the array. Tool-result images
+            // lift into the following user turn behind a
+            // `[Image from tool result <id>]` marker (JS
+            // `claude-to-openai.js:241` same).
+            let blocks: Vec<Value> = if let Some(s) = as_str(&content) {
                 vec![obj(vec![
                     mem("type", str_val("text")),
                     mem("text", str_val(s)),
                 ])]
             } else if is_arr(&content) {
                 items(&content)
+            } else if is_obj(&content) {
+                vec![content.clone()]
             } else {
                 Vec::new()
             };
+            let mut parts: Vec<Value> = Vec::new();
             let mut tool_results: Vec<Value> = Vec::new();
-            for b in &parts {
-                if is_obj(b) && str_or(&get(b, "type"), "") == "tool_result" {
-                    let mut out = tool_result_content(&get(b, "content"));
-                    if truthy(&get(b, "is_error")) {
-                        out = format!("Error: {out}");
+            for b in &blocks {
+                if !is_obj(b) {
+                    continue;
+                }
+                match str_or(&get(b, "type"), "") {
+                    "text" => parts.push(text_part(str_or(&get(b, "text"), ""))),
+                    "image" => {
+                        let img = image_to_open_ai(b);
+                        if img != Value::Null {
+                            parts.push(img);
+                        }
                     }
-                    tool_results.push(obj(vec![
-                        mem("role", str_val("tool")),
-                        mem("tool_call_id", get(b, "tool_use_id")),
-                        mem("content", str_val(&out)),
-                    ]));
+                    "document" => {
+                        let doc = document_to_open_ai(b);
+                        if doc != Value::Null {
+                            parts.push(doc);
+                        }
+                    }
+                    "tool_result" => {
+                        let (out, images) = tool_result_content(&get(b, "content"));
+                        tool_results.push(obj(vec![
+                            mem("role", str_val("tool")),
+                            mem("tool_call_id", get(b, "tool_use_id")),
+                            mem(
+                                "content",
+                                if out.is_empty() {
+                                    Value::Null
+                                } else {
+                                    str_val(&out)
+                                },
+                            ),
+                        ]));
+                        if !images.is_empty() {
+                            parts.push(obj(vec![
+                                mem("type", str_val("text")),
+                                mem(
+                                    "text",
+                                    str_val(&format!(
+                                        "[Image from tool result {}]",
+                                        js_template(&get(b, "tool_use_id"))
+                                    )),
+                                ),
+                            ]));
+                            parts.extend(images);
+                        }
+                    }
+                    _ => {}
                 }
             }
-            let text = blocks_to_text(&parts);
-            let mut images: Vec<Value> = Vec::new();
-            for b in &parts {
-                let img = image_to_open_ai(b);
-                if img != Value::Null {
-                    images.push(img);
-                }
-            }
-            let no_tool_results = tool_results.is_empty();
-            let mut result = tool_results;
-            if !text.is_empty() || !images.is_empty() {
-                let mut c: Vec<Value> = Vec::new();
-                if !text.is_empty() {
-                    c.push(obj(vec![
-                        mem("type", str_val("text")),
-                        mem("text", str_val(&text)),
-                    ]));
-                }
-                c.extend(images);
-                let content_val = if c.len() == 1 && str_or(&get(&c[0], "type"), "") == "text" {
-                    str_val(&text)
+            let collapse = |parts: Vec<Value>| -> Value {
+                if parts.iter().all(|p| str_or(&get(p, "type"), "") == "text") {
+                    let texts: Vec<String> = parts
+                        .iter()
+                        .map(|p| str_or(&get(p, "text"), "").to_string())
+                        .collect();
+                    str_val(&texts.join("\n"))
                 } else {
-                    Value::Array(c)
-                };
-                result.push(obj(vec![
-                    mem("role", str_val("user")),
-                    mem("content", content_val),
-                ]));
+                    Value::Array(parts)
+                }
+            };
+            if !tool_results.is_empty() {
+                let mut result = tool_results;
+                if !parts.is_empty() {
+                    result.push(obj(vec![
+                        mem("role", str_val("user")),
+                        mem("content", collapse(parts)),
+                    ]));
+                }
+                return Some(result);
             }
-            let _ = no_tool_results;
+            if parts.is_empty() {
+                return Some(Vec::new());
+            }
+            let collapsed = collapse(parts);
             // Go drops empty user turns instead of forwarding
             // `user:""` (upstream 400 / cache split).
-            Some(result)
+            if as_str(&collapsed).is_some_and(|s| js_trim(s).is_empty()) {
+                return Some(Vec::new());
+            }
+            Some(vec![obj(vec![
+                mem("role", str_val("user")),
+                mem("content", collapsed),
+            ])])
         }
         _ => Some(vec![obj(vec![
             mem("role", str_val("user")),
-            mem("content", str_val(&content_text(&content))),
+            mem(
+                "content",
+                if content_text(&content).is_empty() {
+                    Value::Null
+                } else {
+                    str_val(&content_text(&content))
+                },
+            ),
         ])]),
     }
 }
 
+/// Go `applyInlineToolEdits` (`request_toolcalls.go:168`):
+/// replay mid-conversation `tool_addition` / `tool_removal`
+/// blocks into the outgoing tool list, then remove those
+/// blocks (and turns left empty). Addition replaces a same-name
+/// tool in place, appends in first-addition order (last
+/// definition wins); removal deletes by name — including the
+/// Go quirk that a removal does not cancel a pending addition
+/// of a not-yet-listed tool. JS has no inline-tools handling
+/// (blocks ignored, tool never reaches `tools`); Go wins.
+/// Returns `(messages, tools)`; tools is `None` when the
+/// outgoing list is empty after edits.
+fn apply_inline_tool_edits(messages: Vec<Value>, tools: &Value) -> (Vec<Value>, Option<Value>) {
+    use std::collections::{HashMap, HashSet};
+    let mut added: HashMap<String, Value> = HashMap::new();
+    let mut added_order: Vec<String> = Vec::new();
+    let mut removed: HashSet<String> = HashSet::new();
+    let mut changed = false;
+    let mut kept: Vec<Value> = Vec::new();
+    for m in &messages {
+        let m = m.clone();
+        let content = get(&m, "content");
+        if !is_obj(&m) || !is_arr(&content) {
+            kept.push(m);
+            continue;
+        }
+        let mut kept_blocks: Vec<Value> = Vec::new();
+        for b in items(&content) {
+            if !is_obj(&b) {
+                kept_blocks.push(b);
+                continue;
+            }
+            match str_or(&get(&b, "type"), "") {
+                "tool_addition" => {
+                    changed = true;
+                    let def = get(&b, "tool");
+                    let name = str_or(&get(&def, "name"), "").to_string();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let mut tool = obj(vec![mem("name", str_val(&name))]);
+                    let desc = str_or(&get(&def, "description"), "").to_string();
+                    if !desc.is_empty() {
+                        tool = with(&tool, "description", str_val(&desc));
+                    }
+                    let params = get(&def, "input_schema");
+                    let params = if nullish(&params) {
+                        obj(vec![
+                            mem("type", str_val("object")),
+                            mem("properties", obj(Vec::new())),
+                        ])
+                    } else {
+                        params
+                    };
+                    tool = with(&tool, "input_schema", params);
+                    if !added.contains_key(&name) {
+                        added_order.push(name.clone());
+                    }
+                    added.insert(name, tool);
+                }
+                "tool_removal" => {
+                    changed = true;
+                    let name = str_or(&get(&b, "name"), "").to_string();
+                    if !name.is_empty() {
+                        removed.insert(name);
+                    }
+                }
+                _ => kept_blocks.push(b),
+            }
+        }
+        if kept_blocks.is_empty() {
+            continue;
+        }
+        kept.push(with(&m, "content", Value::Array(kept_blocks)));
+    }
+    if !changed {
+        // Go returns the body untouched.
+        let tools = if is_arr(tools) {
+            Some(tools.clone())
+        } else {
+            None
+        };
+        return (messages, tools);
+    }
+    let mut out: Vec<Value> = Vec::new();
+    if is_arr(tools) {
+        for t in items(tools) {
+            if !is_obj(&t) {
+                out.push(t);
+                continue;
+            }
+            let name = str_or(&get(&t, "name"), "").to_string();
+            if removed.contains(&name) {
+                continue;
+            }
+            if let Some(repl) = added.remove(&name) {
+                out.push(repl);
+                continue;
+            }
+            out.push(t);
+        }
+    }
+    for name in &added_order {
+        if let Some(repl) = added.remove(name) {
+            out.push(repl);
+        }
+    }
+    let tools = if out.is_empty() {
+        None
+    } else {
+        Some(Value::Array(out))
+    };
+    (kept, tools)
+}
+
 fn convert_tools(tools: &Value) -> Option<Value> {
-    if !is_arr(tools) {
+    if !is_arr(tools) || items(tools).is_empty() {
         return None;
     }
     let out: Vec<Value> = items(tools)
         .iter()
         .map(|t| {
-            let mut function = obj(vec![
-                mem("name", get(t, "name")),
-                mem("description", coalesce(get(t, "description"), str_val(""))),
-                mem(
-                    "parameters",
-                    coalesce(get(t, "input_schema"), obj(Vec::new())),
-                ),
-            ]);
+            let mut function = obj(vec![mem("name", get(t, "name"))]);
+            // Go omits empty description (`omitempty`).
+            let desc = get(t, "description");
+            if as_str(&desc).is_some_and(|d| !d.is_empty()) {
+                function = with(&function, "description", desc);
+            }
+            function = with(
+                &function,
+                "parameters",
+                coalesce(get(t, "input_schema"), obj(Vec::new())),
+            );
             // Go preserves boolean `strict`, drops non-bool.
             if let Some(strict) = get(t, "strict").as_bool() {
                 function = with(&function, "strict", Value::Bool(strict));
@@ -501,7 +781,7 @@ fn convert_tool_choice(tc: &Value) -> Option<Value> {
     if let Some(s) = as_str(tc) {
         return Some(str_val(s));
     }
-    if !is_obj(tc) {
+    if !matches!(tc, Value::Object(_)) {
         return None;
     }
     match str_or(&get(tc, "type"), "") {
@@ -587,8 +867,13 @@ pub fn parse_anthropic_request(body: &Value) -> Value {
             mem("content", str_val(&system)),
         ]));
     }
-    for m in drop_argumentless(items(&get(body, "messages"))) {
-        let Some(conv) = convert_message(&m) else {
+    // Go order: argumentless drop, then inline tool edits.
+    let (messages, edited_tools) = apply_inline_tool_edits(
+        drop_argumentless(items(&get(body, "messages"))),
+        &get(body, "tools"),
+    );
+    for m in &messages {
+        let Some(conv) = convert_message(m) else {
             return err_result("unsupported message content");
         };
         out.extend(conv);
@@ -644,7 +929,7 @@ pub fn parse_anthropic_request(body: &Value) -> Value {
     if get(&get(body, "tool_choice"), "disable_parallel_tool_use").as_bool() == Some(true) {
         chat_body = with(&chat_body, "parallel_tool_calls", Value::Bool(false));
     }
-    if let Some(tools) = convert_tools(&get(body, "tools")) {
+    if let Some(tools) = edited_tools.as_ref().and_then(convert_tools) {
         chat_body = with(&chat_body, "tools", tools);
     }
     if let Some(tc) = convert_tool_choice(&get(body, "tool_choice")) {
@@ -668,42 +953,6 @@ pub fn parse_anthropic_request(body: &Value) -> Value {
             ]),
         ),
     ])
-}
-
-/// Close truncated JSON containers (string/escape aware):
-/// `{"x":1` repairs to `{"x":1}` like Go `SafeToolCallInput`.
-fn repair_truncated_json(s: &str) -> String {
-    let mut stack: Vec<char> = Vec::new();
-    let mut in_str = false;
-    let mut escaped = false;
-    for c in s.chars() {
-        if in_str {
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_str = false;
-            }
-            continue;
-        }
-        match c {
-            '"' => in_str = true,
-            '{' | '[' => stack.push(c),
-            '}' | ']' => {
-                stack.pop();
-            }
-            _ => {}
-        }
-    }
-    let mut out = s.to_string();
-    if in_str {
-        out.push('"');
-    }
-    while let Some(open) = stack.pop() {
-        out.push(if open == '{' { '}' } else { ']' });
-    }
-    out
 }
 
 /// Go usage split: cached tokens move out of `input_tokens`
@@ -801,7 +1050,15 @@ pub fn openai_completion_to_anthropic_message(resp: &Value, model: &str) -> Valu
                 continue;
             }
             let mut input = obj(Vec::new());
-            let args = coalesce(get(&get(&tc, "function"), "arguments"), str_val("{}"));
+            let raw_args = coalesce(get(&get(&tc, "function"), "arguments"), str_val("{}"));
+            // Go `sanitizeToolArgs` before `SafeToolCallInput`.
+            let args = match as_str(&raw_args) {
+                Some(s) => str_val(&sanitize_tool_args(
+                    str_or(&get(&get(&tc, "function"), "name"), ""),
+                    s,
+                )),
+                None => raw_args,
+            };
             if let Some(s) = as_str(&args) {
                 if let Some(v) = parse_json(s) {
                     input = v;
@@ -814,11 +1071,16 @@ pub fn openai_completion_to_anthropic_message(resp: &Value, model: &str) -> Valu
                 // JSON.parse(non-string) coerces to string first
                 input = v;
             }
+            // Go strips the `proxy_` prefix from the emitted
+            // name and re-marshals input as a Go map (sorted
+            // keys, float64 numbers).
+            let raw_name = str_or(&get(&get(&tc, "function"), "name"), "").to_string();
+            let name = raw_name.strip_prefix("proxy_").unwrap_or(&raw_name);
             content.push(obj(vec![
                 mem("type", str_val("tool_use")),
                 mem("id", get(&tc, "id")),
-                mem("name", get(&get(&tc, "function"), "name")),
-                mem("input", input),
+                mem("name", str_val(name)),
+                mem("input", normalize_go_map(&input)),
             ]));
         }
     }
@@ -986,5 +1248,61 @@ mod tests {
         let out = parse_anthropic_request(&ghost).to_json_string();
         assert!(out.contains(r#""tool_call_id":"ghost""#), "{out}");
         assert!(!out.contains("[No response received]"), "{out}");
+    }
+    #[test]
+    fn tr4_media_inline_sanitize_match_go() {
+        // Document base64 -> file part; tool-result image lifts
+        // behind its marker; order preserved.
+        let body = Value::parse(
+            r#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":[{"type":"text","text":"see"},{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"QUJD"}},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGk="}}]},{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"shot"},{"type":"image","source":{"type":"base64","data":"aGk="}}]}]}]}"#,
+        )
+        .expect("parse");
+        let out = parse_anthropic_request(&body).to_json_string();
+        assert!(
+            out.contains(
+                r#""type":"file","file":{"file_data":"data:application/pdf;base64,QUJD"}"#
+            ),
+            "{out}"
+        );
+        assert!(out.contains("[Image from tool result t1]"), "{out}");
+        assert!(out.contains("data:image/png;base64,aGk="), "{out}");
+        assert!(
+            out.find("see").expect("text") < out.find("application/pdf").expect("doc"),
+            "{out}"
+        );
+        // Inline addition replaces + appends, removal deletes,
+        // edit-only turn drops.
+        let body = Value::parse(
+            r#"{"model":"m","max_tokens":16,"tools":[{"name":"Bash","description":"old","input_schema":{"type":"object"}},{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"tool_addition","tool":{"type":"tool_definition","name":"Bash","description":"new","input_schema":{"type":"object","properties":{"command":{"type":"string"}}}}},{"type":"tool_addition","tool":{"name":"Grep"}},{"type":"tool_removal","name":"Read"}]}]}"#,
+        )
+        .expect("parse");
+        let out = parse_anthropic_request(&body).to_json_string();
+        assert!(
+            out.contains(r#""name":"Bash","description":"new""#),
+            "{out}"
+        );
+        assert!(out.contains(r#""name":"Grep""#), "{out}");
+        assert!(!out.contains(r#""name":"Read""#), "{out}");
+        assert!(!out.contains("tool_addition"), "{out}");
+        // sanitizeToolArgs: Read clamp/pages, search fallback,
+        // non-branch bytes untouched.
+        let resp = Value::parse(
+            r#"{"id":"x","choices":[{"message":{"tool_calls":[{"id":"c1","type":"function","function":{"name":"Read","arguments":"{\"limit\":\"5000\",\"offset\":\"-3\",\"file_path\":\"a.txt\",\"pages\":\"1-5\",\"thought\":\"x\"}"}},{"id":"c2","type":"function","function":{"name":"web_search","arguments":"{}"}},{"id":"c3","type":"function","function":{"name":"alpha","arguments":"{\"n\":9007199254740993}"}}]},"finish_reason":"tool_calls"}],"usage":{}}"#,
+        )
+        .expect("parse");
+        let msg = openai_completion_to_anthropic_message(&resp, "m").to_json_string();
+        assert!(msg.contains(r#""limit":2000"#), "{msg}");
+        assert!(msg.contains(r#""offset":0"#), "{msg}");
+        assert!(!msg.contains("pages"), "{msg}");
+        assert!(msg.contains(r#""query":"search""#), "{msg}");
+        assert!(msg.contains("9007199254740992"), "{msg}"); // Go map float64
+        // Url image source retained (deliberate improvement
+        // over Go/JS drop, excluded from recorded corpus).
+        let body = Value::parse(
+            r#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"url","url":"https://example.com/a.png"}}]}]}"#,
+        )
+        .expect("parse");
+        let out = parse_anthropic_request(&body).to_json_string();
+        assert!(out.contains("https://example.com/a.png"), "{out}");
     }
 }

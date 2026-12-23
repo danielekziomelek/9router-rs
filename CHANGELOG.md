@@ -25,6 +25,11 @@
 
 ### Added
 
+- Anthropic requests carry image/document media and
+  tool-result images, replay inline tool additions/removals,
+  and non-streaming tool arguments are sanitized per tool
+  (Read limits/pages, search/fetch fallbacks, alias repair).
+
 - Legacy bansos config import: a `~/.bansos/config.json` is
   imported into the data dir on first run (backup + marker
   left behind, legacy file untouched).
