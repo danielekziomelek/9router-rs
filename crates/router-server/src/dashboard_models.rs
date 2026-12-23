@@ -38,6 +38,9 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use router_core::config_store::{Combo, combo_id};
+use router_core::pricing::{
+    SyncedPricing, UserPricing, build_openrouter_pricing, canonical_provider,
+};
 use router_providers::zen_catalog::ModelDef;
 use serde_json::{Map, Value, json};
 
@@ -417,12 +420,84 @@ fn combo_aggregate(
     ))
 }
 
+/// OpenRouter-shaped pricing JSON for one provider/model
+/// (Go `BuildOpenRouterPricing`): zero object for free ids,
+/// `None` (key omitted) when nothing prices the model.
+pub(crate) fn model_pricing_value(
+    provider: &str,
+    model: &str,
+    user: &UserPricing,
+    synced: &SyncedPricing,
+) -> Option<Value> {
+    build_openrouter_pricing(provider, model, user, synced)
+        .and_then(|pricing| serde_json::to_value(pricing).ok())
+}
+
+/// First flattened combo leaf's (provider, model) pricing
+/// seed, Go combo pricing: inherit from the first leaf even
+/// when it does not resolve (then split its `provider/model`
+/// spelling), never from a later leaf.
+fn first_leaf_seed<'a>(
+    catalog: &'a [ModelDef],
+    combos: &'a [Combo],
+    combo: &'a Combo,
+    depth: usize,
+) -> Option<(String, String)> {
+    if depth > 8 {
+        return None;
+    }
+    for member in &combo.models {
+        let member = member.trim();
+        if member.is_empty() {
+            continue;
+        }
+        if let Some(nested) = find_combo(combos, member, |id| resolve_entry(catalog, id).is_some())
+        {
+            if let Some(seed) = first_leaf_seed(catalog, combos, nested, depth + 1) {
+                return Some(seed);
+            }
+            continue;
+        }
+        if let Some(model) = resolve_entry(catalog, member) {
+            return Some((canonical_provider(&model.source), model.id.clone()));
+        }
+        if let Some((provider, model)) = member.split_once('/')
+            && !provider.is_empty()
+            && !model.is_empty()
+        {
+            return Some((provider.to_string(), model.to_string()));
+        }
+        return None;
+    }
+    None
+}
+
+/// Combo pricing from its first leaf (shared by `/api/models`
+/// and `/v1/models`).
+pub(crate) fn combo_pricing_value(
+    catalog: &[ModelDef],
+    combos: &[Combo],
+    combo: &Combo,
+    user: &UserPricing,
+    synced: &SyncedPricing,
+) -> Option<Value> {
+    let (provider, model) = first_leaf_seed(catalog, combos, combo, 0)?;
+    model_pricing_value(&provider, &model, user, synced)
+}
+
 /// `GET /api/models`: Go's all-mode list envelope
 /// (`object`/`mode`/`connections`, entries duplicated
 /// under `data` and `models` for the Pi editor) over the
 /// published listing. `connections` is the two synthetic
-/// lanes. Pricing is not published (no pricing store).
-pub fn models_list_view(catalog: &[ModelDef], combos: &[Combo], raw: &Map<String, Value>) -> Value {
+/// lanes. Pricing is the `OpenRouter` shape from the pricing
+/// tables/user overlay, omitted when unpriced.
+pub fn models_list_view(
+    catalog: &[ModelDef],
+    combos: &[Combo],
+    raw: &Map<String, Value>,
+    user: &UserPricing,
+    synced: &SyncedPricing,
+) -> Value {
     let mut data = Vec::new();
     for (id, entry) in published(catalog, combos, raw) {
         let value = match entry {
@@ -436,6 +511,9 @@ pub fn models_list_view(catalog: &[ModelDef], combos: &[Combo], raw: &Map<String
                     object["capabilities"] = caps;
                     object["context_length"] = json!(context);
                     object["max_completion_tokens"] = json!(output);
+                }
+                if let Some(pricing) = combo_pricing_value(catalog, combos, combo, user, synced) {
+                    object["pricing"] = pricing;
                 }
                 object
             }
@@ -471,6 +549,11 @@ pub fn models_list_view(catalog: &[ModelDef], combos: &[Combo], raw: &Map<String
                 let levels = thinking_levels(model.reasoning);
                 if !levels.is_empty() {
                     object["thinking_levels"] = json!(levels);
+                }
+                if let Some(pricing) =
+                    model_pricing_value(&canonical_provider(&model.source), &model.id, user, synced)
+                {
+                    object["pricing"] = pricing;
                 }
                 object
             }
@@ -1404,6 +1487,8 @@ mod tests {
             &catalog(),
             &[combo("fast", &["iceman-free", "kilo-auto/free"])],
             &raw(json!({})),
+            &UserPricing::empty(),
+            &SyncedPricing::empty(),
         );
         assert_eq!(view["object"], "list");
         assert_eq!(view["mode"], "all");

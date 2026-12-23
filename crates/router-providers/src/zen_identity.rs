@@ -398,6 +398,10 @@ pub enum RandomSource {
 
 /// Stateful Zen identity: cache, burned session, rotation count, and
 /// the identity file under `dir`.
+/// Rotation outcome: (headers, TLS variant, generation now
+/// current) from [`ZenIdentityStore::rotate_cas`].
+pub type RotatedIdentity = (BTreeMap<String, Vec<String>>, i64, u64);
+
 #[derive(Debug, Clone)]
 pub struct ZenIdentityStore {
     pub dir: PathBuf,
@@ -405,6 +409,13 @@ pub struct ZenIdentityStore {
     /// Last identity check, unix millis (injected clock).
     pub last_check_ms: i64,
     pub rotation_count: i64,
+    /// Monotonic identity generation: bumped whenever the
+    /// stored identity changes (rotation mint or caller
+    /// passthrough save). Parallel panel legs snapshot it
+    /// before executing outside the store lock and CAS on
+    /// rotation write-back, so a stale leg adopts the newer
+    /// rotation instead of overwriting it (Pax blocker).
+    pub generation: u64,
     pub burned: String,
     pub ua_env: String,
     pub rotation_env: String,
@@ -425,6 +436,7 @@ impl ZenIdentityStore {
             cached: None,
             last_check_ms: i64::MIN / 2,
             rotation_count: 0,
+            generation: 0,
             burned: String::new(),
             ua_env: std::env::var(OPENCODE_UA_ENV).unwrap_or_default(),
             rotation_env: std::env::var(ZEN_ROTATION_ENV).unwrap_or_default(),
@@ -510,6 +522,9 @@ impl ZenIdentityStore {
 
     fn save(&mut self, identity: &ZenIdentity, now: i64) {
         let unchanged = self.cached.as_ref() == Some(identity);
+        if !unchanged && self.cached.is_some() {
+            self.generation = self.generation.wrapping_add(1);
+        }
         self.cached = Some(identity.clone());
         self.last_check_ms = now;
         self.hydrate_burned(identity);
@@ -517,7 +532,16 @@ impl ZenIdentityStore {
             return;
         }
         let _ = std::fs::create_dir_all(&self.dir);
-        let _ = std::fs::write(self.identity_file(), identity.to_file_json());
+        if std::fs::write(self.identity_file(), identity.to_file_json()).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(
+                    self.identity_file(),
+                    std::fs::Permissions::from_mode(0o600),
+                );
+            }
+        }
     }
 
     fn read_identity_file(&self) -> Option<ZenIdentity> {
@@ -729,8 +753,12 @@ impl ZenIdentityStore {
         if !parent.is_empty() {
             headers.insert("x-opencode-parent-session-id".to_string(), parent.clone());
         }
+        // Upstream opencode @0c3831e model-request.ts:538-551:
+        // affinity (root/parent session) rides x-session-affinity,
+        // X-Session-Id and x-opencode-session; stable per conversation.
         let affinity = if parent.is_empty() { session } else { parent };
-        headers.insert("x-session-affinity".to_string(), affinity);
+        headers.insert("x-session-affinity".to_string(), affinity.clone());
+        headers.insert("x-session-id".to_string(), affinity);
         headers
             .entry("b3".to_string())
             .or_insert_with(|| format!("{trace_id}-{span_id}-1-{parent_span_id}"));
@@ -744,29 +772,15 @@ impl ZenIdentityStore {
         Ok(headers)
     }
 
-    /// Burn the current identity and mint a fresh one, returning the
-    /// complete replacement header set (lowercase keys) plus the TLS
-    /// variant. Disabled rotation returns a lowercase clone unchanged.
-    ///
-    /// # Errors
-    /// The recorded Go panic text when the rotation count is negative
-    /// enough to index the UA pool below zero.
-    pub fn rotate(
+    /// Replacement header set (lowercase keys) carrying
+    /// `identity`, preserving non-identity entries of `prev`.
+    fn headers_for(
         &mut self,
         prev: &BTreeMap<String, Vec<String>>,
+        identity: &ZenIdentity,
         now: i64,
-    ) -> Result<(BTreeMap<String, Vec<String>>, i64), String> {
-        if zen_rotation_disabled(&self.rotation_env) {
-            return Ok((lower_header_clone(prev), self.fingerprint_variant()));
-        }
-        let current = self.load(now);
-        let burned = current.session.clone();
-        self.burned.clone_from(&burned);
-        let identity = self.mint_rotated(&burned, now);
-        let count = self.rotation_count;
-        let variant = count % 4;
-        let ua = zen_ua_for_count(count, &self.ua_env)?;
-
+    ) -> Result<BTreeMap<String, Vec<String>>, String> {
+        let ua = zen_ua_for_count(self.rotation_count, &self.ua_env)?;
         let mut out = lower_header_clone(prev);
         for name in [
             "x-opencode-session",
@@ -802,8 +816,13 @@ impl ZenIdentityStore {
             "x-session-affinity".to_string(),
             vec![identity.parent.clone()],
         );
-        out.insert("x-session-id".to_string(), vec![identity.session.clone()]);
-        out.insert("x-opencode-project".to_string(), vec![identity.project]);
+        // X-Session-Id carries affinity (parent), not the rotated
+        // session id (model-request.ts:548).
+        out.insert("x-session-id".to_string(), vec![identity.parent.clone()]);
+        out.insert(
+            "x-opencode-project".to_string(),
+            vec![identity.project.clone()],
+        );
         out.insert("user-agent".to_string(), vec![ua]);
         out.insert(
             "b3".to_string(),
@@ -818,8 +837,64 @@ impl ZenIdentityStore {
         out.entry("x-opencode-client".to_string())
             .or_insert_with(|| vec!["cli".to_string()]);
         out.entry("authorization".to_string())
-            .or_insert_with(|| vec!["Bearer public".to_string()]);
-        Ok((out, variant))
+            .or_insert_with(|| vec!["Bearer <redacted>".to_string()]);
+        Ok(out)
+    }
+
+    /// Burn the current identity and mint a fresh one, returning the
+    /// complete replacement header set (lowercase keys) plus the TLS
+    /// variant. Disabled rotation returns a lowercase clone unchanged.
+    ///
+    /// # Errors
+    /// The recorded Go panic text when the rotation count is negative
+    /// enough to index the UA pool below zero.
+    pub fn rotate(
+        &mut self,
+        prev: &BTreeMap<String, Vec<String>>,
+        now: i64,
+    ) -> Result<(BTreeMap<String, Vec<String>>, i64), String> {
+        let (headers, variant, _) = self.rotate_cas(prev, self.generation, now)?;
+        Ok((headers, variant))
+    }
+
+    /// CAS rotation for parallel legs executing outside the
+    /// store lock: the leg snapshots `generation` with its
+    /// headers; on a 429 it re-locks and rotates only when
+    /// the generation is unchanged. A stale generation means
+    /// another leg already rotated — adopt that newer
+    /// identity's headers without minting, so no rotation or
+    /// burned-session record is overwritten or lost, and
+    /// identity churn stays bounded under a panel-wide 429.
+    /// Returns (headers, TLS variant, generation now current).
+    ///
+    /// # Errors
+    /// Same UA-pool error as [`Self::rotate`].
+    pub fn rotate_cas(
+        &mut self,
+        prev: &BTreeMap<String, Vec<String>>,
+        expected_generation: u64,
+        now: i64,
+    ) -> Result<RotatedIdentity, String> {
+        if zen_rotation_disabled(&self.rotation_env) {
+            return Ok((
+                lower_header_clone(prev),
+                self.fingerprint_variant(),
+                self.generation,
+            ));
+        }
+        if expected_generation != self.generation {
+            let identity = self.load(now);
+            let variant = self.fingerprint_variant();
+            let headers = self.headers_for(prev, &identity, now)?;
+            return Ok((headers, variant, self.generation));
+        }
+        let current = self.load(now);
+        let burned = current.session.clone();
+        self.burned.clone_from(&burned);
+        let identity = self.mint_rotated(&burned, now);
+        let variant = self.rotation_count % 4;
+        let headers = self.headers_for(prev, &identity, now)?;
+        Ok((headers, variant, self.generation))
     }
 }
 

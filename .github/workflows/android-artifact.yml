@@ -74,6 +74,15 @@ jobs:
           linker = "$TC/bin/aarch64-linux-android21-clang"
           rustflags = ["-L", "$HOME/ndk-cxx", "-l", "static=c++_static", "-l", "static=c++abi"]
           EOF
+          # A1 rusqlite (bundled SQLite via libsqlite3-sys/cc): cc
+          # looks for aarch64-linux-android-clang on PATH; the NDK
+          # only ships the API-suffixed name. Build-time shim only
+          # (exec wrapper, not a symlink — symlink breaks); no
+          # runtime shim, SQLite is statically bundled.
+          mkdir -p "$HOME/ndk-shim"
+          printf '#!/bin/sh\nexec "%s/bin/aarch64-linux-android21-clang" "$@"\n' "$TC" > "$HOME/ndk-shim/aarch64-linux-android-clang"
+          chmod +x "$HOME/ndk-shim/aarch64-linux-android-clang"
+          export PATH="$HOME/ndk-shim:$PATH"
           export ANDROID_NDK_HOME="$ANDROID_NDK_ROOT"
           export AR_aarch64_linux_android="$TC/bin/llvm-ar"
           export RANLIB_aarch64_linux_android="$TC/bin/llvm-ranlib"

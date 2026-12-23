@@ -18,7 +18,7 @@
 //! | `status: "error"` | one daily error increment (`byProvider`/`byModel` requests+errors), one `requestDetails` error row; no history row, no tokens |
 //! | `upstream: "zen"` / `"kilo"` | provider + connection `opencode` / `kilocode` (the synthetic keyless-lane connections); other upstreams pass through with no connection |
 //! | `kind: "chat"` / `"responses"` / `"anthropic"` | endpoint `/v1/chat/completions` / `/v1/responses` / `/v1/messages`, protocol `OpenAI-Chat` / `OpenAI-Chat` / `Claude-Messages` |
-//! | no client key, no bodies, free lanes | `byApiKey` is the single `local-no-key` bucket; detail `request.messages` is `[]`, `response.content` is `""`; every `cost` is 0 |
+//! | no client key, no bodies, free lanes | `byApiKey` is the single `local-no-key` bucket; detail `request.messages` is `[]`, `response.content` is `""`; `cost` is the priced activity cost (0 for free/unpriced) |
 //!
 //! Consequences inherited from the originals, kept deliberately:
 //! a daily stats window (`<n>d`, `all`) reads the most recent
@@ -332,6 +332,7 @@ struct Bucket {
     prompt_tokens: i64,
     completion_tokens: i64,
     cached_tokens: i64,
+    cost: f64,
     last_used_ms: Option<i64>,
 }
 
@@ -341,6 +342,7 @@ impl Bucket {
         self.prompt_tokens += event.input_tokens;
         self.completion_tokens += event.output_tokens;
         self.cached_tokens += cached_of(event);
+        self.cost += event.cost;
         self.last_used_ms = Some(
             self.last_used_ms
                 .map_or(event.timestamp, |last| last.max(event.timestamp)),
@@ -491,7 +493,7 @@ fn bucket_json(bucket: &Bucket, daily: bool, with_errors: bool) -> Map<String, V
         json!(bucket.completion_tokens),
     );
     out.insert("cachedTokens".to_string(), json!(bucket.cached_tokens));
-    out.insert("cost".to_string(), json!(0));
+    out.insert("cost".to_string(), num(bucket.cost));
     if !daily && let Some(last) = bucket.last_used_ms {
         out.insert("lastUsed".to_string(), json!(rfc3339_s(last)));
     }
@@ -832,7 +834,7 @@ pub fn usage_stats_view(
         "totalPromptTokens": fold.by_provider.values().map(|b| b.prompt_tokens).sum::<i64>(),
         "totalCompletionTokens": fold.by_provider.values().map(|b| b.completion_tokens).sum::<i64>(),
         "totalCachedTokens": fold.by_provider.values().map(|b| b.cached_tokens).sum::<i64>(),
-        "totalCost": 0,
+        "totalCost": num(fold.by_provider.values().map(|b| b.cost).sum()),
         "byProvider": by_provider,
         "byModel": by_model,
         "byAccount": by_account,
@@ -920,6 +922,7 @@ fn model_family_name(model: &str) -> String {
 struct ChartBucket {
     label: String,
     tokens: i64,
+    cost: f64,
     by_model: BTreeMap<String, i64>,
 }
 
@@ -928,6 +931,7 @@ impl ChartBucket {
         Self {
             label,
             tokens: 0,
+            cost: 0.0,
             by_model: BTreeMap::new(),
         }
     }
@@ -935,6 +939,7 @@ impl ChartBucket {
     fn add(&mut self, event: &Event) {
         let tokens = event.input_tokens + event.output_tokens;
         self.tokens += tokens;
+        self.cost += event.cost;
         if tokens != 0 {
             *self
                 .by_model
@@ -1086,7 +1091,7 @@ pub fn usage_chart_view(events: &[Event], period: &str, now_ms: i64, tz: &Tz) ->
                 json!({
                     "label": bucket.label,
                     "tokens": bucket.tokens,
-                    "cost": 0,
+                    "cost": num(bucket.cost),
                     "byModel": bucket.by_model,
                 })
             })
@@ -1188,6 +1193,7 @@ struct GroupRow {
     errors: i64,
     prompt_tokens: i64,
     completion_tokens: i64,
+    cost: f64,
     last_used_ms: Option<i64>,
 }
 
@@ -1243,7 +1249,7 @@ fn dashboard_nodes(
         item.insert("score".to_string(), score.map_or(Value::Null, |v| json!(v)));
         item.insert("promptTokens".to_string(), json!(row.prompt_tokens));
         item.insert("completionTokens".to_string(), json!(row.completion_tokens));
-        item.insert("cost".to_string(), json!(0));
+        item.insert("cost".to_string(), num(row.cost));
         item.insert(
             "lastUsed".to_string(),
             json!(row.last_used_ms.map_or_else(String::new, rfc3339_s)),
@@ -1267,6 +1273,7 @@ pub fn usage_dashboard_view(events: &[Event], now_ms: i64, tz: &Tz) -> Value {
         errors: i64,
         prompt_tokens: i64,
         completion_tokens: i64,
+        cost: f64,
     }
     let mut days: BTreeMap<String, DayRow> = BTreeMap::new();
     for event in events {
@@ -1275,6 +1282,7 @@ pub fn usage_dashboard_view(events: &[Event], now_ms: i64, tz: &Tz) -> Value {
         if is_ok(event) {
             row.prompt_tokens += event.input_tokens;
             row.completion_tokens += event.output_tokens;
+            row.cost += event.cost;
         } else {
             row.errors += 1;
         }
@@ -1342,7 +1350,7 @@ pub fn usage_dashboard_view(events: &[Event], now_ms: i64, tz: &Tz) -> Value {
                 "date": key,
                 "requests": row.requests,
                 "tokens": row.prompt_tokens + row.completion_tokens,
-                "cost": 0,
+                "cost": num(row.cost),
             }));
         }
     }
@@ -1370,6 +1378,7 @@ pub fn usage_dashboard_view(events: &[Event], now_ms: i64, tz: &Tz) -> Value {
         row.requests += 1;
         row.prompt_tokens += event.input_tokens;
         row.completion_tokens += event.output_tokens;
+        row.cost += event.cost;
         row.last_used_ms = Some(
             row.last_used_ms
                 .map_or(event.timestamp, |last| last.max(event.timestamp)),
@@ -1395,6 +1404,7 @@ pub fn usage_dashboard_view(events: &[Event], now_ms: i64, tz: &Tz) -> Value {
             agg.errors += row.errors;
             agg.prompt_tokens += row.prompt_tokens;
             agg.completion_tokens += row.completion_tokens;
+            agg.cost += row.cost;
             agg.last_used_ms = match (agg.last_used_ms, row.last_used_ms) {
                 (Some(a), Some(b)) => Some(a.max(b)),
                 (a, b) => a.or(b),
@@ -1502,8 +1512,8 @@ fn detail_tokens(event: &Event) -> Value {
         "prompt_tokens": event.input_tokens,
         "completion_tokens": event.output_tokens,
         "cached_tokens": cached_of(event).max(0),
-        "cache_creation_input_tokens": 0,
-        "reasoning_tokens": 0,
+        "cache_creation_input_tokens": event.cache_creation_tokens.unwrap_or(0).max(0),
+        "reasoning_tokens": event.reasoning_tokens.unwrap_or(0).max(0),
     })
 }
 
@@ -1570,7 +1580,7 @@ pub fn request_details_view(
             // `cost,omitempty` under encoding/json/v2 does not
             // drop a zero float; combo and loopWarning are
             // empty strings and omitted.
-            item.insert("cost".to_string(), json!(0));
+            item.insert("cost".to_string(), num(event.cost));
             item.insert("protocol".to_string(), json!(protocol_of(&event.kind)));
             Value::Object(item)
         })
@@ -1645,7 +1655,7 @@ pub fn request_detail_view(events: &[Event], id: &str) -> (u16, Value) {
         "endedAt": rfc3339_ms(event.timestamp),
         "latency": { "ttft": 0, "total": event.duration_ms },
         "tokens": detail_tokens(event),
-        "cost": 0,
+        "cost": num(event.cost),
         "request": { "messages": [] },
         "response": response,
     });

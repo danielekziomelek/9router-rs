@@ -467,7 +467,6 @@ pub struct SecurityConfig {
     pub mode: String,
     pub allowed_upstreams: Vec<String>,
     pub allow_cross_provider_failover: bool,
-    pub unsafe_allow_non_loopback_bind: bool,
     pub dlp: String,
 }
 
@@ -541,7 +540,6 @@ fn default_security() -> SecurityConfig {
         mode: "normal".to_string(),
         allowed_upstreams: Vec::new(),
         allow_cross_provider_failover: true,
-        unsafe_allow_non_loopback_bind: false,
         dlp: "redact".to_string(),
     }
 }
@@ -842,8 +840,6 @@ pub fn normalize_security(raw: Option<&Json>) -> SecurityConfig {
         mode: mode.to_string(),
         allowed_upstreams: allowed,
         allow_cross_provider_failover: failover,
-        unsafe_allow_non_loopback_bind: field("unsafeAllowNonLoopbackBind")
-            == Some(&Json::Bool(true)),
         dlp: dlp.to_string(),
     }
 }
@@ -1361,8 +1357,14 @@ const CANONICAL_KEYS: &[&str] = &[
 
 /// Legacy-import state for `doctor`: whether the one-way
 /// import already ran (marker present) and how many numbered
-/// backups sit in the data dir. Backups are never overwritten
-/// or pruned by the importer; the count only grows.
+/// backups sit in the data dir. Retention bound (Pax
+/// critique): at most [`LEGACY_BACKUP_RETENTION`] backups are
+/// kept — they are credential-bearing, stale secrets must not
+/// accumulate; older ones are pruned after a successful
+/// import, newest kept.
+/// Max legacy-import backups retained (newest kept).
+pub const LEGACY_BACKUP_RETENTION: usize = 3;
+
 #[must_use]
 pub fn legacy_import_state(data_dir: &Path) -> (bool, usize) {
     let migrated = data_dir.join(".bansos-imported").exists();
@@ -1455,6 +1457,34 @@ pub fn import_legacy_bansos_config(data_dir: &Path, home: Option<&Path>) -> Vec<
             legacy.display(),
             canonical.display()
         ));
+        // Retention: prune oldest beyond bound (numbered
+        // suffix order; unsuffixed is oldest).
+        let mut backups: Vec<(u64, std::path::PathBuf)> = std::fs::read_dir(data_dir)
+            .map_or_default(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter_map(|entry| {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        let rest = name.strip_prefix("config.json.bansos-backup")?;
+                        let order = if rest.is_empty() {
+                            1
+                        } else {
+                            rest.strip_prefix('.')?.parse::<u64>().ok()?
+                        };
+                        Some((order, entry.path()))
+                    })
+                    .collect()
+            });
+        backups.sort();
+        while backups.len() > LEGACY_BACKUP_RETENTION {
+            let (_, oldest) = backups.remove(0);
+            if std::fs::remove_file(&oldest).is_ok() {
+                logs.push(format!(
+                    "pruned legacy backup {} (retention {LEGACY_BACKUP_RETENTION})",
+                    oldest.display()
+                ));
+            }
+        }
     }
     logs
 }
@@ -1794,9 +1824,8 @@ pub fn start_args(flags: Option<&Json>) -> Result<Vec<String>, String> {
         out.push("--bind".to_string());
         out.push(js_string(Some(bind)));
     }
-    if js_truthy(jsonv_get(flags, "unsafeAllowNonLoopback")) {
-        out.push("--unsafe-allow-non-loopback".to_string());
-    }
+    // unsafeAllowNonLoopback dropped 2026-12-23: no escape
+    // hatch while auth is off (bind gate in router-core).
     Ok(out)
 }
 
@@ -1839,6 +1868,14 @@ fn security_warnings(raw: Option<&Json>) -> Vec<String> {
             jsonv_string(raw_dlp)
         ));
     }
+    if jsonv_get(Some(raw), "unsafeAllowNonLoopbackBind").is_some() {
+        warnings.push(
+            "security.unsafeAllowNonLoopbackBind is dropped: non-loopback \
+             bind is refused while dashboard auth is off (no escape hatch); \
+             remove the setting"
+                .to_string(),
+        );
+    }
     warnings
 }
 
@@ -1855,7 +1892,21 @@ pub fn load_config_warnings(path: &str, content: Option<&[u8]>) -> Vec<String> {
     if !matches!(raw, Json::Object(_)) {
         return vec![invalid_object_warning(path)];
     }
-    security_warnings(jsonv_get(Some(&raw), "security"))
+    let mut warnings = security_warnings(jsonv_get(Some(&raw), "security"));
+    if let Some(Json::String(bind)) = jsonv_get(Some(&raw), "bind") {
+        match bind.parse::<std::net::IpAddr>() {
+            Err(_) => warnings.push(format!(
+                "bind {bind:?} is not an IP address (hostnames are rejected); \
+                 keeping loopback default"
+            )),
+            Ok(ip) if !ip.is_loopback() => warnings.push(format!(
+                "bind {bind} is non-loopback and will be refused while \
+                 dashboard auth is off"
+            )),
+            Ok(_) => {}
+        }
+    }
+    warnings
 }
 
 fn invalid_object_warning(path: &str) -> String {
@@ -1973,14 +2024,17 @@ mod tests {
         );
         assert_eq!(effective_bind(Some(br#"{"bind":5}"#), None), "5");
         let flags = parse_json(br#"{"port":1234,"unsafeAllowNonLoopback":true}"#).unwrap();
-        assert_eq!(
-            start_args(Some(&flags)).unwrap(),
-            ["--port", "1234", "--unsafe-allow-non-loopback"]
-        );
+        assert_eq!(start_args(Some(&flags)).unwrap(), ["--port", "1234"]);
         assert!(start_args(Some(&Json::Null)).is_err());
         let warnings = load_config_warnings("c.json", Some(br#"{"security":{"mode":"x"}}"#));
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("security.mode"));
+        let warnings = load_config_warnings(
+            "c.json",
+            Some(br#"{"security":{"unsafeAllowNonLoopbackBind":true}}"#),
+        );
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("dropped"), "{warnings:?}");
     }
 
     #[test]

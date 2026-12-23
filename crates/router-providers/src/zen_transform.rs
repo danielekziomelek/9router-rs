@@ -734,8 +734,33 @@ pub fn go_marshal(value: &Value) -> String {
     }
 }
 
+/// The Zen gate wire stays byte-stable: a foreign provider's
+/// encrypted reasoning blob (TR2 lowering carries it on the
+/// assistant message, Go parity) is stripped here, as
+/// `sanitize_responses_items` already does on the responses wire.
+fn strip_encrypted_content(body: &mut Value) {
+    let Some(messages) = as_array(obj_get(body, "messages")).cloned() else {
+        return;
+    };
+    if !messages
+        .iter()
+        .any(|m| obj_get(m, "encrypted_content").is_some())
+    {
+        return;
+    }
+    let out: Vec<Value> = messages
+        .into_iter()
+        .map(|mut m| {
+            obj_delete(&mut m, "encrypted_content");
+            m
+        })
+        .collect();
+    obj_set(body, "messages", Value::Array(out));
+}
+
 fn transform_zen_chat(body: &mut Value) {
     obj_set(body, "stream", Value::Bool(true));
+    strip_encrypted_content(body);
     ensure_fingerprint_tools(body, "chat");
     alias_caller_edit_tool(body);
     normalize_caller_read_key(body);
@@ -1179,6 +1204,19 @@ mod tests {
         assert!(text.contains("Working directory: /tmp"), "{text}");
         assert!(text.contains("\"name\":\"read\""), "{text}");
         assert!(text.contains("\"name\":\"shell\""), "{text}");
+    }
+
+    #[test]
+    fn chat_transform_strips_encrypted_content() {
+        let out = transform_request_body(
+            &body(
+                r#"{"model":"m","messages":[{"role":"assistant","content":"a","reasoning_content":"t","encrypted_content":"blob"},{"role":"user","content":"hi"}]}"#,
+            ),
+            "chat",
+        );
+        let text = go_marshal(&out);
+        assert!(!text.contains("encrypted_content"), "{text}");
+        assert!(text.contains("reasoning_content"), "{text}");
     }
 
     #[test]

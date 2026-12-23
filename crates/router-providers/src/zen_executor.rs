@@ -18,12 +18,17 @@ use router_translator::responses::chat_to_responses_body;
 use router_translator::value::Value;
 
 use crate::zen_catalog::{ModelDef, zen_classify_catalog};
-use crate::zen_identity::ZenIdentityStore;
 use crate::zen_transform::{normalize_go_body, retry_shape, transform_request_body};
 
 const MIN_REASONING_MAX_TOKENS: f64 = 8192.0;
 const REASONING_HEADROOM: f64 = 4096.0;
-/// Zen 429 fingerprint rotations per client request.
+/// Zen 429 fingerprint rotations per client request. Bound is 3:
+/// one rotation proves a burned session/identity, a second covers
+/// a colliding fresh identity, a third is the last cheap probe —
+/// beyond that a uniform 429 is quota-shaped and further churn
+/// only multiplies upstream load and latency before failover.
+/// Daily-limit and long Retry-After 429s never rotate at all
+/// (zero rotations, fixtured in `rotation_matrix`).
 pub const MAX_ZEN_ROTATIONS: u32 = 3;
 
 fn obj_get<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
@@ -344,49 +349,159 @@ pub struct ZenOutcome {
     pub rotations: u32,
 }
 
+/// Outbound gate-shape self-check before any 429 rotation: the
+/// transformed body must carry forced streaming, the `<env>` system
+/// block, and at least the read+shell allowlisted fingerprint
+/// tools. A shape-invalid 429 is our bug, not a burned session —
+/// rotating identity cannot fix it and only churns.
+#[must_use]
+pub fn gate_shape_ok(transformed: &Value) -> bool {
+    if obj_get(transformed, "stream") != Some(&Value::Bool(true)) {
+        return false;
+    }
+    let Some(Value::Array(messages)) = obj_get(transformed, "messages") else {
+        return false;
+    };
+    let has_env = messages.iter().any(|m| {
+        obj_get(m, "role") == Some(&Value::from("system"))
+            && match obj_get(m, "content") {
+                Some(Value::String(s)) => s.contains("</env>"),
+                Some(Value::Array(parts)) => parts.iter().any(|part| {
+                    matches!(obj_get(part, "text"), Some(Value::String(t)) if t.contains("</env>"))
+                }),
+                _ => false,
+            }
+    });
+    if !has_env {
+        return false;
+    }
+    let Some(Value::Array(tools)) = obj_get(transformed, "tools") else {
+        return false;
+    };
+    let names: Vec<String> = tools
+        .iter()
+        .filter_map(|tool| {
+            obj_get(tool, "name")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| {
+                    obj_get(tool, "function")
+                        .and_then(|f| obj_get(f, "name"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+        })
+        .collect();
+    names.iter().any(|n| n == "read") && names.iter().any(|n| n == "shell")
+}
+
+/// 429 rotation decision. Identity rotation on 429 is our kept
+/// improvement (Jayden 2026-12-23); this refines when it fires.
+/// Uniform Zen 429s are indistinguishable from quota, so the
+/// outbound shape is checked first and daily/long waits never churn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RotationDecision {
+    /// Rotate identity (after waiting `wait_ms`, bounded small).
+    Rotate { wait_ms: i64 },
+    /// Do not rotate; surface the 429 for failover/client retry.
+    NoRotate(&'static str),
+}
+
+/// Classify a Zen 429 for rotation. `rotations` already spent.
+#[must_use]
+pub fn rotation_decision(
+    shape_ok: bool,
+    rotations: u32,
+    resp_headers: &BTreeMap<String, String>,
+    resp_body: &[u8],
+) -> RotationDecision {
+    if !shape_ok {
+        return RotationDecision::NoRotate("shape-invalid");
+    }
+    if rotations >= MAX_ZEN_ROTATIONS {
+        return RotationDecision::NoRotate("bounded-attempts");
+    }
+    if resp_headers.get("x-should-retry").map(String::as_str) == Some("false") {
+        return RotationDecision::NoRotate("x-should-retry-false");
+    }
+    let body = String::from_utf8_lossy(resp_body).to_lowercase();
+    let wait = retry_after_ms(
+        resp_headers.get("retry-after").map_or("", String::as_str),
+        resp_headers
+            .get("retry-after-ms")
+            .map_or("", String::as_str),
+        &body,
+    );
+    if body.contains("daily") || wait.is_some_and(|ms| ms > 3_600_000) {
+        return RotationDecision::NoRotate("daily-limit");
+    }
+    let session_shaped = ["session", "identity", "fingerprint"]
+        .iter()
+        .any(|word| body.contains(word));
+    if session_shaped && rotations >= 1 {
+        return RotationDecision::NoRotate("session-shaped-once");
+    }
+    match wait {
+        Some(ms) if ms > 2_000 => RotationDecision::NoRotate("retry-after"),
+        Some(ms) => RotationDecision::Rotate { wait_ms: ms },
+        None => RotationDecision::Rotate { wait_ms: 0 },
+    }
+}
+
 /// Execute one Zen turn with 429 fingerprint rotation.
 ///
 /// `send` performs one HTTP POST (url, headers, payload) and returns
-/// (status, headers, body). Rotation only happens on the free lane
-/// (`free_auth`), while rotation is enabled, and while the upstream
-/// does not say `x-should-retry: false`; the final rotation reshapes
-/// to fingerprint tools and refreshes `prompt_cache_key`.
+/// (status, headers, body). `rotate` mints/adopts the next identity
+/// header set (lowercase keys, multi-value shape) — the caller
+/// owns the identity store lock and CAS generation, so execution
+/// itself never holds the lock across HTTP and parallel panel
+/// legs run truly concurrently. Rotation only happens on the
+/// free lane (`free_auth`), while rotation is enabled, and while
+/// the upstream does not say `x-should-retry: false`; the final
+/// rotation reshapes to fingerprint tools and refreshes
+/// `prompt_cache_key`.
 ///
 /// # Errors
 /// Propagates the first send error when no response was received; a
 /// send error mid-rotation surfaces as a 502 outcome, matching the
 /// original.
 #[allow(clippy::too_many_arguments)] // one recorded attempt loop
-pub async fn execute_zen<F, Fut>(
-    store: &mut ZenIdentityStore,
+pub async fn execute_zen<F, Fut, R, RFut>(
     url: &str,
     plan: &AttemptPlan,
     wire_api: &str,
     headers: BTreeMap<String, String>,
     free_auth: bool,
     rotation_disabled: bool,
-    now_ms: i64,
+    mut rotate: R,
     mut send: F,
 ) -> Result<ZenOutcome, String>
 where
     F: FnMut(String, BTreeMap<String, String>, Vec<u8>) -> Fut,
     Fut: std::future::Future<Output = Result<(u16, BTreeMap<String, String>, Vec<u8>), String>>,
+    R: FnMut(BTreeMap<String, Vec<String>>) -> RFut,
+    RFut: std::future::Future<Output = Result<BTreeMap<String, Vec<String>>, String>>,
 {
     let (mut status, mut resp_headers, mut resp_body) =
         send(url.to_string(), headers.clone(), plan.outbound.clone()).await?;
     let mut headers = headers;
     let mut rotations = 0;
-    while status == 429
-        && free_auth
-        && !rotation_disabled
-        && rotations < MAX_ZEN_ROTATIONS
-        && resp_headers.get("x-should-retry").map(String::as_str) != Some("false")
-    {
+    let shape_ok = gate_shape_ok(&plan.transformed);
+    while status == 429 && free_auth && !rotation_disabled {
+        let wait_ms = match rotation_decision(shape_ok, rotations, &resp_headers, &resp_body) {
+            RotationDecision::Rotate { wait_ms } => wait_ms,
+            RotationDecision::NoRotate(_) => break,
+        };
+        if wait_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(
+                u64::try_from(wait_ms).unwrap_or(0),
+            ));
+        }
         let prev: BTreeMap<String, Vec<String>> = headers
             .iter()
             .map(|(k, v)| (k.clone(), vec![v.clone()]))
             .collect();
-        let (rotated, _variant) = store.rotate(&prev, now_ms)?;
+        let rotated = rotate(prev).await?;
         headers = rotated
             .into_iter()
             .filter_map(|(k, vs)| vs.into_iter().next().map(|v| (k, v)))
@@ -480,6 +595,58 @@ mod tests {
             "{outbound}"
         );
         assert!(!outbound.contains(r#""messages""#), "{outbound}");
+    }
+
+    #[test]
+    fn rotation_matrix() {
+        let none = BTreeMap::new();
+        // Shape-invalid: never rotate (our bug, not burned session).
+        assert_eq!(
+            rotation_decision(false, 0, &none, b"rate limited"),
+            RotationDecision::NoRotate("shape-invalid")
+        );
+        // Session-shaped: rotate once, then stop.
+        assert_eq!(
+            rotation_decision(true, 0, &none, b"session rate limited"),
+            RotationDecision::Rotate { wait_ms: 0 }
+        );
+        assert_eq!(
+            rotation_decision(true, 1, &none, b"session rate limited"),
+            RotationDecision::NoRotate("session-shaped-once")
+        );
+        // Daily limit: no churn, surface for failover.
+        assert_eq!(
+            rotation_decision(true, 0, &none, b"daily limit reached"),
+            RotationDecision::NoRotate("daily-limit")
+        );
+        // Standard: short Retry-After waits then rotates; long honoured.
+        let short = BTreeMap::from([("retry-after".to_string(), "1".to_string())]);
+        assert_eq!(
+            rotation_decision(true, 0, &short, b"slow down"),
+            RotationDecision::Rotate { wait_ms: 1000 }
+        );
+        let long = BTreeMap::from([("retry-after".to_string(), "60".to_string())]);
+        assert_eq!(
+            rotation_decision(true, 0, &long, b"slow down"),
+            RotationDecision::NoRotate("retry-after")
+        );
+        // Bounded attempts + upstream no-retry.
+        assert_eq!(
+            rotation_decision(true, MAX_ZEN_ROTATIONS, &none, b"slow down"),
+            RotationDecision::NoRotate("bounded-attempts")
+        );
+        let no = BTreeMap::from([("x-should-retry".to_string(), "false".to_string())]);
+        assert_eq!(
+            rotation_decision(true, 0, &no, b"slow down"),
+            RotationDecision::NoRotate("x-should-retry-false")
+        );
+        // Gate shape: transformed attempt passes; raw body fails.
+        let body =
+            parse_request_body(r#"{"model":"x","messages":[{"role":"user","content":"hi"}]}"#)
+                .expect("parse");
+        let plan = attempt_plan(&body, "m1", "chat", 0, false, "ses_1");
+        assert!(gate_shape_ok(&plan.transformed));
+        assert!(!gate_shape_ok(&body));
     }
 
     #[test]

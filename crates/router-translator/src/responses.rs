@@ -845,6 +845,7 @@ pub(crate) fn next_resp_seq() -> i64 {
 
 /// Render a chat completion as a Responses response object.
 #[must_use]
+#[allow(clippy::too_many_lines)] // one response-object assembly, Go-shaped
 pub fn render_response(chat_json: &Value, model: &str) -> Value {
     let choices = get(chat_json, "choices");
     let choice = if is_arr(&choices) && !items(&choices).is_empty() {
@@ -865,7 +866,7 @@ pub fn render_response(chat_json: &Value, model: &str) -> Value {
         direct
     };
     let mut output: Vec<Value> = Vec::new();
-    if !text.is_empty() || tool_calls.is_empty() {
+    if !text.is_empty() {
         output.push(obj(vec![
             mem("type", str_val("message")),
             mem("status", str_val("completed")),
@@ -900,31 +901,51 @@ pub fn render_response(chat_json: &Value, model: &str) -> Value {
             ),
         ]));
     }
+    // Usage twin: Go ChatResponseToResponses replays through the
+    // stream translator, so non-stream usage is the stream
+    // toResponsesUsage shape (details, cache-write fold, zero
+    // prompt/completion/cached members), not a bare triple.
     let usage = coalesce(get(chat_json, "usage"), obj(Vec::new()));
-    let in_tok = coalesce(get(&usage, "prompt_tokens"), Value::from(0_i64));
-    let out_tok = coalesce(get(&usage, "completion_tokens"), Value::from(0_i64));
-    let total = usage_total(&usage, &in_tok, &out_tok);
+    let in_tok = go_int64(get(&usage, "prompt_tokens").as_f64().unwrap_or(0.0));
+    let out_tok = go_int64(get(&usage, "completion_tokens").as_f64().unwrap_or(0.0));
+    let usage = crate::stream::responses_usage(in_tok, out_tok, &usage);
     let seq = next_resp_seq();
     let id = format!("resp_{}{}", base36_of(now_milli()), base36_of(seq));
     #[allow(clippy::cast_precision_loss)]
     let created_at = go_int64(now_milli() as f64 / 1000.0);
-    obj(vec![
+    // Go applyFinishReasonIncomplete: length/content_filter
+    // turns are incomplete, not completed.
+    let finish_val = get(&choice, "finish_reason");
+    let finish = str_or(&finish_val, "");
+    let incomplete_reason = match finish {
+        "length" => Some("max_output_tokens"),
+        "content_filter" => Some("content_filter"),
+        _ => None,
+    };
+    let mut members = vec![
         mem("id", str_val(&id)),
         mem("object", str_val("response")),
         mem("created_at", Value::from(created_at)),
         mem("model", str_val(model)),
-        mem("status", str_val("completed")),
-        mem("output", Value::Array(output)),
-        mem("parallel_tool_calls", Value::Bool(true)),
         mem(
-            "usage",
-            obj(vec![
-                mem("input_tokens", in_tok),
-                mem("output_tokens", out_tok),
-                mem("total_tokens", total),
-            ]),
+            "status",
+            str_val(if incomplete_reason.is_some() {
+                "incomplete"
+            } else {
+                "completed"
+            }),
         ),
-    ])
+    ];
+    if let Some(reason) = incomplete_reason {
+        members.push(mem(
+            "incomplete_details",
+            obj(vec![mem("reason", str_val(reason))]),
+        ));
+    }
+    members.push(mem("output", Value::Array(output)));
+    members.push(mem("parallel_tool_calls", Value::Bool(true)));
+    members.push(mem("usage", usage));
+    obj(members)
 }
 
 // ---------- ParseResponsesTurn ----------
@@ -980,9 +1001,11 @@ fn responses_tools_to_internal(tools: &Value) -> Option<Value> {
                     }
                 }
                 "custom" => {
+                    // Go convertResponsesTool strips `functions.`
+                    // and drops blank names.
                     let name = as_str(&get(t, "name")).unwrap_or("").to_string();
-                    let name = name.as_str();
-                    if name.is_empty() {
+                    let name = name.strip_prefix("functions.").unwrap_or(&name);
+                    if name.trim().is_empty() {
                         continue;
                     }
                     let mut tool = obj(vec![mem("name", str_val(name))]);
@@ -1011,14 +1034,23 @@ fn responses_tools_to_internal(tools: &Value) -> Option<Value> {
                 }
                 "function" => {
                     // Flat or already-chat {function:{...}} shape.
-                    let inner = if is_obj(&get(t, "function")) {
+                    // (is_obj counts undefined as object; a missing
+                    // `function` member must stay flat.)
+                    let chat_shaped = matches!(get(t, "function"), Value::Object(_));
+                    let inner = if chat_shaped {
                         get(t, "function")
                     } else {
                         t.clone()
                     };
                     let name = as_str(&get(&inner, "name")).unwrap_or("").to_string();
-                    let name = name.as_str();
-                    if name.is_empty() {
+                    // Go strips `functions.` on flat declarations;
+                    // already-chat tools pass through verbatim.
+                    let name = if chat_shaped {
+                        name.as_str()
+                    } else {
+                        name.strip_prefix("functions.").unwrap_or(&name)
+                    };
+                    if name.trim().is_empty() {
                         continue;
                     }
                     let mut tool = obj(vec![mem("name", str_val(name))]);
@@ -1078,69 +1110,91 @@ fn reasoning_item_text(item: &Value) -> String {
 fn resp_blocks_to_text(blocks: &[Value]) -> String {
     blocks
         .iter()
-        .map(|b| {
-            if str_or(&get(b, "type"), "") == "text" {
-                str_or(&get(b, "text"), "").to_string()
-            } else {
-                "[image]".to_string()
-            }
+        .filter_map(|b| match str_or(&get(b, "type"), "") {
+            "text" => as_str(&get(b, "text")).map(str::to_string),
+            "image_url" => Some("[image]".to_string()),
+            _ => None,
         })
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-/// Map a string or typed parts to a string or content blocks;
-/// `Err` carries the original's error message.
-fn responses_content(content: &Value) -> Result<Value, &'static str> {
-    if let Some(s) = as_str(content) {
-        return Ok(str_val(s));
+/// Last member wins, as in Go's decoded-JSON maps.
+fn last_member<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    match value {
+        Value::Object(members) => members.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v),
+        _ => None,
     }
-    if is_arr(content) {
-        let mut blocks: Vec<Value> = Vec::new();
-        for c in items(content) {
-            if !is_obj(&c) && !is_arr(&c) {
-                continue;
-            }
-            if let Some(s) = as_str(&get(&c, "text")) {
-                blocks.push(obj(vec![
-                    mem("type", str_val("text")),
-                    mem("text", str_val(s)),
-                ]));
-            } else if str_or(&get(&c, "type"), "") == "input_image"
-                || matches!(get(&c, "image_url"), Value::String(_))
-            {
-                let mut url = get(&c, "image_url");
-                if !matches!(url, Value::String(_)) {
-                    url = get(&url, "url");
+}
+
+/// Go `convertResponsesContent` @`82f140b`: a string passes
+/// through; a part array converts `input_text`/`output_text` to
+/// chat text parts (text verbatim, `null` when absent) and
+/// `input_image` to `image_url` (`image_url`, else `file_id`,
+/// else `""`; `detail` else `"auto"`), and forwards every other
+/// part untouched (`null` parts become `{}` in Go's map slice).
+/// Anything else — scalar, object, or an array holding a
+/// non-object part, which Go's `[]map[string]any` decode refuses
+/// — is forwarded as-is; missing content is `null`.
+fn responses_content(content: &Value) -> Value {
+    let Value::Array(parts) = content else {
+        return if matches!(content, Value::Undefined) {
+            Value::Null
+        } else {
+            content.clone()
+        };
+    };
+    if !parts
+        .iter()
+        .all(|part| matches!(part, Value::Object(_) | Value::Null))
+    {
+        return content.clone();
+    }
+    Value::Array(
+        parts
+            .iter()
+            .map(|part| {
+                if matches!(part, Value::Null) {
+                    return obj(Vec::new());
                 }
-                if let Some(s) = as_str(&url)
-                    && !s.is_empty()
-                {
-                    blocks.push(obj(vec![
-                        mem("type", str_val("image_url")),
-                        mem("url", str_val(s)),
-                    ]));
+                match last_member(part, "type").and_then(Value::as_str) {
+                    Some("input_text" | "output_text") => obj(vec![
+                        mem("type", str_val("text")),
+                        mem(
+                            "text",
+                            last_member(part, "text").cloned().unwrap_or(Value::Null),
+                        ),
+                    ]),
+                    Some("input_image") => {
+                        let mut url = last_member(part, "image_url")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if url.is_empty()
+                            && let Some(file_id) =
+                                last_member(part, "file_id").and_then(Value::as_str)
+                        {
+                            url = file_id;
+                        }
+                        let detail = last_member(part, "detail")
+                            .and_then(Value::as_str)
+                            .filter(|d| !d.is_empty())
+                            .unwrap_or("auto");
+                        obj(vec![
+                            mem("type", str_val("image_url")),
+                            mem(
+                                "image_url",
+                                obj(vec![
+                                    mem("url", str_val(url)),
+                                    mem("detail", str_val(detail)),
+                                ]),
+                            ),
+                        ])
+                    }
+                    _ => part.clone(),
                 }
-            }
-        }
-        let mut texts: Vec<String> = Vec::new();
-        let mut all_text = true;
-        for b in &blocks {
-            if str_or(&get(b, "type"), "") != "text" {
-                all_text = false;
-                break;
-            }
-            texts.push(str_or(&get(b, "text"), "").to_string());
-        }
-        if all_text {
-            return Ok(str_val(&texts.join("\n")));
-        }
-        return Ok(Value::Array(blocks));
-    }
-    if nullish(content) {
-        return Ok(str_val(""));
-    }
-    Err("unsupported responses content shape")
+            })
+            .collect(),
+    )
 }
 
 const SKIPPED_INPUT_ITEMS: [&str; 5] = [
@@ -1151,8 +1205,186 @@ const SKIPPED_INPUT_ITEMS: [&str; 5] = [
     "image_generation_call",
 ];
 
+/// Go `responsesItemLacksRole` @`82f140b` (`LiteLLM` rule): malformed
+/// when role is missing, null or empty and the item is either a
+/// typed message, or a typeless item carrying content. Typed tool
+/// calls/results, reasoning and role-only items keep their handling;
+/// a non-string role is refused by the shape gate above, never
+/// forwarded upstream.
+fn responses_item_lacks_role(item: &Value) -> bool {
+    if !matches!(item, Value::Object(_)) {
+        return false;
+    }
+    if let Some(role) = item.get("role")
+        && !matches!(role, Value::Null)
+        && role.as_str() != Some("")
+    {
+        return false;
+    }
+    if let Some(item_type) = item.get("type")
+        && !matches!(item_type, Value::Null)
+    {
+        return item_type.as_str() == Some("message");
+    }
+    item.get("content").is_some()
+}
+
+/// Go `markCustomTool` @`82f140b`: strip `functions.`, dedup
+/// preserving first-seen order (history, then body tools, then
+/// `additional_tools` — `consumeItems` runs before `applyTools`).
+fn mark_custom_tool(names: &mut Vec<String>, name: &str) {
+    let name = name.strip_prefix("functions.").unwrap_or(name);
+    if !name.is_empty() && !names.iter().any(|n| n == name) {
+        names.push(name.to_string());
+    }
+}
+
+/// Go `applyTools`/`unpackTool`/`convertResponsesTool` custom-name
+/// collection @`82f140b`: namespace children unpack depth-first
+/// (`tools`, then `functions`, then `items`); a declaration
+/// carrying a `function` member is already chat-shaped and never
+/// marks, even when typed `custom`; blank names never mark.
+/// Duplicate keys are last-wins, as in Go's decoded maps.
+fn collect_custom_tool_names(tools: &[Value], names: &mut Vec<String>) {
+    for tool in tools {
+        if !matches!(tool, Value::Object(_)) {
+            continue;
+        }
+        let tool_type = last_member(tool, "type").and_then(Value::as_str);
+        if tool_type == Some("namespace") {
+            for key in ["tools", "functions", "items"] {
+                if let Some(Value::Array(sub)) = last_member(tool, key) {
+                    collect_custom_tool_names(sub, names);
+                }
+            }
+            continue;
+        }
+        if last_member(tool, "function").is_some() || tool_type != Some("custom") {
+            continue;
+        }
+        let name = last_member(tool, "name")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let name = name.strip_prefix("functions.").unwrap_or(name);
+        if !name.trim().is_empty() {
+            mark_custom_tool(names, name);
+        }
+    }
+}
+
+/// Go `consumeItems` result: lowered messages, the raw
+/// `additional_tools` declarations the input carried (appended
+/// after body tools by `applyTools`), and the custom tool names
+/// history marked (`custom_tool_call`, or a `functions.`-prefixed
+/// `function_call`).
+struct ResponsesInputLowering {
+    messages: Vec<Value>,
+    additional_tools: Vec<Value>,
+    custom_tool_names: Vec<String>,
+}
+
+/// Go `normalizeResponsesInput` shape gate @`82f140b`, fail-closed:
+/// Go decodes array items into the typed `ResponsesInputItem`
+/// struct and, on any shape error (input neither string nor
+/// array, non-object item, non-string typed field, malformed
+/// `summary`/`tools`), returns the original body unconverted —
+/// the fail-open remainder. Here the same shapes reject locally
+/// (400 via the handler) and are never forwarded unconverted,
+/// the missing-role slice's documented divergence pattern.
+/// `null` decodes to Go's zero value everywhere, so it passes;
+/// duplicate keys are last-wins, as in Go's decode.
+fn responses_input_shape_error(input: &Value) -> Option<String> {
+    fn string_field(item: &Value, i: usize, field: &str) -> Option<String> {
+        match last_member(item, field) {
+            Some(value) if !matches!(value, Value::Null | Value::String(_)) => {
+                Some(format!("responses input[{i}].{field} must be a string"))
+            }
+            _ => None,
+        }
+    }
+    let Value::Array(items) = input else {
+        return match input {
+            Value::String(_) => None,
+            _ => Some("responses input must be a string or array".to_string()),
+        };
+    };
+    for (i, item) in items.iter().enumerate() {
+        match item {
+            Value::Null => continue,
+            Value::Object(_) => {}
+            _ => return Some(format!("responses input[{i}] must be an object")),
+        }
+        for field in [
+            "type",
+            "role",
+            "name",
+            "call_id",
+            "arguments",
+            "encrypted_content",
+        ] {
+            if let Some(err) = string_field(item, i, field) {
+                return Some(err);
+            }
+        }
+        if let Some(summary) = last_member(item, "summary")
+            && !matches!(summary, Value::Null)
+        {
+            let Value::Array(parts) = summary else {
+                return Some(format!("responses input[{i}].summary must be an array"));
+            };
+            for (j, part) in parts.iter().enumerate() {
+                match part {
+                    Value::Null => continue,
+                    Value::Object(_) => {}
+                    _ => {
+                        return Some(format!(
+                            "responses input[{i}].summary[{j}] must be an object"
+                        ));
+                    }
+                }
+                for field in ["type", "text"] {
+                    if let Some(value) = last_member(part, field)
+                        && !matches!(value, Value::Null | Value::String(_))
+                    {
+                        return Some(format!(
+                            "responses input[{i}].summary[{j}].{field} must be a string"
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(tools) = last_member(item, "tools")
+            && !matches!(tools, Value::Null)
+        {
+            let Value::Array(declared) = tools else {
+                return Some(format!("responses input[{i}].tools must be an array"));
+            };
+            for (j, tool) in declared.iter().enumerate() {
+                if !matches!(tool, Value::Null | Value::Object(_)) {
+                    return Some(format!("responses input[{i}].tools[{j}] must be an object"));
+                }
+            }
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_lines)] // one recorded conversion pass
-fn responses_input_to_messages(input: &Value) -> Result<Vec<Value>, &'static str> {
+fn responses_input_to_messages(input: &Value) -> Result<ResponsesInputLowering, String> {
+    if let Some(err) = responses_input_shape_error(input) {
+        return Err(err);
+    }
+    // Go `rejectResponsesMissingRole`: array form only, first
+    // offending index named, before any conversion.
+    if let Value::Array(input_items) = input {
+        for (i, item) in input_items.iter().enumerate() {
+            if responses_item_lacks_role(item) {
+                return Err(format!(
+                    "missing message role: Missing required parameter: 'input[{i}].role'"
+                ));
+            }
+        }
+    }
     let input_items: Vec<Value> = if let Some(s) = as_str(input) {
         // Go: blank input becomes "..." (upstream rejects empty).
         let text = if s.trim().is_empty() { "..." } else { s };
@@ -1175,17 +1407,49 @@ fn responses_input_to_messages(input: &Value) -> Result<Vec<Value>, &'static str
     };
 
     let mut messages: Vec<Value> = Vec::new();
-    // Reasoning items precede the assistant output they belong to.
+    let mut additional_tools: Vec<Value> = Vec::new();
+    let mut custom_tool_names: Vec<String> = Vec::new();
+    // Reasoning items precede the assistant output they belong to;
+    // the encrypted blob rides along as continuity data (Go
+    // `reasoningEnc`, last non-empty wins), never as visible text.
     let mut thinking = String::new();
+    let mut encrypted = String::new();
     for item in &input_items {
+        // Go: a null item decodes to the zero item and matches
+        // no consumeItems case — skipped, not refused.
+        if matches!(item, Value::Null) {
+            continue;
+        }
         if !is_obj(item) && !is_arr(item) {
-            return Err("unsupported responses input item");
+            return Err("unsupported responses input item".to_string());
         }
         let item_type = str_or(&get(item, "type"), "").to_string();
         if SKIPPED_INPUT_ITEMS.contains(&item_type.as_str()) {
             continue;
         }
+        // Go consumeItems: a typeless item with neither role nor
+        // content matches no case and is skipped, not refused.
+        if matches!(item, Value::Object(_))
+            && (!has(item, "type") || matches!(get(item, "type"), Value::Null))
+            && !has(item, "content")
+            && matches!(as_str(&get(item, "role")), None | Some(""))
+        {
+            continue;
+        }
+        if item_type == "additional_tools" {
+            // Go appends item.Tools verbatim; conversion (and
+            // nameless/hosted drops) happens with body tools.
+            if is_arr(&get(item, "tools")) {
+                additional_tools.extend(items(&get(item, "tools")));
+            }
+            continue;
+        }
         if item_type == "reasoning" {
+            if let Some(blob) = as_str(&get(item, "encrypted_content"))
+                && !blob.is_empty()
+            {
+                encrypted = blob.to_string();
+            }
             let text = reasoning_item_text(item);
             if !text.is_empty() {
                 if thinking.is_empty() {
@@ -1219,8 +1483,14 @@ fn responses_input_to_messages(input: &Value) -> Result<Vec<Value>, &'static str
                 .strip_prefix("functions.")
                 .unwrap_or(raw_name)
                 .to_string();
-            if name.is_empty() {
+            // Go consumeToolCall: a blank name is skipped, and a
+            // custom call (or `functions.`-prefixed function call)
+            // marks the name custom for the reply conversion.
+            if name.trim().is_empty() {
                 continue;
+            }
+            if item_type == "custom_tool_call" || raw_name.starts_with("functions.") {
+                mark_custom_tool(&mut custom_tool_names, &name);
             }
             let arguments = if item_type == "custom_tool_call" {
                 // Go wraps custom input as {"input": …}.
@@ -1240,9 +1510,12 @@ fn responses_input_to_messages(input: &Value) -> Result<Vec<Value>, &'static str
                 mem("name", str_val(&name)),
                 mem("arguments", str_val(&arguments)),
             ]);
-            let merge = messages
-                .last()
-                .is_some_and(|last| str_or(&get(last, "role"), "") == "assistant");
+            // Go flushAssistant: consecutive calls collapse into
+            // one assistant turn, but a call after an assistant
+            // message starts a new turn.
+            let merge = messages.last().is_some_and(|last| {
+                str_or(&get(last, "role"), "") == "assistant" && is_arr(&get(last, "toolCalls"))
+            });
             if merge {
                 let last = messages.last().cloned().unwrap_or(Value::Null);
                 let mut existing = if is_arr(&get(&last, "toolCalls")) {
@@ -1260,21 +1533,30 @@ fn responses_input_to_messages(input: &Value) -> Result<Vec<Value>, &'static str
                     mem("content", str_val("")),
                 ]));
             }
-            claim_thinking(&mut messages, &mut thinking);
+            if !merge {
+                // Go attachReasoning runs only when the assistant
+                // turn is created; reasoning between calls of one
+                // turn stays buffered for the next assistant turn.
+                claim_thinking(&mut messages, &mut thinking, &mut encrypted);
+            }
             continue;
         }
 
         let Some(role) = as_str(&get(item, "role")).map(str::to_string) else {
-            return Err("responses input item missing role");
+            return Err("responses input item missing role".to_string());
         };
-        let content = responses_content(&get(item, "content"))?;
+        let content = responses_content(&get(item, "content"));
         if role == "tool" {
+            thinking.clear();
+            encrypted.clear();
             let call_id = as_str(&get(item, "tool_call_id"))
                 .unwrap_or("unknown")
                 .to_string();
-            let text = match as_str(&content) {
-                Some(s) => s.to_string(),
-                None => resp_blocks_to_text(&items(&content)),
+            let text = match &content {
+                Value::String(s) => s.clone(),
+                Value::Array(blocks) => resp_blocks_to_text(blocks),
+                Value::Null => String::new(),
+                other => js_stringify(other),
             };
             messages.push(obj(vec![
                 mem("role", str_val("tool")),
@@ -1289,29 +1571,51 @@ fn responses_input_to_messages(input: &Value) -> Result<Vec<Value>, &'static str
             mem("content", content),
         ]));
         if is_assistant {
-            claim_thinking(&mut messages, &mut thinking);
+            claim_thinking(&mut messages, &mut thinking, &mut encrypted);
+        } else {
+            // Go discardReasoning: a non-assistant turn drops the
+            // buffered reasoning instead of inheriting it later.
+            thinking.clear();
+            encrypted.clear();
         }
     }
-    Ok(messages)
+    Ok(ResponsesInputLowering {
+        messages,
+        additional_tools,
+        custom_tool_names,
+    })
 }
 
-fn claim_thinking(messages: &mut [Value], thinking: &mut String) {
-    if thinking.is_empty() {
+fn claim_thinking(messages: &mut [Value], thinking: &mut String, encrypted: &mut String) {
+    if thinking.is_empty() && encrypted.is_empty() {
         return;
     }
     let idx = messages.len() - 1;
-    let claimed = match as_str(&get(&messages[idx], "thinking")) {
-        Some(existing) if !existing.is_empty() => format!("{existing}\n{thinking}"),
-        _ => thinking.clone(),
-    };
-    messages[idx] = with(&messages[idx].clone(), "thinking", str_val(&claimed));
-    thinking.clear();
+    if !thinking.is_empty() {
+        let claimed = match as_str(&get(&messages[idx], "thinking")) {
+            Some(existing) if !existing.is_empty() => format!("{existing}\n{thinking}"),
+            _ => thinking.clone(),
+        };
+        messages[idx] = with(&messages[idx].clone(), "thinking", str_val(&claimed));
+        thinking.clear();
+    }
+    if !encrypted.is_empty() {
+        messages[idx] = with(
+            &messages[idx].clone(),
+            "encryptedContent",
+            str_val(encrypted),
+        );
+        encrypted.clear();
+    }
 }
 
 /// Validate a Responses request turn and convert its input to
 /// internal messages: `{ok, value:{model, system?, messages, tools?,
-/// maxTokens?, reasoningEffort?, stream}}` or `{ok:false, error}`.
+/// customToolNames?, maxTokens?, reasoningEffort?, stream}}` or
+/// `{ok:false, error}`. `customToolNames` is translator-only
+/// threading for the reply encoder; it never reaches a provider.
 #[must_use]
+#[allow(clippy::too_many_lines)] // one recorded conversion pass
 pub fn parse_responses_turn(body: &Value) -> Value {
     if !is_obj(body) && !is_arr(body) {
         return err_result("request body must be a JSON object");
@@ -1323,16 +1627,37 @@ pub fn parse_responses_turn(body: &Value) -> Value {
     if !has(body, "input") {
         return err_result("missing required field: input");
     }
-    let messages = match responses_input_to_messages(&get(body, "input")) {
-        Ok(messages) => messages,
-        Err(msg) => return err_result(msg),
+    let ResponsesInputLowering {
+        messages,
+        additional_tools,
+        mut custom_tool_names,
+    } = match responses_input_to_messages(&get(body, "input")) {
+        Ok(lowering) => lowering,
+        Err(msg) => return err_result(&msg),
     };
+    // Go CustomToolNames threading: declarations mark after
+    // history, body tools before additional_tools, and the
+    // allowed_tools filter below cannot unmark a name. The names
+    // travel on the turn only — never into the provider body.
+    if let Value::Array(declared) = get(body, "tools") {
+        collect_custom_tool_names(&declared, &mut custom_tool_names);
+    }
+    collect_custom_tool_names(&additional_tools, &mut custom_tool_names);
     let mut value = obj(vec![mem("model", str_val(&model))]);
     if let Some(system) = responses_instructions(&get(body, "instructions")) {
         value = with(&value, "system", str_val(&system));
     }
     value = with(&value, "messages", Value::Array(messages));
+    // Go applyTools: body tools first, then additional_tools,
+    // converted together before the allowed_tools filter.
     let mut tools = responses_tools_to_internal(&get(body, "tools"));
+    if !additional_tools.is_empty()
+        && let Some(extra) = responses_tools_to_internal(&Value::Array(additional_tools))
+    {
+        let mut merged = tools.as_ref().map_or_default(items);
+        merged.extend(items(&extra));
+        tools = Some(Value::Array(merged));
+    }
     // Go allowed_tools: fail-closed filter + mode mapping.
     let choice = get(body, "tool_choice");
     let mut tool_choice: Option<Value> = None;
@@ -1371,6 +1696,13 @@ pub fn parse_responses_turn(body: &Value) -> Value {
     }
     if let Some(tools) = tools {
         value = with(&value, "tools", tools);
+    }
+    if !custom_tool_names.is_empty() {
+        value = with(
+            &value,
+            "customToolNames",
+            Value::Array(custom_tool_names.iter().map(|name| str_val(name)).collect()),
+        );
     }
     if let Some(tc) = tool_choice {
         value = with(&value, "toolChoice", tc);
@@ -1453,6 +1785,195 @@ mod tests {
             sanitized.to_json_string(),
             r#"{"messages":[{"role":"system","content":"x"}]}"#
         );
+    }
+
+    /// TR2 missing-role exact rule, recorded from real Go
+    /// `ResponsesToChatRequest` @`82f140b` (18 cases, evidence
+    /// local only). Go passthrough shapes (non-string role/type,
+    /// non-object item: normalize fails, body unconverted) stay a
+    /// local reject here — fail-open remainder, never forwarded.
+    #[test]
+    fn missing_role_exact_rule() {
+        let reject = [
+            (
+                r#"{"model":"m","input":[{"type":"message","content":[{"type":"input_text","text":"hi"}]}]}"#,
+                "input[0].role",
+            ),
+            (
+                r#"{"model":"m","input":[{"type":"message","role":null,"content":"hi"}]}"#,
+                "input[0].role",
+            ),
+            (
+                r#"{"model":"m","input":[{"type":"message","role":"","content":"hi"}]}"#,
+                "input[0].role",
+            ),
+            (
+                r#"{"model":"m","input":[{"content":[{"type":"input_text","text":"hi"}]}]}"#,
+                "input[0].role",
+            ),
+            (
+                r#"{"model":"m","input":[{"type":"message","role":"user","content":"ok"},{"content":"hi"}]}"#,
+                "input[1].role",
+            ),
+            (
+                r#"{"model":"m","input":[{"type":null,"content":"hi"}]}"#,
+                "input[0].role",
+            ),
+            (
+                r#"{"model":"m","input":[{"content":null}]}"#,
+                "input[0].role",
+            ),
+        ];
+        for (body, param) in reject {
+            let turn = parse_responses_turn(&parse(body));
+            assert_eq!(
+                turn.to_json_string(),
+                format!(
+                    r#"{{"ok":false,"error":"missing message role: Missing required parameter: '{param}'"}}"#
+                ),
+                "{body}"
+            );
+        }
+        // Typeless item without content is skipped (Go consumeItems
+        // matches no case), the valid message still converts.
+        let turn = parse_responses_turn(&parse(
+            r#"{"model":"m","input":[{"id":"item_1"},{"type":"message","role":"user","content":"hi"}]}"#,
+        ));
+        assert_eq!(
+            turn.to_json_string(),
+            r#"{"ok":true,"value":{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":false}}"#
+        );
+        // Tool/reasoning items carry no role and still convert.
+        for body in [
+            r#"{"model":"m","input":[{"type":"function_call","call_id":"c1","name":"f","arguments":"{}"},{"type":"function_call_output","call_id":"c1","output":"x"}]}"#,
+            r#"{"model":"m","input":[{"type":"reasoning","summary":[{"type":"summary_text","text":"thinking"}]},{"type":"message","role":"user","content":"hi"}]}"#,
+            r#"{"model":"m","input":[{"role":"user","content":"hi"}]}"#,
+        ] {
+            let turn = parse_responses_turn(&parse(body));
+            assert!(turn.to_json_string().starts_with(r#"{"ok":true"#), "{body}");
+        }
+    }
+
+    #[test]
+    fn fail_open_shape_errors_reject_locally() {
+        // Go normalizeResponsesInput @82f140b: these shapes fail
+        // the typed decode and Go forwards the body unconverted;
+        // here they reject locally, never forwarded.
+        for body in [
+            r#"{"model":"m","input":42}"#,
+            r#"{"model":"m","input":true}"#,
+            r#"{"model":"m","input":null}"#,
+            r#"{"model":"m","input":{"role":"user","content":"hi"}}"#,
+            r#"{"model":"m","input":["hi"]}"#,
+            r#"{"model":"m","input":[[{"role":"user"}]]}"#,
+            r#"{"model":"m","input":[{"type":7,"role":"user","content":"hi"}]}"#,
+            r#"{"model":"m","input":[{"role":7,"content":"hi"}]}"#,
+            r#"{"model":"m","input":[{"type":"function_call","call_id":7,"name":"f","arguments":"{}"}]}"#,
+            r#"{"model":"m","input":[{"type":"function_call","call_id":"c","name":7,"arguments":"{}"}]}"#,
+            r#"{"model":"m","input":[{"type":"function_call","call_id":"c","name":"f","arguments":{"a":1}}]}"#,
+            r#"{"model":"m","input":[{"type":"reasoning","encrypted_content":7}]}"#,
+            r#"{"model":"m","input":[{"type":"reasoning","summary":"x"}]}"#,
+            r#"{"model":"m","input":[{"type":"reasoning","summary":[{"text":7}]}]}"#,
+            r#"{"model":"m","input":[{"type":"additional_tools","tools":{}}]}"#,
+            r#"{"model":"m","input":[{"type":"additional_tools","tools":[7]}]}"#,
+            // Duplicate keys: Go decode is last-wins, so the bad
+            // second role is the shape error.
+            r#"{"model":"m","input":[{"role":"user","role":7,"content":"hi"}]}"#,
+        ] {
+            let turn = parse_responses_turn(&parse(body));
+            assert!(
+                turn.to_json_string().starts_with(r#"{"ok":false"#),
+                "{body} -> {}",
+                turn.to_json_string()
+            );
+        }
+        // Null decodes to Go's zero value: null item skipped,
+        // null typed fields are absent, not errors.
+        for body in [
+            r#"{"model":"m","input":[null,{"role":"user","content":"hi"}]}"#,
+            r#"{"model":"m","input":[{"type":null,"role":"user","content":"hi"}]}"#,
+            r#"{"model":"m","input":[{"type":"reasoning","summary":[null,{"type":null,"text":null}],"encrypted_content":null},{"role":"user","content":"hi"}]}"#,
+            r#"{"model":"m","input":[{"type":"additional_tools","tools":[null]}]}"#,
+            r#"{"model":"m","input":"hi"}"#,
+        ] {
+            let turn = parse_responses_turn(&parse(body));
+            assert!(
+                turn.to_json_string().starts_with(r#"{"ok":true"#),
+                "{body} -> {}",
+                turn.to_json_string()
+            );
+        }
+    }
+
+    /// TR2 `CustomToolNames` threading, recorded from real Go
+    /// `ResponsesToChatRequest` + stream bridge @`82f140b` (38
+    /// hand + 200 generator cases, evidence local only): history
+    /// marks first, then body/additional declarations; the names
+    /// ride the turn as `customToolNames`, never the chat body.
+    #[test]
+    fn custom_tool_names_threading() {
+        let names = |body: &str| {
+            let turn = parse_responses_turn(&parse(body));
+            turn.get("value")
+                .and_then(|value| value.get("customToolNames"))
+                .map(Value::to_json_string)
+        };
+        // Declared custom + namespace + additional_tools, deduped.
+        assert_eq!(
+            names(
+                r#"{"model":"m","input":[{"type":"custom_tool_call","call_id":"c0","name":"hist","input":"x"},{"type":"additional_tools","tools":[{"type":"custom","name":"extra"},{"type":"custom","name":"exec"}]}],"tools":[{"type":"custom","name":"functions.exec"},{"type":"namespace","tools":[{"type":"custom","name":"nested"}]}]}"#
+            )
+            .as_deref(),
+            Some(r#"["hist","exec","nested","extra"]"#)
+        );
+        // functions.-prefixed history function_call marks; plain
+        // function history and chat-shaped custom do not.
+        assert_eq!(
+            names(
+                r#"{"model":"m","input":[{"type":"function_call","call_id":"c0","name":"functions.exec","arguments":"{}"}]}"#
+            )
+            .as_deref(),
+            Some(r#"["exec"]"#)
+        );
+        assert_eq!(
+            names(
+                r#"{"model":"m","input":[{"type":"function_call","call_id":"c0","name":"exec","arguments":"{}"}],"tools":[{"type":"custom","name":"exec","function":{"name":"exec"}}]}"#
+            ),
+            None
+        );
+        // allowed_tools filtering the declaration out cannot
+        // unmark the name (Go marks before the filter).
+        assert_eq!(
+            names(
+                r#"{"model":"m","input":"hi","tools":[{"type":"custom","name":"exec"},{"type":"function","name":"alpha","parameters":{"type":"object"}}],"tool_choice":{"type":"allowed_tools","mode":"auto","tools":[{"type":"function","name":"alpha"}]}}"#
+            )
+            .as_deref(),
+            Some(r#"["exec"]"#)
+        );
+    }
+
+    #[test]
+    fn blank_name_history_drops_per_item_no_empty_turn() {
+        // Pax acceptance / decolua #444 @44e0aa4: a blank-name
+        // history call drops per item; sibling calls and turns
+        // survive, and no empty tool_calls assistant turn is
+        // flushed (Go/JS create the turn before the blank
+        // check — that quirk is deliberately not copied).
+        let body = parse(
+            r#"{"model":"m","input":[{"role":"user","content":"hi"},{"type":"function_call","call_id":"c1","name":"alpha","arguments":"{}"},{"type":"function_call","call_id":"c2","name":"  ","arguments":"{}"},{"type":"function_call","call_id":"c3","name":"beta","arguments":"{}"},{"type":"function_call_output","call_id":"c1","output":"x"}]}"#,
+        );
+        let out = parse_responses_turn(&body).to_json_string();
+        assert!(out.contains(r#""name":"alpha""#), "{out}");
+        assert!(out.contains(r#""name":"beta""#), "{out}");
+        assert!(!out.contains("c2"), "{out}");
+        // Blank-only history: no assistant turn at all.
+        let body = parse(
+            r#"{"model":"m","input":[{"role":"user","content":"hi"},{"type":"function_call","call_id":"c9","name":"","arguments":"{}"}]}"#,
+        );
+        let out = parse_responses_turn(&body).to_json_string();
+        assert!(!out.contains("toolCalls"), "{out}");
+        assert!(!out.contains("c9"), "{out}");
+        assert!(out.contains(r#""content":"hi""#), "{out}");
     }
 
     #[test]

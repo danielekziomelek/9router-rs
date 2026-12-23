@@ -22,6 +22,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 pub mod activity;
+pub mod catalog_sync;
+pub mod combo_exec;
 pub mod dashboard;
 pub mod dashboard_api;
 pub mod dashboard_models;
@@ -32,14 +34,14 @@ pub mod failover;
 pub mod health;
 pub mod web_ui;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use actix_web::http::StatusCode;
 use actix_web::http::header::{self, HeaderMap};
 use actix_web::{App, HttpRequest, HttpResponse, HttpServer, Responder, web};
 use router_core::Config;
 use router_providers::kilo::{
-    KILO_CATALOG_URL, KILO_CHAT_URL, KiloConfig, KiloPacer, kilo_classify_catalog,
+    KILO_CATALOG_URL, KILO_CHAT_URL, KiloConfig, KiloIdentity, KiloPacer, kilo_classify_catalog,
 };
 use router_providers::zen_catalog::{
     MODELS_DEV_URL, ModelDef, ZEN_INFERENCE_URL, ZEN_MODELS_URL, zen_seed_models,
@@ -113,6 +115,7 @@ impl actix_web::FromRequest for Uri {
 }
 
 /// Caller request headers, cloned out of the request.
+#[derive(Clone)]
 struct CallerHeaders(HeaderMap);
 
 impl std::ops::Deref for CallerHeaders {
@@ -135,6 +138,9 @@ impl actix_web::FromRequest for CallerHeaders {
 struct AppState {
     store: tokio::sync::Mutex<ZenIdentityStore>,
     catalog: Mutex<Option<Vec<ModelDef>>>,
+    /// Last successful catalog fetch (ms); 5-minute TTL mirrors
+    /// upstream catalog cache (catalog-identity.ts loadLabs).
+    catalog_fetched_ms: AtomicI64,
     catalog_ready: AtomicBool,
     catalog_refreshing: AtomicBool,
     kilo_config: KiloConfig,
@@ -143,6 +149,14 @@ struct AppState {
     /// persist `config.json`, so combo/settings changes apply
     /// without a restart.
     stored: Mutex<router_core::config_store::StoredConfig>,
+    /// Live user-pricing overlay (`userModelPricing` settings),
+    /// parsed at boot and replaced on every persisted write so
+    /// a settings change prices the next turn without restart.
+    pricing: Mutex<router_core::pricing::UserPricing>,
+    /// Live models.dev synced-catalog pricing snapshot +
+    /// sync bookkeeping (`catalog_sync`); loaded from the
+    /// cache at boot, refreshed in the background.
+    synced: Mutex<catalog_sync::SyncedState>,
     /// Console log filter level set from the dashboard
     /// (`None` = derive from `RUST_LOG`).
     console_level: Mutex<Option<String>>,
@@ -160,6 +174,9 @@ struct AppState {
     config_file: std::path::PathBuf,
     data_dir: std::path::PathBuf,
     activity: Mutex<activity::ActivityStore>,
+    /// Smart-router session pins (`combo:session`, TTL/cap in
+    /// `combo_exec::SmartSticky`).
+    smart_sticky: Mutex<combo_exec::SmartSticky>,
 }
 
 /// Clone of the live stored config (dashboard writes swap
@@ -194,9 +211,12 @@ fn build_state(config: &Config) -> std::sync::Arc<AppState> {
     std::sync::Arc::new(AppState {
         store: tokio::sync::Mutex::new(ZenIdentityStore::new(config.data_dir.clone())),
         catalog: Mutex::new(None),
+        catalog_fetched_ms: AtomicI64::new(0),
         kilo_pacer: tokio::sync::Mutex::new(KiloPacer::new(kilo_config.pace_ms)),
         kilo_config,
         stored: Mutex::new(config.stored.clone()),
+        pricing: Mutex::new(pricing_overlay_from_raw(&raw_config_map(&config.stored))),
+        synced: Mutex::new(catalog_sync::load_cache(&config.data_dir)),
         console_level: Mutex::new(None),
         console_clear_epoch: Mutex::new(0),
         catalog_sync: Mutex::new((None, String::new())),
@@ -209,6 +229,7 @@ fn build_state(config: &Config) -> std::sync::Arc<AppState> {
         catalog_ready: AtomicBool::new(false),
         catalog_refreshing: AtomicBool::new(false),
         activity: Mutex::new(activity::ActivityStore::open(&config.data_dir)),
+        smart_sticky: Mutex::new(combo_exec::SmartSticky::new()),
     })
 }
 
@@ -568,6 +589,117 @@ fn raw_config_map(
         })
 }
 
+/// Parse the `userModelPricing` settings overlay (Go
+/// `applyUserModelPricing` + `SetUserPricingOverrides`):
+/// provider -> model -> {input, output, cached,
+/// `cache_creation`} numeric rates. Malformed providers/models/
+/// rows are dropped with a named warning and valid rows kept;
+/// negative/non-finite rates drop the row (hardening over Go,
+/// which accepts them).
+fn pricing_overlay_from_raw(
+    raw: &serde_json::Map<String, Value>,
+) -> router_core::pricing::UserPricing {
+    use router_core::pricing::ModelPricing;
+    let Some(overlay) = raw.get("userModelPricing") else {
+        return router_core::pricing::UserPricing::empty();
+    };
+    let Some(providers) = overlay.as_object() else {
+        tracing::warn!("userModelPricing ignored: not an object");
+        return router_core::pricing::UserPricing::empty();
+    };
+    let mut rows: Vec<(String, Vec<(String, ModelPricing)>)> = Vec::new();
+    for (provider, models) in providers {
+        let Some(models) = models.as_object() else {
+            tracing::warn!(provider, "userModelPricing provider ignored: not an object");
+            continue;
+        };
+        let mut row = Vec::new();
+        for (model, fields) in models {
+            let Some(fields) = fields.as_object() else {
+                tracing::warn!(
+                    provider,
+                    model,
+                    "userModelPricing row ignored: not an object"
+                );
+                continue;
+            };
+            let mut rates = ModelPricing::default();
+            let mut any_set = false;
+            let mut invalid = false;
+            for (key, slot) in [
+                ("input", &mut rates.input_per_1m),
+                ("output", &mut rates.output_per_1m),
+                ("cached", &mut rates.cached_per_1m),
+                ("cache_creation", &mut rates.cache_creation_per_1m),
+            ] {
+                match fields.get(key) {
+                    None => {}
+                    Some(value) => match value.as_f64() {
+                        Some(rate) if rate.is_finite() && rate >= 0.0 => {
+                            *slot = rate;
+                            any_set = true;
+                        }
+                        _ => {
+                            tracing::warn!(
+                                provider,
+                                model,
+                                key,
+                                "userModelPricing rate ignored: not a non-negative number"
+                            );
+                            invalid = true;
+                        }
+                    },
+                }
+            }
+            if invalid || !any_set || rates.is_zero() {
+                if !invalid {
+                    tracing::warn!(
+                        provider,
+                        model,
+                        "userModelPricing row ignored: no usable rate"
+                    );
+                }
+                continue;
+            }
+            row.push((model.clone(), rates));
+        }
+        if !row.is_empty() {
+            rows.push((provider.clone(), row));
+        }
+    }
+    router_core::pricing::UserPricing::from_rows(rows)
+}
+
+/// Clone of the live pricing overlay.
+fn pricing_snapshot(state: &AppState) -> router_core::pricing::UserPricing {
+    state.pricing.lock().map_or_else(
+        |_| router_core::pricing::UserPricing::empty(),
+        |g| g.clone(),
+    )
+}
+
+/// Shared synced-catalog snapshot (`Arc` clone; the price
+/// map itself is never copied per request).
+fn synced_snapshot(state: &AppState) -> std::sync::Arc<router_core::pricing::SyncedPricing> {
+    state.synced.lock().map_or_else(
+        |_| router_core::pricing::SyncedPricing::empty_arc(),
+        |g| g.pricing.clone(),
+    )
+}
+
+/// Pricing seed for a served turn: canonical provider from
+/// the lane source, served model id, live overlay + synced
+/// snapshots. The same seed prices the Anthropic stamp and
+/// the activity ledger, so both read one calculation.
+fn pricing_seed(state: &AppState, source: &str, model: &str) -> router_core::pricing::PricingSeed {
+    router_core::pricing::PricingSeed::new(
+        source,
+        model,
+        pricing_snapshot(state),
+        synced_snapshot(state),
+    )
+}
+
 /// Catalog ids per lane for the synthetic connections: Zen
 /// from the snapshot (seed before first refresh), Kilo once
 /// its catalog has been fetched (empty until then).
@@ -790,6 +922,7 @@ fn persist_raw(
         }
         raw.remove("plugins");
     }
+    let overlay = pricing_overlay_from_raw(&raw);
     let body = format!(
         "{}\n",
         serde_json::to_string_pretty(&Value::Object(raw)).unwrap_or_else(|_| "{}".to_string())
@@ -825,6 +958,9 @@ fn persist_raw(
     let (stored, _) = router_core::config_store::load_from_bytes(Some(body.as_bytes()));
     if let Ok(mut guard) = state.stored.lock() {
         *guard = stored;
+    }
+    if let Ok(mut guard) = state.pricing.lock() {
+        *guard = overlay;
     }
     Ok(())
 }
@@ -1794,6 +1930,9 @@ async fn refresh_lanes(
         state
             .catalog_ready
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        state
+            .catalog_fetched_ms
+            .store(now_ms(), std::sync::atomic::Ordering::SeqCst);
         if revived > 0 {
             let _ = persist_raw(state, &raw);
         }
@@ -1979,21 +2118,22 @@ fn dir_size_bytes(path: &std::path::Path) -> u64 {
         .sum()
 }
 
-fn database_sizes(state: &AppState) -> (u64, usize, Option<i64>, Option<i64>) {
+fn database_sizes(state: &AppState) -> (u64, usize, Option<i64>, Option<i64>, u64) {
     let config = std::fs::metadata(&state.config_file).map_or(0, |meta| meta.len());
     let activity = dir_size_bytes(&state.data_dir.join("activity"));
-    let (count, oldest, newest) = state
-        .activity
-        .lock()
-        .map_or((0, None, None), |store| store.inventory());
-    (config + activity, count, oldest, newest)
+    let (count, oldest, newest, reclaimable) =
+        state.activity.lock().map_or((0, None, None, 0), |store| {
+            let (count, oldest, newest) = store.inventory();
+            (count, oldest, newest, store.db_report().reclaimable_bytes)
+        });
+    (config + activity, count, oldest, newest, reclaimable)
 }
 
 async fn api_database_stats(State(state): State) -> Json<Value> {
-    let (size, count, oldest, newest) = database_sizes(&state);
+    let (size, count, oldest, newest, reclaimable) = database_sizes(&state);
     let mut view = json!({
         "databaseSizeBytes": size,
-        "reclaimableBytes": 0,
+        "reclaimableBytes": reclaimable,
         "requestDetailsCount": count,
         "usageHistoryCount": count,
     });
@@ -2138,13 +2278,16 @@ async fn api_database_prune_usage(State(state): State, uri: Uri, body: String) -
 }
 
 async fn api_database_vacuum(State(state): State) -> Json<Value> {
-    // Honest no-op: there is no SQLite database to vacuum;
-    // state is config.json plus append-only activity files.
-    let (size, _count, _oldest, _newest) = database_sizes(&state);
+    // A1: real VACUUM on the activity SQLite store (Go
+    // database_maintenance.go parity), then fresh sizes.
+    if let Ok(mut store) = state.activity.lock() {
+        store.vacuum_db();
+    }
+    let (size, _count, _oldest, _newest, reclaimable) = database_sizes(&state);
     Json(json!({
         "success": true,
         "databaseSizeBytes": size,
-        "reclaimableBytes": 0,
+        "reclaimableBytes": reclaimable,
     }))
 }
 
@@ -2558,7 +2701,13 @@ async fn api_models_routable(State(state): State) -> Json<Value> {
 
 async fn api_models_list(State(state): State) -> Json<Value> {
     let (catalog, combos, raw) = models_inputs(&state);
-    Json(dashboard_models::models_list_view(&catalog, &combos, &raw))
+    Json(dashboard_models::models_list_view(
+        &catalog,
+        &combos,
+        &raw,
+        &pricing_snapshot(&state),
+        &synced_snapshot(&state),
+    ))
 }
 
 async fn api_models_meta(State(state): State) -> Json<Value> {
@@ -2724,21 +2873,52 @@ async fn api_model_breakers(State(state): State) -> Json<Value> {
     ))
 }
 
+/// Catalog TTL: upstream caches its catalog index 5 minutes
+/// (opencode catalog-identity.ts); stale catalog is served when a
+/// refresh fails, seed only before any successful fetch.
+const CATALOG_TTL_MS: i64 = 5 * 60_000;
+
 async fn fetch_catalog(state: &AppState) -> Vec<ModelDef> {
-    if let Ok(cached) = state.catalog.lock()
-        && let Some(models) = cached.clone()
+    let cached_models = state.catalog.lock().ok().and_then(|cached| cached.clone());
+    if let Some(models) = &cached_models
+        && now_ms() - state.catalog_fetched_ms.load(Ordering::Relaxed) < CATALOG_TTL_MS
     {
-        return models;
+        return models.clone();
     }
-    state.catalog_refreshing.store(true, Ordering::Relaxed);
+    if state.catalog_refreshing.swap(true, Ordering::SeqCst) {
+        // Refresh already in flight: serve cached_models/seed, never wedge.
+        return cached_models.unwrap_or_else(zen_seed_models);
+    }
     let fetched = fetch_catalog_live(state).await;
-    let mut models = fetched.unwrap_or_else(zen_seed_models);
-    if let Some(kilo) = fetch_kilo_catalog_live(state).await {
-        models.extend(kilo);
-    }
+    let kilo = fetch_kilo_catalog_live(state).await;
+    let models = match (fetched, kilo, cached_models) {
+        (Some(mut zen), kilo, _) => {
+            if let Some(kilo) = kilo {
+                zen.extend(kilo);
+            }
+            zen
+        }
+        (None, Some(kilo), Some(cached_models)) => {
+            let mut models: Vec<ModelDef> = cached_models
+                .into_iter()
+                .filter(|m| m.source != "kilo")
+                .collect();
+            models.extend(kilo);
+            models
+        }
+        (None, None, Some(cached_models)) => cached_models,
+        (None, kilo, None) => {
+            let mut models = zen_seed_models();
+            if let Some(kilo) = kilo {
+                models.extend(kilo);
+            }
+            models
+        }
+    };
     if let Ok(mut cached) = state.catalog.lock() {
         *cached = Some(models.clone());
     }
+    state.catalog_fetched_ms.store(now_ms(), Ordering::Relaxed);
     state.catalog_ready.store(true, Ordering::Relaxed);
     state.catalog_refreshing.store(false, Ordering::Relaxed);
     models
@@ -2813,7 +2993,7 @@ async fn fetch_kilo_catalog_live_inner(state: &AppState) -> Option<Vec<ModelDef>
     let listing = client
         .get(KILO_CATALOG_URL)
         .timeout(std::time::Duration::from_secs(15))
-        .headers(to_header_map(&state.kilo_config.headers()))
+        .headers(to_header_map(&state.kilo_config.catalog_headers()))
         .send()
         .await
         .ok()?;
@@ -2841,18 +3021,39 @@ fn to_header_map(headers: &BTreeMap<String, String>) -> wreq::header::HeaderMap 
 
 async fn models(State(state): State) -> Json<Value> {
     let models = fetch_catalog(&state).await;
+    let user = pricing_snapshot(&state);
+    let synced = synced_snapshot(&state);
     let mut data: Vec<Value> = models
         .iter()
-        .map(|m| json!({ "id": m.id, "object": "model", "owned_by": m.source }))
+        .map(|m| {
+            let mut object = json!({ "id": m.id, "object": "model", "owned_by": m.source });
+            if let Some(pricing) = dashboard_models::model_pricing_value(
+                &router_core::pricing::canonical_provider(&m.source),
+                &m.id,
+                &user,
+                &synced,
+            ) {
+                object["pricing"] = pricing;
+            }
+            object
+        })
         .collect();
     // Stored combos are listed as combo/<name> and execute with
-    // member-order failover in the forward path.
-    for combo in &stored_snapshot(&state).combos {
-        data.push(json!({
+    // member-order failover in the forward path. Pricing
+    // inherits from the first leaf, as in Go.
+    let combos = stored_snapshot(&state).combos;
+    for combo in &combos {
+        let mut object = json!({
             "id": router_core::config_store::combo_id(&combo.name),
             "object": "model",
             "owned_by": "combo",
-        }));
+        });
+        if let Some(pricing) =
+            dashboard_models::combo_pricing_value(&models, &combos, combo, &user, &synced)
+        {
+            object["pricing"] = pricing;
+        }
+        data.push(object);
     }
     Json(json!({ "object": "list", "data": data }))
 }
@@ -2881,6 +3082,23 @@ fn error_response(status: i64, typ: &str, message: &str, retry_after_ms: i64) ->
     builder.body(body.to_string())
 }
 
+/// One fusion panel leg's activity row data (recorded before
+/// the judge row; requested model is the combo, model is the
+/// leg). Cost is priced at leg completion so dashboard totals
+/// sum legs + judge while client usage stays judge-only.
+#[derive(Clone)]
+struct ActivityLeg {
+    model: String,
+    upstream: String,
+    input_tokens: i64,
+    output_tokens: i64,
+    cached_tokens: i64,
+    cost: f64,
+    duration_ms: i64,
+    status: String,
+    status_code: Option<i64>,
+}
+
 /// A buffered upstream reply, before wire translation.
 struct UpstreamReply {
     status: u16,
@@ -2891,6 +3109,7 @@ struct UpstreamReply {
     /// Serving upstream id (`zen`/`kilo`), for activity.
     source: String,
     responses_wire: bool,
+    extra_activity: Vec<ActivityLeg>,
 }
 
 struct ForwardError {
@@ -2902,6 +3121,7 @@ struct ForwardError {
     /// empty when resolution never got that far.
     model: String,
     source: String,
+    extra_activity: Box<[ActivityLeg]>,
 }
 
 fn forward_error(status: i64, message: String) -> ForwardError {
@@ -2912,6 +3132,7 @@ fn forward_error(status: i64, message: String) -> ForwardError {
         retry_after_ms: 0,
         model: String::new(),
         source: String::new(),
+        extra_activity: Box::default(),
     }
 }
 
@@ -2969,9 +3190,36 @@ fn reply_response(status: u16, content_type: Option<&str>, body: Vec<u8>) -> Res
 /// stored retry budget) and failover (combo order, else
 /// closest-shape pick), per bansos `forward`. Decision cores are
 /// recorded in `porting/README.md`.
+/// One calculation: the ledger cost is the seed estimate over
+/// the pricing token counts; free and unpriced turns record
+/// zero, as does a non-finite total.
+fn activity_cost(
+    state: &AppState,
+    reply: &UpstreamReply,
+    usage: Option<dashboard::TokenUsage>,
+) -> f64 {
+    usage.map_or(0.0, |u| {
+        pricing_seed(state, &reply.source, &reply.model_id)
+            .estimate(router_core::pricing::TokenCounts {
+                prompt_tokens: u.input,
+                completion_tokens: u.output,
+                cached_tokens: u.cached,
+                cache_creation_tokens: u.cache_creation,
+                cache_creation_1h_tokens: u.cache_creation_1h,
+                reasoning_tokens: u.reasoning,
+            })
+            .map_or(
+                0.0,
+                |(_, total)| if total.is_finite() { total } else { 0.0 },
+            )
+    })
+}
+
 /// Forward + activity recording: in-flight registration while
 /// the attempt driver runs, then one completed/error event
 /// (`recordCompletion`/`recordError` in the original).
+#[allow(clippy::too_many_lines)] // activity recording driver
+#[allow(clippy::result_large_err)] // error carries fusion leg activity
 async fn forward_chat(
     state: &std::sync::Arc<AppState>,
     caller_headers: &CallerHeaders,
@@ -3010,9 +3258,37 @@ async fn forward_chat(
     let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
     if let Ok(mut store) = state.activity.lock() {
         store.end_request(flight);
+        // Fusion panel legs record before the judge/main row:
+        // requested = combo, model = leg, cost sums into
+        // dashboard totals; client usage stays judge-only.
+        let legs: &[ActivityLeg] = match &result {
+            Ok(reply) => &reply.extra_activity,
+            Err(error) => &error.extra_activity,
+        };
+        for leg in legs {
+            store.record(
+                activity::Input {
+                    kind: kind.to_string(),
+                    model: leg.model.clone(),
+                    requested_model: requested.clone(),
+                    upstream: leg.upstream.clone(),
+                    input_tokens: leg.input_tokens,
+                    output_tokens: leg.output_tokens,
+                    cached_tokens: Some(leg.cached_tokens),
+                    cost: leg.cost,
+                    duration_ms: leg.duration_ms,
+                    status: leg.status.clone(),
+                    status_code: leg.status_code,
+                    client: client.clone(),
+                    ..activity::Input::default()
+                },
+                now_ms(),
+            );
+        }
         match &result {
             Ok(reply) => {
                 let usage = usage_from_reply(reply);
+                let cost = activity_cost(state, reply, usage);
                 store.record(
                     activity::Input {
                         kind: kind.to_string(),
@@ -3024,6 +3300,10 @@ async fn forward_chat(
                         // recordCompletion always sets cachedTokens
                         // (0 when the upstream reported none).
                         cached_tokens: Some(usage.map_or(0, |u| u.cached)),
+                        cache_creation_tokens: usage.map(|u| u.cache_creation),
+                        cache_creation_1h_tokens: usage.map(|u| u.cache_creation_1h),
+                        reasoning_tokens: usage.map(|u| u.reasoning),
+                        cost,
                         duration_ms,
                         status: "ok".to_string(),
                         status_code: None,
@@ -3118,7 +3398,601 @@ fn finish_reason_from_reply(reply: &UpstreamReply) -> String {
     found
 }
 
-#[allow(clippy::too_many_lines)] // attempt driver mirrors bansos forward
+/// Per-combo execution config parsed from raw stored config:
+/// strategy entry (`comboStrategies[name]`: judge/smart
+/// fields) plus meta (`comboMeta[name]`: customPrompt /
+/// fallbackStatusCodes, dashboard-writes unit).
+#[derive(Default)]
+struct ComboExecCfg {
+    judge_model: String,
+    smart_policy: String,
+    session_sticky: Option<bool>,
+    confidence_threshold: Option<f64>,
+    router_model: String,
+    custom_prompt: String,
+    fallback_codes: Option<Vec<i64>>,
+}
+
+fn parse_combo_exec_cfg(raw: &serde_json::Map<String, Value>, combo_name: &str) -> ComboExecCfg {
+    let entry = raw
+        .get("comboStrategies")
+        .and_then(Value::as_object)
+        .and_then(|all| all.get(combo_name))
+        .and_then(Value::as_object);
+    let meta = raw
+        .get("comboMeta")
+        .and_then(Value::as_object)
+        .and_then(|all| all.get(combo_name))
+        .and_then(Value::as_object);
+    let text = |obj: Option<&serde_json::Map<String, Value>>, key: &str| {
+        obj.and_then(|o| o.get(key))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    let fallback_codes = meta
+        .and_then(|o| o.get("fallbackStatusCodes"))
+        .and_then(Value::as_array)
+        .map(|codes| codes.iter().filter_map(Value::as_i64).collect::<Vec<i64>>())
+        .filter(|codes| !codes.is_empty());
+    ComboExecCfg {
+        judge_model: text(entry, "judgeModel"),
+        smart_policy: text(entry, "smartPolicy").to_lowercase(),
+        session_sticky: entry
+            .and_then(|o| o.get("sessionSticky"))
+            .and_then(Value::as_bool),
+        confidence_threshold: entry
+            .and_then(|o| o.get("confidenceThreshold"))
+            .and_then(Value::as_f64),
+        router_model: text(entry, "routerModel"),
+        custom_prompt: text(meta, "customPrompt"),
+        fallback_codes,
+    }
+}
+
+/// Options threaded into the attempt driver by combo
+/// execution (cheap wins + smart pin clearing).
+#[derive(Default)]
+struct AttemptOpts {
+    /// Per-combo fallback trigger override (valid non-empty
+    /// only; absent/invalid fails open to global semantics).
+    trigger_override: Option<Vec<i64>>,
+    /// Sticky strategy: attempt the sticky head before any
+    /// capability/cooldown float (cheap win).
+    sticky_precedence: bool,
+    /// Smart pin `(combo, session, model_key)` cleared when
+    /// that model fails transiently.
+    smart_pin: Option<(String, String, String)>,
+}
+
+fn clear_smart_pin(state: &AppState, opts: &AttemptOpts, current: &ModelDef) {
+    if let Some((combo, session, key)) = &opts.smart_pin
+        && *key == failover::model_key(current)
+        && let Ok(mut store) = state.smart_sticky.lock()
+    {
+        store.clear(combo, session);
+    }
+}
+
+/// Bare disabled ids for a lane from raw `disabledModels`
+/// buckets (every spelling contributes; lane prefixes
+/// stripped), Go availability-filter shape.
+fn disabled_bare_ids(raw: &serde_json::Map<String, Value>, spellings: &[&str]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let Some(buckets) = raw.get("disabledModels").and_then(Value::as_object) else {
+        return out;
+    };
+    for spelling in spellings {
+        let Some(ids) = buckets.get(*spelling).and_then(Value::as_array) else {
+            continue;
+        };
+        for id in ids.iter().filter_map(Value::as_str) {
+            let mut bare = id.trim();
+            for prefix in spellings {
+                if let Some(rest) = bare.strip_prefix(&format!("{prefix}/")) {
+                    bare = rest;
+                    break;
+                }
+            }
+            if !bare.is_empty() {
+                out.insert(bare.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn model_disabled(raw: &serde_json::Map<String, Value>, model: &ModelDef) -> bool {
+    let spellings: &[&str] = match model.source.as_str() {
+        "zen" => &["oc", "opencode", "zen"],
+        "kilo" => &["kc", "kilocode", "kilo"],
+        _ => return false,
+    };
+    disabled_bare_ids(raw, spellings).contains(&model.id)
+}
+
+#[allow(clippy::result_large_err)] // error carries fusion leg activity
+fn attach_legs(
+    result: Result<UpstreamReply, ForwardError>,
+    legs: Vec<ActivityLeg>,
+) -> Result<UpstreamReply, ForwardError> {
+    match result {
+        Ok(mut reply) => {
+            let mut extra = legs;
+            extra.extend(reply.extra_activity);
+            reply.extra_activity = extra;
+            Ok(reply)
+        }
+        Err(mut error) => {
+            let mut extra = legs;
+            extra.extend(std::mem::take(&mut error.extra_activity).into_vec());
+            error.extra_activity = extra.into_boxed_slice();
+            Err(error)
+        }
+    }
+}
+
+struct PanelLeg {
+    index: usize,
+    duration_ms: i64,
+    outcome: Result<UpstreamReply, ForwardError>,
+    text: String,
+    ok: bool,
+}
+
+/// Fusion driver (Go `handleFusionChat`, cap 5 + judge per
+/// Jayden): availability-filter, cap with named skip log,
+/// parallel buffered panel legs under quorum/grace/hard
+/// collector, anonymized judge prompt on the original body
+/// (stream/tools restored), per-leg activity + judge row.
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)] // combo execution driver
+#[allow(clippy::result_large_err)] // error carries fusion leg activity
+async fn fusion_driver(
+    state: &std::sync::Arc<AppState>,
+    caller_headers: &CallerHeaders,
+    body: &router_translator::value::Value,
+    combo: &router_core::config_store::Combo,
+    catalog: &[ModelDef],
+    combos: &[router_core::config_store::Combo],
+    cfg: &ComboExecCfg,
+    raw: &serde_json::Map<String, Value>,
+    requested: &str,
+) -> Result<UpstreamReply, ForwardError> {
+    if combo.models.iter().all(|m| m.trim().is_empty()) {
+        return Err(forward_error(400, "fusion combo has no models".to_string()));
+    }
+    let queue = failover::combo_queue(combo, catalog, combos).unwrap_or_default();
+    let available: Vec<ModelDef> = queue
+        .into_iter()
+        .filter(|model| !model_disabled(raw, model))
+        .collect();
+    if available.is_empty() {
+        return Err(forward_error(
+            503,
+            "all fusion combo models are currently disabled or unavailable".to_string(),
+        ));
+    }
+    // Judge resolves even beyond the cap; unresolved is a
+    // 502 before any panel quota burns (Go resolves after
+    // the panel and clears an unavailable custom judge to
+    // panel[0] — classified divergence, scope plan wins).
+    let judge = if cfg.judge_model.is_empty() {
+        None
+    } else {
+        match failover::resolve_entry(catalog, &cfg.judge_model) {
+            Some(found) => Some(found.clone()),
+            None => {
+                return Err(forward_error(
+                    502,
+                    format!("unresolved judge model: {}", cfg.judge_model),
+                ));
+            }
+        }
+    };
+    let (panel, skipped) = combo_exec::select_panel(&available, combo_exec::PANEL_CAP);
+    if !skipped.is_empty() {
+        tracing::warn!(
+            combo = %combo.name,
+            cap = combo_exec::PANEL_CAP,
+            skipped = %skipped
+                .iter()
+                .map(failover::model_key)
+                .collect::<Vec<_>>()
+                .join(", "),
+            "fusion panel cap reached; beyond-cap members skipped"
+        );
+    }
+    tracing::info!(
+        combo = %combo.name,
+        panel = panel.len(),
+        judge = %judge.as_ref().map_or_else(|| panel[0].id.clone(), |j| j.id.clone()),
+        "fusion panel fan-out (quota amplification: panel legs + judge)"
+    );
+    let opts = AttemptOpts {
+        trigger_override: cfg.fallback_codes.clone(),
+        ..AttemptOpts::default()
+    };
+    if panel.len() == 1 {
+        return attempt_driver(
+            state,
+            caller_headers,
+            body,
+            panel,
+            catalog,
+            requested,
+            &opts,
+        )
+        .await;
+    }
+    let panel_body = combo_exec::panel_body(body);
+    let mut joinset = tokio::task::JoinSet::new();
+    for (index, model) in panel.iter().enumerate() {
+        let state = state.clone();
+        let headers = caller_headers.clone();
+        let model = model.clone();
+        let leg_body = panel_body.clone();
+        joinset.spawn(async move {
+            let started = std::time::Instant::now();
+            let outcome = send_once(&state, &headers, &model, leg_body).await;
+            let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+            let (text, ok) = match &outcome {
+                Ok(reply) if reply.status < 400 => {
+                    let text = combo_exec::extract_panel_text(&reply.body);
+                    let ok = !text.trim().is_empty()
+                        && failover::envelope_error(&reply.body, reply.content_type.as_deref())
+                            .is_none()
+                        && failover::peek_stream_error(&reply.body, reply.content_type.as_deref())
+                            .is_empty();
+                    (text, ok)
+                }
+                _ => (String::new(), false),
+            };
+            PanelLeg {
+                index,
+                duration_ms,
+                outcome,
+                text,
+                ok,
+            }
+        });
+    }
+    let start_ms = now_ms();
+    let mut collector = combo_exec::PanelCollector::new(
+        panel.len(),
+        combo_exec::FUSION_MIN_PANEL,
+        combo_exec::FUSION_GRACE_MS,
+        combo_exec::FUSION_HARD_MS,
+        start_ms,
+    );
+    let mut settled: BTreeMap<usize, PanelLeg> = BTreeMap::new();
+    while !joinset.is_empty() && !collector.expired(now_ms()) {
+        let wait = (collector.next_deadline() - now_ms()).max(0);
+        match tokio::time::timeout(
+            std::time::Duration::from_millis(u64::try_from(wait).unwrap_or(0)),
+            joinset.join_next(),
+        )
+        .await
+        {
+            Ok(Some(Ok(leg))) => {
+                let done = collector.on_settled(leg.ok, now_ms());
+                settled.insert(leg.index, leg);
+                if done {
+                    break;
+                }
+            }
+            Ok(Some(Err(_))) => {
+                if collector.on_settled(false, now_ms()) {
+                    break;
+                }
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    joinset.abort_all();
+    let elapsed_ms = now_ms() - start_ms;
+    let mut legs: Vec<ActivityLeg> = Vec::new();
+    let mut answers: Vec<(String, String)> = Vec::new();
+    let mut answer_models: Vec<ModelDef> = Vec::new();
+    for (index, model) in panel.iter().enumerate() {
+        match settled.remove(&index) {
+            Some(leg) => {
+                let (usage, status_code) = match &leg.outcome {
+                    Ok(reply) => (
+                        usage_from_reply(reply),
+                        (reply.status >= 400).then_some(i64::from(reply.status)),
+                    ),
+                    Err(error) => (None, Some(error.status)),
+                };
+                let cost = leg
+                    .outcome
+                    .as_ref()
+                    .map_or(0.0, |reply| activity_cost(state, reply, usage));
+                legs.push(ActivityLeg {
+                    model: model.id.clone(),
+                    upstream: model.source.clone(),
+                    input_tokens: usage.map_or(0, |u| u.input),
+                    output_tokens: usage.map_or(0, |u| u.output),
+                    cached_tokens: usage.map_or(0, |u| u.cached),
+                    cost,
+                    duration_ms: leg.duration_ms,
+                    status: if leg.ok { "ok" } else { "error" }.to_string(),
+                    status_code,
+                });
+                if leg.ok {
+                    answers.push((failover::model_key(model), leg.text));
+                    answer_models.push(model.clone());
+                }
+            }
+            None => legs.push(ActivityLeg {
+                model: model.id.clone(),
+                upstream: model.source.clone(),
+                input_tokens: 0,
+                output_tokens: 0,
+                cached_tokens: 0,
+                cost: 0.0,
+                duration_ms: elapsed_ms,
+                status: "error".to_string(),
+                status_code: None,
+            }),
+        }
+    }
+    if answers.is_empty() {
+        let mut error = forward_error(503, "all fusion panel models failed".to_string());
+        error.extra_activity = legs.into_boxed_slice();
+        return Err(error);
+    }
+    if answers.len() == 1 {
+        // One answer: re-dispatch the original body to that
+        // model (Go), legs still recorded.
+        let result = attempt_driver(
+            state,
+            caller_headers,
+            body,
+            answer_models,
+            catalog,
+            requested,
+            &opts,
+        )
+        .await;
+        return attach_legs(result, legs);
+    }
+    let judge_model = judge.unwrap_or_else(|| panel[0].clone());
+    let judge_body = combo_exec::append_user_turn(body, &combo_exec::build_judge_prompt(&answers));
+    let result = attempt_driver(
+        state,
+        caller_headers,
+        &judge_body,
+        vec![judge_model],
+        catalog,
+        requested,
+        &opts,
+    )
+    .await;
+    attach_legs(result, legs)
+}
+
+/// System One evaluation via the Zen fingerprint client +
+/// identity snapshot. Only the latest user turn (capped)
+/// leaves the router; latency/decision logged, never the
+/// state text. Every failure is `None` (fail open).
+async fn systemone_eval(
+    state: &std::sync::Arc<AppState>,
+    caller_headers: &CallerHeaders,
+    router: &ModelDef,
+    state_text: &str,
+    criteria: &router_translator::value::Value,
+) -> Option<combo_exec::SmartChoice> {
+    let started = std::time::Instant::now();
+    let caller: BTreeMap<String, Vec<String>> = caller_headers
+        .iter()
+        .filter_map(|(k, v)| {
+            v.to_str()
+                .ok()
+                .map(|v| (k.as_str().to_string(), vec![v.to_string()]))
+        })
+        .collect();
+    let headers = {
+        let mut store = state.store.lock().await;
+        store
+            .opencode_headers(Some(&caller), false, now_ms())
+            .ok()?
+    };
+    let mut headers: BTreeMap<String, String> = headers
+        .into_iter()
+        .map(|(k, v)| (k.to_lowercase(), v))
+        .collect();
+    headers.insert("content-type".to_string(), "application/json".to_string());
+    let criteria: Value = serde_json::from_str(&criteria.to_json_string()).ok()?;
+    let payload = json!({
+        "model": router.id,
+        "state": state_text,
+        "questions": {
+            "route": {
+                "type": "choice",
+                "instructions": "Which of these configured models is the most appropriate for this request?",
+                "criteria": criteria,
+            }
+        }
+    });
+    let client = router_providers::fingerprint::bun_client().ok()?;
+    let response = client
+        .post(format!("{ZEN_MODELS_URL}/systemone"))
+        .timeout(std::time::Duration::from_millis(
+            combo_exec::SMART_TIMEOUT_MS,
+        ))
+        .headers(to_header_map(&headers))
+        .body(payload.to_string())
+        .send()
+        .await
+        .ok()?;
+    let status = response.status().as_u16();
+    let body = response.bytes().await.ok()?;
+    let choice = if status == 200 {
+        combo_exec::parse_smart_answer(&body)
+    } else {
+        None
+    };
+    tracing::info!(
+        router = %router.id,
+        status,
+        latency_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
+        decision = choice.as_ref().map_or("none", |c| c.choice.as_str()),
+        "smart-router systemone evaluation"
+    );
+    choice
+}
+
+/// Smart ordering (Go `applySmartRouting`): strict pin
+/// without evaluation, smart-switch re-evaluation above the
+/// confidence floor, fresh/per-turn evaluation, every
+/// failure fails open to stored order (or the retained pin).
+/// Member ids are canonical model keys (Go orders stored
+/// strings; classified divergence).
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)] // combo execution driver
+async fn smart_order(
+    state: &std::sync::Arc<AppState>,
+    caller_headers: &CallerHeaders,
+    body: &router_translator::value::Value,
+    combo: &router_core::config_store::Combo,
+    queue: Vec<ModelDef>,
+    catalog: &[ModelDef],
+    cfg: &ComboExecCfg,
+) -> (Vec<ModelDef>, Option<(String, String, String)>) {
+    if queue.len() <= 1 {
+        return (queue, None);
+    }
+    let keys: Vec<String> = queue.iter().map(failover::model_key).collect();
+    let by_keys = |ordered: &[String]| -> Vec<ModelDef> {
+        ordered
+            .iter()
+            .filter_map(|key| {
+                queue
+                    .iter()
+                    .find(|model| failover::model_key(model) == *key)
+                    .cloned()
+            })
+            .collect()
+    };
+    let pin_first = |model: &str| -> Vec<ModelDef> {
+        let mut ordered = vec![model.to_string()];
+        ordered.extend(keys.iter().filter(|k| *k != model).cloned());
+        by_keys(&ordered)
+    };
+    let policy = if cfg.smart_policy.is_empty() {
+        "smart"
+    } else {
+        cfg.smart_policy.as_str()
+    };
+    let session_sticky = cfg.session_sticky.unwrap_or(true);
+    let per_turn = policy == "per-turn" || !session_sticky;
+    let header_map: BTreeMap<String, String> = caller_headers
+        .iter()
+        .filter_map(|(k, v)| {
+            v.to_str()
+                .ok()
+                .map(|v| (k.as_str().to_lowercase(), v.to_string()))
+        })
+        .collect();
+    let session = combo_exec::session_id(&header_map, body);
+    let threshold = combo_exec::smart_threshold(policy, cfg.confidence_threshold);
+    let pinned = if !per_turn && !session.is_empty() {
+        state
+            .smart_sticky
+            .lock()
+            .map_or(String::new(), |mut store| {
+                store.get(&combo.name, &session, &keys, now_ms())
+            })
+    } else {
+        String::new()
+    };
+    let pin_of = |model: &str| -> Option<(String, String, String)> {
+        (!per_turn && !session.is_empty() && !model.is_empty())
+            .then(|| (combo.name.clone(), session.clone(), model.to_string()))
+    };
+    if !pinned.is_empty() && policy == "strict" {
+        tracing::info!(combo = %combo.name, model = %pinned, "smart-router strict lock");
+        return (pin_first(&pinned), pin_of(&pinned));
+    }
+    let router_id = if cfg.router_model.is_empty() {
+        combo_exec::SMART_DEFAULT_ROUTER
+    } else {
+        cfg.router_model.as_str()
+    };
+    let evaluate = async {
+        let Some(router) = failover::resolve_entry(catalog, router_id) else {
+            tracing::warn!(
+                combo = %combo.name,
+                router = %router_id,
+                "smart-router router model unresolved in catalog; fail open to stored order"
+            );
+            return None;
+        };
+        let state_text = combo_exec::truncate_smart_state(&combo_exec::extract_smart_state(body));
+        if state_text.is_empty() {
+            return None;
+        }
+        let criteria = combo_exec::build_smart_criteria(&keys);
+        systemone_eval(state, caller_headers, router, &state_text, &criteria).await
+    };
+    if !pinned.is_empty() {
+        if let Some(choice) = evaluate.await {
+            let conf = choice.confidence.unwrap_or(-1.0);
+            if choice.choice != pinned && keys.contains(&choice.choice) && conf >= threshold {
+                if let Ok(mut store) = state.smart_sticky.lock() {
+                    store.set(&combo.name, &session, &choice.choice, now_ms());
+                }
+                tracing::info!(
+                    combo = %combo.name,
+                    from = %pinned,
+                    to = %choice.choice,
+                    confidence = conf,
+                    threshold,
+                    "smart-router switch"
+                );
+                let ordered = combo_exec::order_by_smart_choice(&keys, Some(&choice));
+                return (by_keys(&ordered), pin_of(&choice.choice));
+            }
+        }
+        tracing::info!(combo = %combo.name, model = %pinned, "smart-router retained pin");
+        return (pin_first(&pinned), pin_of(&pinned));
+    }
+    let Some(choice) = evaluate.await else {
+        return (queue, None);
+    };
+    if !keys.contains(&choice.choice) {
+        return (queue, None);
+    }
+    let conf = choice.confidence.unwrap_or(-1.0);
+    if threshold > 0.0 && conf >= 0.0 && conf < threshold {
+        tracing::info!(
+            combo = %combo.name,
+            confidence = conf,
+            threshold,
+            "smart-router below threshold; stored order"
+        );
+        return (queue, pin_of(&choice.choice));
+    }
+    if !per_turn
+        && !session.is_empty()
+        && let Ok(mut store) = state.smart_sticky.lock()
+    {
+        store.set(&combo.name, &session, &choice.choice, now_ms());
+    }
+    tracing::info!(
+        combo = %combo.name,
+        model = %choice.choice,
+        confidence = conf,
+        "smart-router selected"
+    );
+    let ordered = combo_exec::order_by_smart_choice(&keys, Some(&choice));
+    (by_keys(&ordered), pin_of(&choice.choice))
+}
+
+#[allow(clippy::too_many_lines)] // combo execution driver
+#[allow(clippy::result_large_err)] // error carries fusion leg activity
 async fn forward_chat_inner(
     state: &std::sync::Arc<AppState>,
     caller_headers: &CallerHeaders,
@@ -3135,71 +4009,153 @@ async fn forward_chat_inner(
         failover::resolve_entry(&catalog, id).is_some()
     })
     .cloned();
-    let mut queue: Vec<ModelDef> = Vec::new();
-    if let Some(combo) = &combo {
-        queue = failover::combo_queue(combo, &catalog, &combos)
-            .map_err(|message| forward_error(400, message))?;
-        // Strategy honouring (F1): per-combo raw strategy over
-        // global, round-robin rotates start member per request.
-        let raw = raw_config_map(&stored_snapshot(state));
-        let strategy = raw
-            .get("comboStrategies")
-            .and_then(Value::as_object)
-            .and_then(|all| all.get(&combo.name))
-            .and_then(Value::as_object)
-            .and_then(|entry| {
-                entry
-                    .get("strategy")
-                    .or_else(|| entry.get("fallbackStrategy"))
-            })
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .or_else(|| {
-                raw.get("comboStrategy")
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.is_empty())
-            })
-            .unwrap_or("fallback")
-            .to_string();
-        let rotation = state.combo_rotation.lock().map_or(0, |mut counters| {
-            let counter = counters.entry(combo.name.clone()).or_insert(0);
-            let current = *counter;
-            *counter = counter.wrapping_add(1);
-            current
+    let mut body = parsed.clone();
+    let Some(combo) = &combo else {
+        return attempt_driver(
+            state,
+            caller_headers,
+            &body,
+            Vec::new(),
+            &catalog,
+            &requested,
+            &AttemptOpts::default(),
+        )
+        .await;
+    };
+    // Strategy honouring (F1): per-combo raw strategy over
+    // global, round-robin rotates start member per request.
+    let raw = raw_config_map(&stored_snapshot(state));
+    let entry = raw
+        .get("comboStrategies")
+        .and_then(Value::as_object)
+        .and_then(|all| all.get(&combo.name))
+        .and_then(Value::as_object);
+    let strategy = entry
+        .and_then(|entry| {
+            entry
+                .get("strategy")
+                .or_else(|| entry.get("fallbackStrategy"))
+        })
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            raw.get("comboStrategy")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or("fallback")
+        .to_string();
+    let rotation = state.combo_rotation.lock().map_or(0, |mut counters| {
+        let counter = counters.entry(combo.name.clone()).or_insert(0);
+        let current = *counter;
+        *counter = counter.wrapping_add(1);
+        current
+    });
+    let sticky_limit = entry
+        .and_then(|entry| {
+            entry
+                .get("stickyLimit")
+                .or_else(|| entry.get("stickyRoundRobinLimit"))
+        })
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            raw.get("comboStickyRoundRobinLimit")
+                .and_then(Value::as_u64)
+        })
+        .unwrap_or(1);
+    if !failover::strategy_honoured(&strategy) {
+        // Warn once per combo+strategy per process (Pax
+        // critique): per-request warnings flood logs on
+        // every chat. Count repeats; first warning names
+        // strategy + fallback taken (stored order).
+        static WARNED: Mutex<Option<BTreeMap<(String, String), u64>>> = Mutex::new(None);
+        let (first, count) = WARNED.lock().map_or((true, 1), |mut guard| {
+            let map = guard.get_or_insert_with(BTreeMap::new);
+            let entry = map
+                .entry((combo.name.clone(), strategy.clone()))
+                .or_insert(0);
+            *entry += 1;
+            (*entry == 1, *entry)
         });
-        let sticky_limit = raw
-            .get("comboStrategies")
-            .and_then(Value::as_object)
-            .and_then(|all| all.get(&combo.name))
-            .and_then(Value::as_object)
-            .and_then(|entry| {
-                entry
-                    .get("stickyLimit")
-                    .or_else(|| entry.get("stickyRoundRobinLimit"))
-            })
-            .and_then(Value::as_u64)
-            .or_else(|| {
-                raw.get("comboStickyRoundRobinLimit")
-                    .and_then(Value::as_u64)
-            })
-            .unwrap_or(1);
-        if !failover::strategy_honoured(&strategy) {
+        if first {
             tracing::warn!(
                 combo = %combo.name,
                 strategy = %strategy,
-                "combo strategy stored but not honoured yet; executing stored order"
+                count,
+                "combo strategy stored but not honoured yet; fallback: executing stored order (warned once per combo+strategy)"
             );
         }
-        queue = failover::order_queue(
+    }
+    let cfg = parse_combo_exec_cfg(&raw, &combo.name);
+    if !cfg.custom_prompt.is_empty() {
+        // Cheap win: combo customPrompt prefix-injects into
+        // the system slot (chat/messages shapes; Anthropic
+        // and Responses bodies arrive lowered to chat here).
+        let (next, _) = combo_exec::inject_prefix_system(&body, &cfg.custom_prompt, false);
+        body = next;
+    }
+    if strategy == "fusion" {
+        return fusion_driver(
+            state,
+            caller_headers,
+            &body,
+            combo,
+            &catalog,
+            &combos,
+            &cfg,
+            &raw,
+            &requested,
+        )
+        .await;
+    }
+    let queue = failover::combo_queue(combo, &catalog, &combos)
+        .map_err(|message| forward_error(400, message))?;
+    let mut opts = AttemptOpts {
+        trigger_override: cfg.fallback_codes.clone(),
+        sticky_precedence: strategy == "sticky",
+        smart_pin: None,
+    };
+    let queue = if strategy == "smart" {
+        let (ordered, pin) =
+            smart_order(state, caller_headers, &body, combo, queue, &catalog, &cfg).await;
+        opts.smart_pin = pin;
+        ordered
+    } else {
+        failover::order_queue(
             queue,
             &strategy,
             rotation,
             usize::try_from(sticky_limit).unwrap_or(1),
-        );
-    }
+        )
+    };
+    attempt_driver(
+        state,
+        caller_headers,
+        &body,
+        queue,
+        &catalog,
+        &requested,
+        &opts,
+    )
+    .await
+}
+
+/// Attempt driver: same-model retry + failover over an
+/// ordered queue (empty queue resolves `requested` itself).
+#[allow(clippy::too_many_lines)] // attempt driver mirrors bansos forward
+#[allow(clippy::result_large_err)] // error carries fusion leg activity
+async fn attempt_driver(
+    state: &std::sync::Arc<AppState>,
+    caller_headers: &CallerHeaders,
+    parsed: &router_translator::value::Value,
+    queue: Vec<ModelDef>,
+    catalog: &[ModelDef],
+    requested: &str,
+    opts: &AttemptOpts,
+) -> Result<UpstreamReply, ForwardError> {
     let model = if let Some(first) = queue.first() {
         first.clone()
-    } else if let Some(found) = failover::resolve_entry(&catalog, &requested) {
+    } else if let Some(found) = failover::resolve_entry(catalog, requested) {
         found.clone()
     } else {
         return Err(forward_error(400, format!("unknown model: {requested}")));
@@ -3215,7 +4171,7 @@ async fn forward_chat_inner(
     );
     let mut tried: BTreeSet<String> = BTreeSet::from([failover::model_key(&model)]);
     let (needs_tools, needs_vision, _, _) = failover::capability(parsed, &model);
-    for candidate in &catalog {
+    for candidate in catalog {
         if failover::capability(parsed, candidate).2 {
             tried.insert(failover::model_key(candidate));
         }
@@ -3232,7 +4188,7 @@ async fn forward_chat_inner(
         tried.insert(failover::model_key(&next));
         *current = next;
     };
-    if allowed && failover::capability(parsed, &current).2 {
+    if allowed && !opts.sticky_precedence && failover::capability(parsed, &current).2 {
         let what = failover::capability(parsed, &current).3;
         transient = Some(forward_error_for(
             &current,
@@ -3241,7 +4197,7 @@ async fn forward_chat_inner(
         ));
         if let Some(next) = failover::select_failover(
             &current,
-            &catalog,
+            catalog,
             &tried,
             security,
             true,
@@ -3251,7 +4207,7 @@ async fn forward_chat_inner(
             advance(next, &mut current, &mut tried);
         }
     }
-    if allowed && current.id == model.id {
+    if allowed && !opts.sticky_precedence && current.id == model.id {
         let remaining = state.cooldowns.lock().map_or(0, |mut c| {
             if c.is_cooling_down(&failover::model_key(&current), now_ms()) {
                 c.remaining_ms(&failover::model_key(&current), now_ms())
@@ -3270,7 +4226,7 @@ async fn forward_chat_inner(
             transient = Some(error);
             if let Some(next) = failover::select_failover(
                 &current,
-                &catalog,
+                catalog,
                 &tried,
                 security,
                 true,
@@ -3312,9 +4268,10 @@ async fn forward_chat_inner(
             Ok(reply) => reply,
             Err(error) => {
                 transient = Some(forward_error_for(&current, 502, error.message));
+                clear_smart_pin(state, opts, &current);
                 match failover::select_failover(
                     &current,
-                    &catalog,
+                    catalog,
                     &tried,
                     security,
                     allowed,
@@ -3373,6 +4330,7 @@ async fn forward_chat_inner(
                     model_id: current.id.clone(),
                     source: current.source.clone(),
                     responses_wire: false,
+                    extra_activity: Vec::new(),
                 };
                 break;
             }
@@ -3395,7 +4353,16 @@ async fn forward_chat_inner(
                 error.typ = "authentication_error".to_string();
                 return Err(error);
             }
-            let Some(classified) = failover::transient_classify(
+            if let Some(triggers) = &opts.trigger_override
+                && !combo_exec::trigger_advances(i64::from(reply.status), triggers)
+            {
+                return Err(forward_error_for(
+                    &current,
+                    i64::from(reply.status),
+                    err_msg,
+                ));
+            }
+            let classified = failover::transient_classify(
                 i64::from(reply.status),
                 &err_code,
                 &err_msg,
@@ -3406,13 +4373,21 @@ async fn forward_chat_inner(
                     .headers
                     .get("retry-after-ms")
                     .map_or("", String::as_str),
-            ) else {
+            )
+            .or_else(|| {
+                opts.trigger_override.as_ref().map(|_| failover::Transient {
+                    wait_ms: 0,
+                    mark: failover::MarkAction::None,
+                })
+            });
+            let Some(classified) = classified else {
                 return Err(forward_error_for(
                     &current,
                     i64::from(reply.status),
                     err_msg,
                 ));
             };
+            clear_smart_pin(state, opts, &current);
             let wait_ms = state
                 .cooldowns
                 .lock()
@@ -3424,7 +4399,7 @@ async fn forward_chat_inner(
             transient = Some(error);
             match failover::select_failover(
                 &current,
-                &catalog,
+                catalog,
                 &tried,
                 security,
                 allowed,
@@ -3442,9 +4417,10 @@ async fn forward_chat_inner(
         if let Some(message) = failover::envelope_error(&reply.body, reply.content_type.as_deref())
         {
             transient = Some(forward_error_for(&current, 502, message));
+            clear_smart_pin(state, opts, &current);
             match failover::select_failover(
                 &current,
-                &catalog,
+                catalog,
                 &tried,
                 security,
                 allowed,
@@ -3461,9 +4437,10 @@ async fn forward_chat_inner(
         let peeked = failover::peek_stream_error(&reply.body, reply.content_type.as_deref());
         if !peeked.is_empty() {
             transient = Some(forward_error_for(&current, 502, peeked));
+            clear_smart_pin(state, opts, &current);
             match failover::select_failover(
                 &current,
-                &catalog,
+                catalog,
                 &tried,
                 security,
                 allowed,
@@ -3529,6 +4506,7 @@ fn upstream_error_parts(body: &[u8], strict: bool) -> (String, String) {
 
 /// One attempt against one model's lane (Zen executor with its
 /// fingerprint rotation, or paced Kilo).
+#[allow(clippy::result_large_err)] // error carries fusion leg activity
 async fn send_once(
     state: &std::sync::Arc<AppState>,
     caller_headers: &CallerHeaders,
@@ -3536,7 +4514,19 @@ async fn send_once(
     parsed: router_translator::value::Value,
 ) -> Result<UpstreamReply, ForwardError> {
     if model.source == "kilo" {
-        return kilo_chat(state, model, parsed.clone()).await;
+        // Stable per-conversation task id: caller's session header
+        // when present, else the persisted Kilo identity task.
+        let task_id = ["x-session-id", "x-opencode-session", "x-kilocode-taskid"]
+            .iter()
+            .find_map(|name| {
+                caller_headers
+                    .get(*name)
+                    .and_then(|v| v.to_str().ok())
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        return kilo_chat(state, model, parsed.clone(), &task_id).await;
     }
 
     let caller: BTreeMap<String, Vec<String>> = caller_headers
@@ -3547,10 +4537,13 @@ async fn send_once(
                 .map(|v| (k.as_str().to_string(), vec![v.to_string()]))
         })
         .collect();
-    let headers = {
+    // Identity snapshot under the lock; execution runs
+    // outside it (parallel panel legs), rotation re-locks
+    // and CASes on this generation.
+    let (headers, generation) = {
         let mut store = state.store.lock().await;
         match store.opencode_headers(Some(&caller), false, now_ms()) {
-            Ok(headers) => headers,
+            Ok(headers) => (headers, store.generation),
             Err(e) => return Err(forward_error(500, e)),
         }
     };
@@ -3613,21 +4606,32 @@ async fn send_once(
             Ok((status, resp_headers, body.to_vec()))
         }
     };
-    let outcome = {
-        let mut store = state.store.lock().await;
-        execute_zen(
-            &mut store,
-            &url,
-            &plan,
-            &model.wire_api,
-            headers,
-            free_auth,
-            rotation_disabled,
-            now_ms(),
-            send,
-        )
-        .await
+    let rotate_state = state.clone();
+    let generation_cell = std::sync::Arc::new(Mutex::new(generation));
+    let rotate = move |prev: BTreeMap<String, Vec<String>>| {
+        let state = rotate_state.clone();
+        let generation_cell = generation_cell.clone();
+        async move {
+            let expected = generation_cell.lock().map_or(0, |g| *g);
+            let mut store = state.store.lock().await;
+            let (headers, _variant, current) = store.rotate_cas(&prev, expected, now_ms())?;
+            if let Ok(mut guard) = generation_cell.lock() {
+                *guard = current;
+            }
+            Ok(headers)
+        }
     };
+    let outcome = execute_zen(
+        &url,
+        &plan,
+        &model.wire_api,
+        headers,
+        free_auth,
+        rotation_disabled,
+        rotate,
+        send,
+    )
+    .await;
     match outcome {
         Ok(outcome) => {
             tracing::info!(
@@ -3644,16 +4648,19 @@ async fn send_once(
                 model_id: model.id.clone(),
                 source: model.source.clone(),
                 responses_wire: plan.responses_wire,
+                extra_activity: Vec::new(),
             })
         }
         Err(e) => Err(forward_error(502, format!("upstream request failed: {e}"))),
     }
 }
 
+#[allow(clippy::result_large_err)] // error carries fusion leg activity
 async fn kilo_chat(
     state: &std::sync::Arc<AppState>,
     model: &ModelDef,
     parsed: router_translator::value::Value,
+    caller_task_id: &str,
 ) -> Result<UpstreamReply, ForwardError> {
     {
         let mut pacer = state.kilo_pacer.lock().await;
@@ -3672,7 +4679,15 @@ async fn kilo_chat(
     );
     clamp_max_tokens(&mut body, model.max_tokens, model.reasoning);
     let payload = router_translator::ordered::ordered_marshal(&body);
-    let mut headers = state.kilo_config.headers();
+    let identity = KiloIdentity::load_or_create(&state.data_dir);
+    let task_id = if caller_task_id.is_empty() {
+        identity.task_id.as_str()
+    } else {
+        caller_task_id
+    };
+    let mut headers = state
+        .kilo_config
+        .headers_with_identity(task_id, &identity.machine_id);
     headers.insert("content-type".to_string(), "application/json".to_string());
     headers.insert("accept".to_string(), "*/*".to_string());
     // Operator header overrides apply to the Kilo lane only.
@@ -3727,6 +4742,7 @@ async fn kilo_chat(
                         model_id: model.id.clone(),
                         source: model.source.clone(),
                         responses_wire: false,
+                        extra_activity: Vec::new(),
                     })
                 }
                 Err(e) => Err(forward_error(502, format!("upstream request failed: {e}"))),
@@ -3739,7 +4755,7 @@ async fn kilo_chat(
 // ---------- wire translation (translator sub-unit B) ----------
 
 use router_translator::anthropic::{
-    openai_completion_to_anthropic_message, parse_anthropic_request,
+    openai_completion_to_anthropic_message_priced, parse_anthropic_request,
 };
 use router_translator::caller_tools::CallerTools;
 use router_translator::responses::render_response;
@@ -3748,8 +4764,8 @@ use router_translator::responses_endpoint::{
     err_body, responses_turn_to_chat_body, sse_error_message,
 };
 use router_translator::stream::{
-    AnthropicEncoder, ChatStreamDecoder, ChatToolCallFilter, ResponsesEncoder, SseFrameSplitter,
-    frame_data,
+    AnthropicEncoder, ChatStreamDecoder, ChatToolCallFilter, PendingJson, PendingJsonRejoiner,
+    ResponsesEncoder, SseFrameSplitter, frame_data,
 };
 use router_translator::value::Value as TtValue;
 
@@ -3874,6 +4890,7 @@ fn fold_chat_sse(body: &[u8], model_id: &str, tools: FoldTools<'_>) -> Result<Tt
     let mut usage: Option<TtValue> = None;
     let mut stream_err = String::new();
     let mut calls: std::collections::BTreeMap<i64, FoldCall> = std::collections::BTreeMap::new();
+    let mut rejoiner = PendingJsonRejoiner::new();
     for frame in split_frames(body) {
         let Some(data) = frame_data(&frame) else {
             continue;
@@ -3881,6 +4898,12 @@ fn fold_chat_sse(body: &[u8], model_id: &str, tools: FoldTools<'_>) -> Result<Tt
         if data == "[DONE]" {
             break;
         }
+        // Split-JSON rejoin (Go pendingJSON); held/dropped frames
+        // emit nothing, dropped carries its named reason in the
+        // translator variant.
+        let PendingJson::Complete(data) = rejoiner.push(&data) else {
+            continue;
+        };
         let Ok(chunk) = TtValue::parse(&data) else {
             continue;
         };
@@ -4126,6 +5149,8 @@ fn transform_anthropic_reply(
     reply: &UpstreamReply,
     chat_body: &TtValue,
     stream: bool,
+    prompt_estimate: i64,
+    seed: &router_core::pricing::PricingSeed,
 ) -> Result<(String, Vec<u8>), (u16, String)> {
     if !(200..300).contains(&reply.status) {
         let message = TtValue::parse_bytes(&reply.body)
@@ -4163,7 +5188,7 @@ fn transform_anthropic_reply(
             TtValue::parse_bytes(&body)
                 .map_err(|_| (502, "invalid upstream response".to_string()))?
         };
-        let message = openai_completion_to_anthropic_message(&parsed, &reply.model_id);
+        let message = openai_completion_to_anthropic_message_priced(&parsed, seed);
         return Ok((
             "application/json".to_string(),
             message.to_json_string().into_bytes(),
@@ -4171,9 +5196,12 @@ fn transform_anthropic_reply(
     }
     let tools = zen_caller_tools(reply, chat_body);
     let mut encoder = AnthropicEncoder::new(&reply.model_id, tools);
+    encoder.set_prompt_estimate(prompt_estimate);
+    encoder.set_pricing_seed(seed.clone());
     let mut out = String::new();
     let mut started = false;
     let mut failed: Option<String> = None;
+    let mut rejoiner = PendingJsonRejoiner::new();
     for frame in split_frames(&body) {
         let Some(data) = frame_data(&frame) else {
             continue;
@@ -4181,6 +5209,9 @@ fn transform_anthropic_reply(
         if data == "[DONE]" {
             break;
         }
+        let PendingJson::Complete(data) = rejoiner.push(&data) else {
+            continue;
+        };
         let Ok(chunk) = TtValue::parse(&data) else {
             continue;
         };
@@ -4203,11 +5234,6 @@ fn transform_anthropic_reply(
         }
     }
     let _ = content_type;
-    if !started {
-        for frame in encoder.start() {
-            out.push_str(&frame);
-        }
-    }
     let tail = match failed {
         Some(message) => encoder.fail(&message),
         None => encoder.finish(),
@@ -4222,6 +5248,9 @@ fn transform_anthropic_reply(
 /// Anthropic reply.
 async fn messages(State(state): State, caller_headers: CallerHeaders, body: String) -> Response {
     let started = std::time::Instant::now();
+    // Go seeds (len(body)+3)/4 as the terminal-usage input
+    // fallback (chat_messages.go @82f140b).
+    let prompt_estimate = i64::try_from(body.len().div_ceil(4)).unwrap_or(0);
     // CPU-bound parse/translation off the async workers.
     let parsed = tokio::task::spawn_blocking(move || {
         let value = TtValue::parse(&body).map_err(|_| "invalid JSON body".to_string())?;
@@ -4263,9 +5292,11 @@ async fn messages(State(state): State, caller_headers: CallerHeaders, body: Stri
         }
     };
     let status = reply.status;
-    let transformed =
-        tokio::task::spawn_blocking(move || transform_anthropic_reply(&reply, &chat_body, stream))
-            .await;
+    let seed = pricing_seed(&state, &reply.source, &reply.model_id);
+    let transformed = tokio::task::spawn_blocking(move || {
+        transform_anthropic_reply(&reply, &chat_body, stream, prompt_estimate, &seed)
+    })
+    .await;
     match transformed {
         Ok(Ok((content_type, body))) => reply_response(status, Some(&content_type), body),
         Ok(Err((status, message))) => anthropic_error_response(status, &message),
@@ -4310,6 +5341,7 @@ fn transform_responses_reply(
     reply: &UpstreamReply,
     chat_body: &TtValue,
     stream: bool,
+    custom_tool_names: &[String],
 ) -> Result<(String, Vec<u8>), (u16, String)> {
     if !(200..300).contains(&reply.status) {
         let message = TtValue::parse_bytes(&reply.body)
@@ -4354,9 +5386,14 @@ fn transform_responses_reply(
     }
     let tools = zen_caller_tools(reply, chat_body);
     let mut encoder = ResponsesEncoder::new(&reply.model_id, tools);
+    // Go CustomToolNames threading: names collected at request
+    // lowering mark the stream encoder (all lanes; caller-tools
+    // bridging above stays Zen-scoped). Non-stream render keeps
+    // Go parity: ChatResponseToResponses receives no names there.
+    encoder.set_custom_tool_names(custom_tool_names);
     let mut out = String::new();
-    let mut started = false;
     let mut failed: Option<String> = None;
+    let mut rejoiner = PendingJsonRejoiner::new();
     for frame in split_frames(&body) {
         let Some(data) = frame_data(&frame) else {
             continue;
@@ -4364,26 +5401,18 @@ fn transform_responses_reply(
         if data == "[DONE]" {
             continue;
         }
+        let PendingJson::Complete(data) = rejoiner.push(&data) else {
+            continue;
+        };
         let Ok(chunk) = TtValue::parse(&data) else {
             continue;
         };
-        if !started {
-            started = true;
-            for frame in encoder.start() {
-                out.push_str(&frame);
-            }
-        }
         let message = sse_error_message(&chunk);
         if !message.is_empty() {
             failed = Some(message);
             break;
         }
         for frame in encoder.push(&chunk) {
-            out.push_str(&frame);
-        }
-    }
-    if !started {
-        for frame in encoder.start() {
             out.push_str(&frame);
         }
     }
@@ -4430,6 +5459,13 @@ async fn responses(State(state): State, caller_headers: CallerHeaders, body: Str
         .get("stream")
         .and_then(TtValue::as_bool)
         .unwrap_or(false);
+    let custom_tool_names: Vec<String> = match turn.get("customToolNames") {
+        Some(TtValue::Array(names)) => names
+            .iter()
+            .filter_map(|name| name.as_str().map(str::to_string))
+            .collect(),
+        _ => Vec::new(),
+    };
     let catalog = fetch_catalog(&state).await;
     let supports_dev = catalog
         .iter()
@@ -4446,9 +5482,10 @@ async fn responses(State(state): State, caller_headers: CallerHeaders, body: Str
         Err(e) => return responses_forward_error(e.status, &e.message),
     };
     let status = reply.status;
-    let transformed =
-        tokio::task::spawn_blocking(move || transform_responses_reply(&reply, &chat_body, stream))
-            .await;
+    let transformed = tokio::task::spawn_blocking(move || {
+        transform_responses_reply(&reply, &chat_body, stream, &custom_tool_names)
+    })
+    .await;
     match transformed {
         Ok(Ok((content_type, body))) => reply_response(status, Some(&content_type), body),
         Ok(Err((status, message))) => responses_forward_error(i64::from(status), &message),
@@ -4468,10 +5505,31 @@ async fn responses(State(state): State, caller_headers: CallerHeaders, body: Str
 /// # Errors
 /// Returns the bind/serve IO error.
 pub fn serve(config: &Config) -> Result<(), router_core::Error> {
+    config.ensure_loopback_bind()?;
     health::start_stall_recorder();
     let state = build_state(config);
     let bind = config.bind;
+    let sync_state = state.clone();
     actix_web::rt::System::new().block_on(async move {
+        // models.dev pricing sync, off the request path: first
+        // pass 30s after boot, then 24h (Go cadence). The
+        // kill-switch stops the refresh only; a seeded cache
+        // still loads and prices.
+        if catalog_sync::sync_disabled() {
+            tracing::info!("pricing catalog sync off (ROUTER_CATALOG_SYNC=off)");
+        } else {
+            tokio::spawn(async move {
+                tokio::time::sleep(catalog_sync::FIRST_SYNC_DELAY).await;
+                loop {
+                    if let Err(error) =
+                        catalog_sync::sync_once(&sync_state.synced, &sync_state.data_dir).await
+                    {
+                        tracing::warn!(%error, "pricing catalog sync failed");
+                    }
+                    tokio::time::sleep(catalog_sync::SYNC_INTERVAL).await;
+                }
+            });
+        }
         let server = HttpServer::new(move || {
             App::new()
                 .app_data(web::Data::new(state.clone()))
@@ -4519,6 +5577,179 @@ mod tests {
             status,
             String::from_utf8(bytes.to_vec()).expect("utf8 body"),
         )
+    }
+
+    #[test]
+    fn combo_exec_cfg_and_disabled_and_legs() {
+        let raw: serde_json::Map<String, Value> = serde_json::from_value(json!({
+            "comboStrategies": {"panel": {
+                "strategy": "fusion", "judgeModel": "oc/judge-free",
+                "smartPolicy": "Strict", "sessionSticky": false,
+                "confidenceThreshold": 0.7, "routerModel": "oc/router-free"
+            }},
+            "comboMeta": {"panel": {
+                "customPrompt": "be terse", "fallbackStatusCodes": [400, 429]
+            }},
+            "disabledModels": {"oc": ["gone-free"], "kilocode": ["kc/dead-free"]}
+        }))
+        .expect("raw map");
+        let cfg = parse_combo_exec_cfg(&raw, "panel");
+        assert_eq!(cfg.judge_model, "oc/judge-free");
+        assert_eq!(cfg.smart_policy, "strict");
+        assert_eq!(cfg.session_sticky, Some(false));
+        assert_eq!(cfg.confidence_threshold, Some(0.7));
+        assert_eq!(cfg.router_model, "oc/router-free");
+        assert_eq!(cfg.custom_prompt, "be terse");
+        assert_eq!(cfg.fallback_codes, Some(vec![400, 429]));
+        let zen = ModelDef {
+            id: "gone-free".to_string(),
+            source: "zen".to_string(),
+            ..ModelDef::default()
+        };
+        let kilo = ModelDef {
+            id: "dead-free".to_string(),
+            source: "kilo".to_string(),
+            ..ModelDef::default()
+        };
+        assert!(model_disabled(&raw, &zen));
+        assert!(model_disabled(&raw, &kilo));
+        assert!(failover::strategy_honoured("fusion"));
+        assert!(failover::strategy_honoured("smart"));
+        let leg = ActivityLeg {
+            model: "a-free".to_string(),
+            upstream: "zen".to_string(),
+            input_tokens: 1,
+            output_tokens: 2,
+            cached_tokens: 0,
+            cost: 0.0,
+            duration_ms: 3,
+            status: "ok".to_string(),
+            status_code: None,
+        };
+        let attached = attach_legs(Err(forward_error(503, "x".to_string())), vec![leg]);
+        assert!(matches!(attached, Err(error) if error.extra_activity.len() == 1));
+    }
+
+    /// Identity-lock refactor fixture (Pax blocker): two Zen
+    /// legs execute truly in parallel (barrier in fake send;
+    /// a store lock held across HTTP would deadlock into the
+    /// timeout), both 429, and CAS rotation mints exactly
+    /// once — the stale leg adopts the newer identity, no
+    /// rotation or burned session is lost.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // concurrent fixture
+    async fn parallel_zen_legs_cas_rotation() {
+        let dir = std::env::temp_dir().join(format!("zen-cas-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let store =
+            std::sync::Arc::new(tokio::sync::Mutex::new(ZenIdentityStore::new(dir.clone())));
+        let (headers, generation) = {
+            let mut guard = store.lock().await;
+            guard.ua_env = String::new();
+            guard.rotation_env = String::new();
+            let headers = guard
+                .opencode_headers(None, false, now_ms())
+                .expect("headers");
+            let headers: BTreeMap<String, String> = headers
+                .into_iter()
+                .map(|(k, v)| (k.to_lowercase(), v))
+                .collect();
+            (headers, guard.generation)
+        };
+        let burned = headers["x-opencode-session"].clone();
+        let body =
+            parse_request_body(r#"{"model":"x","messages":[{"role":"user","content":"hi"}]}"#)
+                .expect("parse");
+        let plan = attempt_plan(&body, "big-pickle", "chat", 0, false, &burned);
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let leg = |store: std::sync::Arc<tokio::sync::Mutex<ZenIdentityStore>>,
+                   barrier: std::sync::Arc<tokio::sync::Barrier>,
+                   plan: router_providers::zen_executor::AttemptPlan,
+                   headers: BTreeMap<String, String>| async move {
+            let generation_cell = std::sync::Arc::new(Mutex::new(generation));
+            let rotate = move |prev: BTreeMap<String, Vec<String>>| {
+                let store = store.clone();
+                let generation_cell = generation_cell.clone();
+                async move {
+                    let expected = generation_cell.lock().map_or(0, |g| *g);
+                    let mut guard = store.lock().await;
+                    let (headers, _variant, current) =
+                        guard.rotate_cas(&prev, expected, now_ms())?;
+                    if let Ok(mut cell) = generation_cell.lock() {
+                        *cell = current;
+                    }
+                    Ok(headers)
+                }
+            };
+            let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let send =
+                move |_url: String, _headers: BTreeMap<String, String>, _payload: Vec<u8>| {
+                    let barrier = barrier.clone();
+                    let calls = calls.clone();
+                    async move {
+                        let n = calls.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            // Both legs must be in flight together.
+                            barrier.wait().await;
+                            Ok((429, BTreeMap::new(), b"rate limited".to_vec()))
+                        } else {
+                            Ok((
+                                200,
+                                BTreeMap::from([(
+                                    "content-type".to_string(),
+                                    "application/json".to_string(),
+                                )]),
+                                br#"{"choices":[{"message":{"content":"ok"}}]}"#.to_vec(),
+                            ))
+                        }
+                    }
+                };
+            execute_zen(
+                "https://example.invalid/chat",
+                &plan,
+                "chat",
+                headers,
+                true,
+                false,
+                rotate,
+                send,
+            )
+            .await
+        };
+        let both = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            futures_join(
+                leg(
+                    store.clone(),
+                    barrier.clone(),
+                    plan.clone(),
+                    headers.clone(),
+                ),
+                leg(store.clone(), barrier, plan, headers),
+            ),
+        )
+        .await
+        .expect("parallel legs must not serialize on the store lock");
+        assert_eq!(both.0.expect("leg a").status, 200);
+        assert_eq!(both.1.expect("leg b").status, 200);
+        let guard = store.lock().await;
+        assert_eq!(guard.rotation_count, 1, "exactly one mint");
+        assert_eq!(guard.burned, burned, "burned session preserved");
+        assert_ne!(
+            guard.cached.as_ref().map(|i| i.session.clone()),
+            Some(burned),
+            "adopted identity is the rotated one"
+        );
+        drop(guard);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    async fn futures_join<A, B>(
+        a: impl std::future::Future<Output = A>,
+        b: impl std::future::Future<Output = B>,
+    ) -> (A, B) {
+        tokio::join!(a, b)
     }
 
     #[tokio::test]
@@ -4591,7 +5822,60 @@ mod tests {
             model_id: "big-pickle".to_string(),
             source: "zen".to_string(),
             responses_wire,
+            extra_activity: Vec::new(),
         }
+    }
+
+    #[test]
+    fn pricing_overlay_parse_keeps_valid_rows() {
+        let raw = serde_json::json!({
+            "userModelPricing": {
+                "zen": {"paid-model": {"input": 2, "output": 4, "cached": 0.2}},
+                "opencode": {"bad-row": {"input": -1, "output": 4},
+                             "text-row": {"input": "2"},
+                             "zero-row": {"input": 0, "output": 0}},
+                "broken": 42
+            }
+        });
+        let map = raw.as_object().expect("object").clone();
+        let overlay = pricing_overlay_from_raw(&map);
+        // Lane spelling canonicalizes; valid row prices.
+        let priced = router_core::pricing::get_pricing(
+            "oc",
+            "paid-model",
+            &overlay,
+            &router_core::pricing::SyncedPricing::empty(),
+        )
+        .expect("overlay row");
+        assert!((priced.input_per_1m - 2.0).abs() < 1e-12);
+        // Negative/text/zero rows dropped, not fatal.
+        assert!(
+            router_core::pricing::get_pricing(
+                "opencode",
+                "bad-row",
+                &overlay,
+                &router_core::pricing::SyncedPricing::empty()
+            )
+            .is_none()
+        );
+        assert!(
+            router_core::pricing::get_pricing(
+                "opencode",
+                "text-row",
+                &overlay,
+                &router_core::pricing::SyncedPricing::empty()
+            )
+            .is_none()
+        );
+        assert!(
+            router_core::pricing::get_pricing(
+                "opencode",
+                "zero-row",
+                &overlay,
+                &router_core::pricing::SyncedPricing::empty()
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -4708,6 +5992,8 @@ mod tests {
             ),
             &chat_body,
             false,
+            0,
+            &router_core::pricing::PricingSeed::default(),
         )
         .expect("transform");
         assert_eq!(content_type, "application/json");
@@ -4720,6 +6006,8 @@ mod tests {
             &reply(200, "text/event-stream", chunk, false),
             &chat_body,
             true,
+            0,
+            &router_core::pricing::PricingSeed::default(),
         )
         .expect("transform stream");
         assert_eq!(content_type, "text/event-stream");
@@ -4741,6 +6029,7 @@ mod tests {
             ),
             &chat_body,
             false,
+            &[],
         )
         .expect("transform");
         assert_eq!(content_type, "application/json");
@@ -4753,6 +6042,7 @@ mod tests {
             &reply(200, "text/event-stream", chunk, false),
             &chat_body,
             true,
+            &[],
         )
         .expect("transform stream");
         assert_eq!(content_type, "text/event-stream");
@@ -4760,6 +6050,25 @@ mod tests {
         assert!(text.contains("response.created"), "{text}");
         assert!(text.contains("hi"), "{text}");
         assert!(text.contains("response.completed"), "{text}");
+
+        // CustomToolNames threading: a declared custom tool's
+        // call replays as custom_tool_call_input, not arguments.
+        let chunk = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"exec\",\"arguments\":\"{\\\"input\\\":\\\"ls\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n";
+        let (_, body) = transform_responses_reply(
+            &reply(200, "text/event-stream", chunk, false),
+            &chat_body,
+            true,
+            &["exec".to_string()],
+        )
+        .expect("transform custom stream");
+        let text = String::from_utf8(body).expect("utf8");
+        assert!(
+            text.contains("response.custom_tool_call_input.done"),
+            "{text}"
+        );
+        assert!(text.contains(r#""type":"custom_tool_call""#), "{text}");
+        assert!(text.contains(r#""input":"ls""#), "{text}");
+        assert!(!text.contains("function_call_arguments"), "{text}");
     }
 
     #[tokio::test]

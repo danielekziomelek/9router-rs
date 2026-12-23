@@ -4,6 +4,126 @@
 
 ### Added
 
+- Synced-catalog pricing from models.dev: the router now
+  syncs list prices in the background (first pass 30s after
+  serve, then every 24h, ETag-aware, 50MiB cap, plain
+  non-lane client) into `<data_dir>/model-catalog.json`
+  (0600, atomic), loads the cache at boot, and resolves
+  overlay > provider table > free > synced > canonical >
+  patterns — free ids (`big-pickle`, `cline-free/…`) stay
+  zero even against a paid synced row, and a synced miss
+  falls through to the static tables with no invented rate.
+  Malformed/negative/incomplete rows drop and count instead
+  of failing the sync; failures keep the previous snapshot.
+  `doctor` labels the source: `pricing catalog: models.dev
+  cache … synced … (age …, fresh/stale) rows N malformed M
+  last error: …`, with absent/malformed/off explicit, plus
+  the keying truth on every line: synced prices the Zen
+  lane via models.dev `opencode` rows only — `kc`/
+  `kilocode` never reaches `kilo` rows (Go keying gap
+  preserved), so the Kilo lane is priced by the static
+  tables/overlay, not the synced catalog.
+  `ROUTER_CATALOG_SYNC=off` stops the refresh (a seeded
+  cache still prices). Pricing only: modalities/limits are
+  not synced, but a foreign cache's `models`/`providers`
+  sections survive every rewrite verbatim. Parse memory is
+  bounded (raw JSON slices, no whole-body DOM): 13.5MiB
+  peak on the live 7.4MB catalog, 68.3MiB at the 50MiB cap
+  scale. Device PASS 2026-12-23 at `79927f9` (run
+  51286555769, attestation verified): seeded fresh,
+  synced-only 1.5/2.5/0.15, free zero, malformed/absent
+  fallback, live sync 12,984 rows cache 0600, stale +
+  kill-switch legs.
+
+- A1 activity SQLite dual-write: usage history now also
+  lands in a bundled-SQLite store
+  (`activity/activity.sqlite3`, Go-named
+  `usageHistory`/`usageDaily`/`requestDetails` tables),
+  backfilled idempotently from the existing JSONL with
+  numbered backups and doctor reconciliation
+  (`activity db: sqlite 3.55.0 … reconciled`). JSONL stays
+  authoritative this stage; rollback is deleting the DB or
+  `ROUTER_ACTIVITY_DB=off`. Database vacuum is real now and
+  stats report reclaimable bytes; backup import reports
+  activity sections as ignored instead of dropping them
+  silently. Record-path SQLite lock wait is bounded
+  (100ms, then counted+logged; JSONL stands) and
+  `tokens`/`meta`/daily payloads carry a `_v` shape marker.
+  Device-verified 2026-12-23 (attested CI artifact,
+  doctor `reconciled`, restart persistence 42 -> 43 rows
+  after one chat); JSONL remains authoritative until the
+  read-switch unit after a device-verified release.
+
+- Fusion/smart combo execution: `fusion` runs a capped
+  panel (first 5 resolved members, beyond-cap skipped with a
+  named log) in parallel and a judge model synthesizes one
+  answer from anonymized panel responses; per-leg activity
+  rows record alongside the judge row. `smart` routes by
+  System One evaluation with session pinning (strict /
+  smart-switch / per-turn), failing open to stored order on
+  any evaluation failure — including when the default router
+  model is absent from the catalog. Combo `customPrompt`
+  prefix injection, per-combo `fallbackStatusCodes`, and
+  sticky-head precedence land with it.
+
+- Paid-model pricing: rate tables (162 canonical + 239
+  provider + 54 pattern rows), `userModelPricing` settings
+  overlay (live on write, no restart), Anthropic
+  `cost`/`cost_details` stamp, activity/dashboard cost, and
+  OpenRouter-shaped pricing on `/v1/models` + `/api/models`
+  (combo inherits first leaf). Free/unpriced models omit
+  cost exactly; no rate is invented.
+
+### Fixed
+
+- Split-JSON SSE chunks (one JSON object across multiple events)
+  are rejoined instead of dropped on Anthropic/Responses/fold
+  lanes, capped at 1 MiB with named drop reasons. Buffered tool
+  arguments are capped (1 MiB/tool, 4 MiB total, DSML 1 MiB);
+  overflow fails the stream with a named error instead of
+  emitting truncated arguments.
+
+- Anthropic streaming buffers tool arguments and emits one
+  sanitized `input_json_delta` per tool at finish (no raw
+  fragments), streams prose until a DSML marker then flushes
+  cleaned text + `tool_use` blocks (no raw DSML leak), splits
+  cache tokens in terminal usage, and falls back to a
+  body-size prompt estimate when upstream reports no usage.
+  Reasoning-only replies no longer duplicate thinking as text.
+
+- Responses stream `output_index` matches Go/JS reuse
+  (message choice index, tool tool-call index, both commonly
+  0); terminal output still keeps every item in order.
+  Blank-name history calls drop per item with no empty turn.
+- Responses stream: Markdown openers split across chunks emit
+  in one piece (hold-back), tool items announce only once id
+  and name are both known, and unparseable tool arguments
+  close as `response.incomplete` instead of completed.
+- Responses requests with malformed input shapes (non-string
+  typed fields, non-object items, scalar/object input) reject
+  with a named 400 instead of being forwarded unconverted.
+- Responses stream reasoning precedence + `<think>` split match Go (one source wins).
+- Anthropic tool history repaired: missing results inserted, missing call ids minted.
+
+- Responses stream: `response.created` is lazy (first choice
+  chunk, Go shape/id), usage-only chunks emit nothing.
+- Anthropic lowering drops argumentless tool calls (with
+  their results) when the same tool elsewhere has arguments.
+
+### Added
+
+- Anthropic responses promote inline DSML tool calls to
+  `tool_use` blocks and strip the markup from prose; model
+  echo follows the upstream response name.
+- Non-streaming Responses usage matches the streaming shape
+  (cache/reasoning details), and length-truncated turns
+  render as incomplete.
+
+- Anthropic requests carry image/document media and
+  tool-result images, replay inline tool additions/removals,
+  and non-streaming tool arguments are sanitized per tool
+  (Read limits/pages, search/fetch fallbacks, alias repair).
+
 - Legacy bansos config import: a `~/.bansos/config.json` is
   imported into the data dir on first run (backup + marker
   left behind, legacy file untouched).
@@ -23,6 +143,43 @@
 
 ### Fixed
 
+- Non-loopback bind refused while dashboard auth is off (no
+  escape hatch; `unsafeAllowNonLoopbackBind` dropped with a
+  warning). Loopback only until keys/auth land.
+
+
+- Responses stream terminal usage now carries the token details
+  upstream reported: cached and reasoning tokens, cache-write
+  counts (folded into the context total when the provider excluded
+  them), and the 5m/1h cache split, in 9router-go's exact shape.
+
+- Responses `additional_tools` input items now merge into the
+  declared tools (body tools first), and reasoning
+  `encrypted_content` rides on the following assistant message
+  for continuity (stripped again on the Zen gate wire). Flat
+  function tools are no longer dropped, and `functions.`-prefixed
+  tool names are normalized like upstream.
+
+- Responses custom tools now round-trip as custom tools on
+  streaming replies: names declared `type:"custom"` (including
+  via `additional_tools`/namespaces, or seen in history) thread
+  from request lowering to the stream encoder, so their calls
+  emit `custom_tool_call` items with `custom_tool_call_input`
+  events carrying the unwrapped freeform input instead of
+  function-call JSON arguments. The names never reach the
+  provider body.
+
+- Responses content parts now convert like 9router-go: text and
+  image parts become chat parts (image `file_id` fallback,
+  `detail` preserved), and file/refusal/other parts reach the
+  chat wire verbatim instead of being dropped; all-text part
+  arrays are no longer joined into one string.
+
+- Responses requests with a roleless message item are now refused
+  locally with the exact `input[i].role` parameter named, instead
+  of forwarding an empty role upstream; typeless items without
+  content are skipped instead of refused.
+
 - Anthropic translation closer to 9router-go: thinking maps
   to `reasoning_effort`, billing header stripped from system
   (cache prefix stable), invalid `max_tokens` omitted instead
@@ -36,7 +193,9 @@
   resurrects from legacy, and `doctor` reports migrated
   state + backup count. Combo strategies that are stored
   but not honoured yet (fusion/smart/…) now log a warning
-  per request instead of silently executing stored order.
+  once per combo+strategy (with fallback named) instead of
+  silently executing stored order. Legacy-import backups are
+  retention-bounded to the 3 newest.
 
 
 - Kilo non-stream SSE fold keeps tool calls verbatim;

@@ -2126,7 +2126,10 @@ pub fn database_import(raw: &Map<String, Value>, body: &str, dry_run: bool) -> W
     let Some(payload) = parse_object(body) else {
         return flat(400, "Invalid database payload");
     };
-    const IGNORED: [&str; 8] = [
+    // Activity/usage sections are reported ignored, never
+    // silently dropped (A1): Go backups exclude usage tables,
+    // and restoring history is not a config-import side effect.
+    const IGNORED: [&str; 11] = [
         "apiKeys",
         "proxyPools",
         "providerConnections",
@@ -2135,6 +2138,9 @@ pub fn database_import(raw: &Map<String, Value>, body: &str, dry_run: bool) -> W
         "pricing",
         "modelGroups",
         "scope",
+        "activity",
+        "usageHistory",
+        "requestDetails",
     ];
     let ignored: Vec<String> = IGNORED
         .iter()
