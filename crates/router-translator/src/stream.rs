@@ -890,6 +890,7 @@ fn extract_custom_tool_input(arguments: &str) -> String {
 }
 
 #[derive(Clone)]
+#[allow(clippy::struct_excessive_bools)] // mirrors the Go encoder state
 struct RespStreamCall {
     item_id: String,
     call_id: String,
@@ -899,6 +900,53 @@ struct RespStreamCall {
     dropped: bool,
     has_translate: bool,
     bridged: bool,
+    /// Go `FuncItemAdded`: the output item is announced only
+    /// once both the call id and the function name are known
+    /// (providers split them across chunks).
+    announced: bool,
+}
+
+/// Go `holdMarkdownBoundary` (`responses_markdown.go`) @`82f140b`:
+/// split text into an immediately-emittable prefix and a held
+/// trailing incomplete Markdown opener (fence info run capped at
+/// 32 bytes, 1–2 trailing backticks, 1–3 trailing asterisks, each
+/// in opener context — a preceding `[A-Za-z0-9_]` means closer).
+/// A plain closing fence is emitted, never held.
+fn hold_markdown_boundary(text: &str) -> (&str, &str) {
+    const MAX_MARKDOWN_HOLD: usize = 32;
+    if text.is_empty() {
+        return ("", "");
+    }
+    // Only the final line can end mid-opener: ```<info> with no
+    // backtick/CR/LF in the info run.
+    let line_start = text.rfind('\n').map_or(0, |i| i + 1);
+    let final_line = &text[line_start..];
+    if let Some(info) = final_line.strip_prefix("```")
+        && !info.is_empty()
+        && !info.contains(['`', '\r', '\n'])
+    {
+        if text.len() - line_start <= MAX_MARKDOWN_HOLD {
+            return (&text[..line_start], final_line);
+        }
+        return (text, "");
+    }
+    let opener_context = |start: usize| {
+        start == 0
+            || !text[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    for (marker, max_run) in [('`', 2), ('*', 3)] {
+        let run = text.chars().rev().take_while(|c| *c == marker).count();
+        if (1..=max_run).contains(&run) {
+            let start = text.len() - run;
+            if opener_context(start) {
+                return (&text[..start], &text[start..]);
+            }
+        }
+    }
+    (text, "")
 }
 
 struct RespStreamItem {
@@ -1016,6 +1064,9 @@ pub struct ResponsesEncoder {
     /// Go `InThinking`: inside an inline `<think>` block split
     /// out of delta content, across chunk boundaries.
     in_thinking: bool,
+    /// Go `MsgHoldBuf`: trailing incomplete Markdown opener
+    /// deferred to the next text chunk (flushed on close).
+    msg_hold: String,
     calls: HashMap<i64, RespStreamCall>,
     call_order: Vec<i64>,
     items: Vec<RespStreamItem>,
@@ -1044,6 +1095,7 @@ impl ResponsesEncoder {
             reasoning: None,
             reasoning_buf: String::new(),
             in_thinking: false,
+            msg_hold: String::new(),
             calls: HashMap::new(),
             call_order: Vec::new(),
             items: Vec::new(),
@@ -1199,63 +1251,89 @@ impl ResponsesEncoder {
         out.extend(self.translate_content(&delta));
 
         let tcs = get(&delta, "tool_calls");
-        if is_arr(&tcs) {
+        if is_arr(&tcs) && !items(&tcs).is_empty() {
+            // Go TranslateOpenAIToResponses: tool calls close the
+            // answer first, even an id/name fragment chunk.
+            out.extend(self.close_reasoning());
+            out.extend(self.close_message());
             for tc in items(&tcs) {
                 let index = if is_num(&get(&tc, "index")) {
                     int_num(&get(&tc, "index"))
                 } else {
                     0
                 };
-                if !self.calls.contains_key(&index) {
-                    let Some(name) =
-                        as_str(&get(&get(&tc, "function"), "name")).map(str::to_string)
-                    else {
-                        continue;
-                    };
-                    out.extend(self.close_reasoning());
-                    out.extend(self.close_message());
-                    let dropped = self.tools.as_ref().is_some_and(|t| !t.has(&name));
-                    let mut call_id = format!("call_{}", base36_rand(10));
-                    if let Some(s) = as_str(&get(&tc, "id"))
-                        && !s.is_empty()
-                    {
-                        call_id = s.to_string();
-                    }
-                    let has_translate =
-                        dropped && self.tools.as_ref().is_some_and(|t| t.has_bridge(&name));
-                    let item_id = if self.is_custom_tool(&name) {
-                        format!("ctc_{call_id}")
-                    } else {
-                        format!("fc_{}", base36_rand(10))
-                    };
-                    let mut call = RespStreamCall {
-                        item_id,
-                        call_id,
-                        name: name.clone(),
+                if let std::collections::hash_map::Entry::Vacant(slot) = self.calls.entry(index) {
+                    slot.insert(RespStreamCall {
+                        item_id: String::new(),
+                        call_id: String::new(),
+                        name: String::new(),
                         args: String::new(),
                         output_index: -1,
-                        dropped,
-                        has_translate,
+                        dropped: false,
+                        has_translate: false,
                         bridged: false,
-                    };
-                    if !dropped {
-                        call.output_index = self.next_index;
-                        self.next_index += 1;
+                        announced: false,
+                    });
+                    self.call_order.push(index);
+                }
+                // Go emitToolCall: id and name buffer per index
+                // (later non-empty fragments win until announced);
+                // the item is announced only once both halves are
+                // known, so a split custom call is never announced
+                // as a plain function call.
+                if let Some(name) = as_str(&get(&get(&tc, "function"), "name"))
+                    && !name.is_empty()
+                {
+                    let name = name.to_string();
+                    let dropped = self.tools.as_ref().is_some_and(|t| !t.has(&name));
+                    let has_translate =
+                        dropped && self.tools.as_ref().is_some_and(|t| t.has_bridge(&name));
+                    if let Some(call) = self.calls.get_mut(&index)
+                        && !call.announced
+                    {
+                        call.name = name;
+                        call.dropped = dropped;
+                        call.has_translate = has_translate;
                     }
-                    let added = (!dropped).then(|| {
+                }
+                if let Some(id) = as_str(&get(&tc, "id"))
+                    && !id.is_empty()
+                    && let Some(call) = self.calls.get_mut(&index)
+                    && !call.announced
+                {
+                    call.call_id = id.to_string();
+                }
+                let announce = self.calls.get(&index).is_some_and(|call| {
+                    !call.announced
+                        && !call.dropped
+                        && !call.name.is_empty()
+                        && !call.call_id.is_empty()
+                });
+                if announce {
+                    let output_index = self.next_index;
+                    self.next_index += 1;
+                    let custom = self
+                        .calls
+                        .get(&index)
+                        .is_some_and(|call| self.is_custom_tool(&call.name));
+                    if let Some(call) = self.calls.get_mut(&index) {
+                        call.output_index = output_index;
+                        call.item_id = if custom {
+                            format!("ctc_{}", call.call_id)
+                        } else {
+                            format!("fc_{}", base36_rand(10))
+                        };
+                        call.announced = true;
+                    }
+                    if let Some(call) = self.calls.get(&index).cloned() {
                         let item = self.tool_item(&call, "in_progress", "");
-                        self.frame(
+                        out.push(self.frame(
                             "response.output_item.added",
                             &obj(vec![
                                 mem("output_index", Value::from(call.output_index)),
                                 mem("item", item),
                             ]),
-                        )
-                    });
-                    self.calls.insert(index, call);
-                    self.call_order.push(index);
-                    if let Some(frame) = added {
-                        out.push(frame);
+                        ));
                     }
                 }
                 if let Some(arg_delta) = as_str(&get(&get(&tc, "function"), "arguments"))
@@ -1263,16 +1341,19 @@ impl ResponsesEncoder {
                 {
                     let arg_delta = arg_delta.to_string();
                     let mut frame = None;
-                    // Go emitToolCall: custom input is emitted once
-                    // at close, after the {"input":...} wrapper can
-                    // be unwrapped; raw fragments would expose it.
+                    // Go emitToolCall: fragments buffer from the
+                    // first chunk, but argument deltas emit only
+                    // after announcement (pre-announcement bytes
+                    // ride the done item, never a delta); custom
+                    // input emits once at close, after the
+                    // {"input":...} wrapper can be unwrapped.
                     let custom = self
                         .calls
                         .get(&index)
                         .is_some_and(|call| self.is_custom_tool(&call.name));
                     let call_snapshot = if let Some(call) = self.calls.get_mut(&index) {
                         call.args.push_str(&arg_delta);
-                        (!call.dropped && !custom).then(|| call.clone())
+                        (call.announced && !custom).then(|| call.clone())
                     } else {
                         None
                     };
@@ -1336,16 +1417,36 @@ impl ResponsesEncoder {
                 call.args = translated.arguments;
                 call.dropped = false;
                 call.bridged = true;
+                // Bridged caller-tools calls are this encoder's
+                // own surface: mint the id the provider never
+                // sent so the bridged item is still well-formed.
+                if call.call_id.is_empty() {
+                    call.call_id = format!("call_{}", base36_rand(10));
+                }
+                if call.item_id.is_empty() {
+                    call.item_id = format!("fc_{}", base36_rand(10));
+                }
             }
         }
+        // Go closeToolCall: a call whose id never arrived closes
+        // nothing; a nameless call is dropped here instead of
+        // Go's done-without-added `name:""` item (documented
+        // divergence — a Responses item requires a name).
         let visible: Vec<i64> = self
             .call_order
             .iter()
             .copied()
-            .filter(|i| self.calls.get(i).is_some_and(|c| !c.dropped))
+            .filter(|i| {
+                self.calls
+                    .get(i)
+                    .is_some_and(|c| !c.dropped && (c.announced || c.bridged))
+            })
             .collect();
-        if self.message.is_none() && visible.is_empty() {
-            // Reasoning-only reply folds into a message.
+        if self.message.is_none() && visible.is_empty() && self.msg_hold.is_empty() {
+            // Reasoning-only reply folds into a message. With
+            // neither reasoning nor a visible call (empty stream,
+            // dropped/unannounced calls) Go emits no message
+            // item at all.
             let fold = if self.calls.is_empty() {
                 self.reasoning
                     .as_ref()
@@ -1354,7 +1455,9 @@ impl ResponsesEncoder {
                 String::new()
             };
             out.extend(self.close_reasoning());
-            out.extend(self.append_text(&fold));
+            if !fold.is_empty() {
+                out.extend(self.append_text(&fold));
+            }
         }
         out.extend(self.close_reasoning());
         out.extend(self.close_message());
@@ -1465,10 +1568,22 @@ impl ResponsesEncoder {
         let mut sorted: Vec<&RespStreamItem> = self.items.iter().collect();
         sorted.sort_by_key(|item| item.output_index);
         let output: Vec<Value> = sorted.iter().map(|item| item.item.clone()).collect();
-        // Go: length/content_filter -> response.incomplete.
+        // Go: length/content_filter -> response.incomplete, and
+        // a non-custom call closing with arguments that do not
+        // parse is tool_call_arguments_incomplete (finish-reason
+        // incomplete is applied first and never overwritten;
+        // custom freeform input is exempt, empty args are "{}").
+        let invalid_args = visible.iter().any(|index| {
+            self.calls.get(index).is_some_and(|call| {
+                !self.is_custom_tool(&call.name)
+                    && !call.args.is_empty()
+                    && parse_json(&call.args).is_none()
+            })
+        });
         let incomplete_reason = match self.raw_finish.as_str() {
             "length" => Some("max_output_tokens"),
             "content_filter" => Some("content_filter"),
+            _ if invalid_args => Some("tool_call_arguments_incomplete"),
             _ => None,
         };
         let mut response = obj(vec![
@@ -1658,7 +1773,22 @@ impl ResponsesEncoder {
         out
     }
 
+    /// Go `emitTextContent`: prepend the held Markdown opener,
+    /// hold back a trailing incomplete one, emit the rest.
     fn append_text(&mut self, text: &str) -> Vec<String> {
+        if text.is_empty() {
+            return self.emit_text_verbatim(text);
+        }
+        let combined = format!("{}{text}", self.msg_hold);
+        let (emit, hold) = hold_markdown_boundary(&combined);
+        let (emit, hold) = (emit.to_string(), hold.to_string());
+        self.msg_hold = hold;
+        self.emit_text_verbatim(&emit)
+    }
+
+    /// Go `emitMarkdownContent`: verbatim delta, no hold-back
+    /// (close flush routes here so held bytes cannot re-hold).
+    fn emit_text_verbatim(&mut self, text: &str) -> Vec<String> {
         let mut out = Vec::new();
         if self.message.as_ref().is_some_and(|m| m.closed) {
             if text.is_empty() {
@@ -1730,11 +1860,19 @@ impl ResponsesEncoder {
     }
 
     fn close_message(&mut self) -> Vec<String> {
+        // Go closeMessage: flush a held Markdown opener as a
+        // final delta first — a hold-only answer still gets its
+        // item, and concatenated deltas equal the whole answer.
+        let mut out = Vec::new();
+        if !self.msg_hold.is_empty() {
+            let hold = std::mem::take(&mut self.msg_hold);
+            out.extend(self.emit_text_verbatim(&hold));
+        }
         let Some(m) = &mut self.message else {
-            return Vec::new();
+            return out;
         };
         if m.closed {
-            return Vec::new();
+            return out;
         }
         m.closed = true;
         let (id, output_index, text) = (m.id.clone(), m.output_index, m.text.clone());
@@ -1754,7 +1892,7 @@ impl ResponsesEncoder {
             output_index,
             item: item.clone(),
         });
-        vec![
+        out.extend([
             self.frame(
                 "response.output_text.done",
                 &obj(vec![
@@ -1780,7 +1918,8 @@ impl ResponsesEncoder {
                     mem("item", item),
                 ]),
             ),
-        ]
+        ]);
+        out
     }
 
     fn close_reasoning(&mut self) -> Vec<String> {
@@ -2968,6 +3107,106 @@ mod tests {
         );
         assert_eq!(extract_custom_tool_input("{bad"), "{bad");
         assert_eq!(extract_custom_tool_input("{}"), "{}");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // one case table
+    fn responses_markdown_holdback_split_calls_invalid_args_match_go() {
+        // Go responses_markdown.go / responses_toolcall.go
+        // @82f140b: split Markdown openers emit in one piece,
+        // tool items announce only once id+name are both known,
+        // unparseable arguments close as incomplete.
+        fn run(deltas: &[&str]) -> (Vec<String>, String) {
+            let mut enc = ResponsesEncoder::new("m", None);
+            let mut frames = Vec::new();
+            for delta in deltas {
+                frames.extend(enc.push(&chunk(delta, "null")));
+            }
+            frames.extend(enc.finish());
+            let mut text = Vec::new();
+            for frame in &frames {
+                let Some(data) = frame.lines().find_map(|l| l.strip_prefix("data: ")) else {
+                    continue;
+                };
+                let Ok(event) = Value::parse(data) else {
+                    continue;
+                };
+                if str_or(&get(&event, "type"), "") == "response.output_text.delta" {
+                    text.push(str_or(&get(&event, "delta"), "").to_string());
+                }
+            }
+            (text, frames.concat())
+        }
+        // Split inline-code / bold / fence-info openers.
+        let (text, _) = run(&[r#"{"content":"see `"}"#, r#"{"content":"code` here"}"#]);
+        assert_eq!(text, ["see ", "`code` here"]);
+        let (text, _) = run(&[r#"{"content":"a **"}"#, r#"{"content":"bold** b"}"#]);
+        assert_eq!(text, ["a ", "**bold** b"]);
+        let (text, joined) = run(&[
+            r#"{"content":"before\n```g"}"#,
+            r#"{"content":"o\nx := 1\n```\nafter"}"#,
+        ]);
+        assert_eq!(text.concat(), "before\n```go\nx := 1\n```\nafter");
+        assert!(!text.iter().any(|d| d == "before\n```g"), "{text:?}");
+        assert!(joined.contains("response.completed"), "{joined}");
+        // Closing fence emitted, not held; hold-only flushes.
+        let (text, _) = run(&[r#"{"content":"```"}"#, r#"{"content":"plain"}"#]);
+        assert_eq!(text, ["```", "plain"]);
+        let (text, joined) = run(&[r#"{"content":"**"}"#]);
+        assert_eq!(text, ["**"]);
+        assert!(joined.contains(r#""text":"**""#), "{joined}");
+        // Closer context (preceding alnum) is not held.
+        let (text, _) = run(&[r#"{"content":"word**"}"#, r#"{"content":" next"}"#]);
+        assert_eq!(text, ["word**", " next"]);
+        // Over-cap fence info emits whole.
+        let long = format!("```{}", "x".repeat(40));
+        assert_eq!(hold_markdown_boundary(&long), (long.as_str(), ""));
+
+        // Split id/name: no announcement until both known, args
+        // before announcement buffer without a delta.
+        let (_, joined) = run(&[
+            r#"{"tool_calls":[{"index":0,"id":"call_1","function":{"arguments":"{\"a\""}}]}"#,
+            r#"{"tool_calls":[{"index":0,"function":{"name":"alpha","arguments":":1}"}}]}"#,
+        ]);
+        assert_eq!(
+            joined
+                .matches(r#""type":"response.output_item.added""#)
+                .count(),
+            1,
+            "{joined}"
+        );
+        assert!(joined.contains(r#""call_id":"call_1""#), "{joined}");
+        assert!(joined.contains(r#""arguments":"{\"a\":1}""#), "{joined}");
+        assert!(
+            !joined.contains(r#""delta":"{\"a\"""#),
+            "pre-announcement args must not delta: {joined}"
+        );
+        assert!(joined.contains("response.completed"), "{joined}");
+        // Name first, id later: same gate.
+        let (_, joined) = run(&[
+            r#"{"tool_calls":[{"index":0,"function":{"name":"alpha","arguments":"{}"}}]}"#,
+            r#"{"tool_calls":[{"index":0,"id":"call_2","function":{}}]}"#,
+        ]);
+        assert!(joined.contains(r#""call_id":"call_2""#), "{joined}");
+        assert!(joined.contains("response.completed"), "{joined}");
+        // Id never arrives: Go closes nothing.
+        let (_, joined) =
+            run(&[r#"{"tool_calls":[{"index":0,"function":{"name":"alpha","arguments":"{}"}}]}"#]);
+        assert!(!joined.contains("function_call"), "{joined}");
+        // Invalid arguments: incomplete, reason named; valid
+        // non-object JSON and custom freeform are exempt.
+        let (_, joined) = run(&[
+            r#"{"tool_calls":[{"index":0,"id":"call_3","function":{"name":"alpha","arguments":"{\"a\":"}}]}"#,
+        ]);
+        assert!(joined.contains("response.incomplete"), "{joined}");
+        assert!(
+            joined.contains("tool_call_arguments_incomplete"),
+            "{joined}"
+        );
+        let (_, joined) = run(&[
+            r#"{"tool_calls":[{"index":0,"id":"call_4","function":{"name":"alpha","arguments":"123"}}]}"#,
+        ]);
+        assert!(joined.contains("response.completed"), "{joined}");
     }
 
     #[test]

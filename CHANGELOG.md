@@ -4,6 +4,13 @@
 
 ### Fixed
 
+- Responses stream: Markdown openers split across chunks emit
+  in one piece (hold-back), tool items announce only once id
+  and name are both known, and unparseable tool arguments
+  close as `response.incomplete` instead of completed.
+- Responses requests with malformed input shapes (non-string
+  typed fields, non-object items, scalar/object input) reject
+  with a named 400 instead of being forwarded unconverted.
 - Responses stream reasoning precedence + `<think>` split match Go (one source wins).
 - Anthropic tool history repaired: missing results inserted, missing call ids minted.
 

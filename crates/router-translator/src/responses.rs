@@ -1188,9 +1188,8 @@ const SKIPPED_INPUT_ITEMS: [&str; 5] = [
 /// when role is missing, null or empty and the item is either a
 /// typed message, or a typeless item carrying content. Typed tool
 /// calls/results, reasoning and role-only items keep their handling;
-/// a non-string role is not refused here (shape-error fail-open is a
-/// separate remainder — conversion still rejects it locally rather
-/// than forwarding it upstream).
+/// a non-string role is refused by the shape gate above, never
+/// forwarded upstream.
 fn responses_item_lacks_role(item: &Value) -> bool {
     if !matches!(item, Value::Object(_)) {
         return false;
@@ -1263,8 +1262,97 @@ struct ResponsesInputLowering {
     custom_tool_names: Vec<String>,
 }
 
+/// Go `normalizeResponsesInput` shape gate @`82f140b`, fail-closed:
+/// Go decodes array items into the typed `ResponsesInputItem`
+/// struct and, on any shape error (input neither string nor
+/// array, non-object item, non-string typed field, malformed
+/// `summary`/`tools`), returns the original body unconverted —
+/// the fail-open remainder. Here the same shapes reject locally
+/// (400 via the handler) and are never forwarded unconverted,
+/// the missing-role slice's documented divergence pattern.
+/// `null` decodes to Go's zero value everywhere, so it passes;
+/// duplicate keys are last-wins, as in Go's decode.
+fn responses_input_shape_error(input: &Value) -> Option<String> {
+    fn string_field(item: &Value, i: usize, field: &str) -> Option<String> {
+        match last_member(item, field) {
+            Some(value) if !matches!(value, Value::Null | Value::String(_)) => {
+                Some(format!("responses input[{i}].{field} must be a string"))
+            }
+            _ => None,
+        }
+    }
+    let Value::Array(items) = input else {
+        return match input {
+            Value::String(_) => None,
+            _ => Some("responses input must be a string or array".to_string()),
+        };
+    };
+    for (i, item) in items.iter().enumerate() {
+        match item {
+            Value::Null => continue,
+            Value::Object(_) => {}
+            _ => return Some(format!("responses input[{i}] must be an object")),
+        }
+        for field in [
+            "type",
+            "role",
+            "name",
+            "call_id",
+            "arguments",
+            "encrypted_content",
+        ] {
+            if let Some(err) = string_field(item, i, field) {
+                return Some(err);
+            }
+        }
+        if let Some(summary) = last_member(item, "summary")
+            && !matches!(summary, Value::Null)
+        {
+            let Value::Array(parts) = summary else {
+                return Some(format!("responses input[{i}].summary must be an array"));
+            };
+            for (j, part) in parts.iter().enumerate() {
+                match part {
+                    Value::Null => continue,
+                    Value::Object(_) => {}
+                    _ => {
+                        return Some(format!(
+                            "responses input[{i}].summary[{j}] must be an object"
+                        ));
+                    }
+                }
+                for field in ["type", "text"] {
+                    if let Some(value) = last_member(part, field)
+                        && !matches!(value, Value::Null | Value::String(_))
+                    {
+                        return Some(format!(
+                            "responses input[{i}].summary[{j}].{field} must be a string"
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(tools) = last_member(item, "tools")
+            && !matches!(tools, Value::Null)
+        {
+            let Value::Array(declared) = tools else {
+                return Some(format!("responses input[{i}].tools must be an array"));
+            };
+            for (j, tool) in declared.iter().enumerate() {
+                if !matches!(tool, Value::Null | Value::Object(_)) {
+                    return Some(format!("responses input[{i}].tools[{j}] must be an object"));
+                }
+            }
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_lines)] // one recorded conversion pass
 fn responses_input_to_messages(input: &Value) -> Result<ResponsesInputLowering, String> {
+    if let Some(err) = responses_input_shape_error(input) {
+        return Err(err);
+    }
     // Go `rejectResponsesMissingRole`: array form only, first
     // offending index named, before any conversion.
     if let Value::Array(input_items) = input {
@@ -1306,6 +1394,11 @@ fn responses_input_to_messages(input: &Value) -> Result<ResponsesInputLowering, 
     let mut thinking = String::new();
     let mut encrypted = String::new();
     for item in &input_items {
+        // Go: a null item decodes to the zero item and matches
+        // no consumeItems case — skipped, not refused.
+        if matches!(item, Value::Null) {
+            continue;
+        }
         if !is_obj(item) && !is_arr(item) {
             return Err("unsupported responses input item".to_string());
         }
@@ -1737,6 +1830,57 @@ mod tests {
         ] {
             let turn = parse_responses_turn(&parse(body));
             assert!(turn.to_json_string().starts_with(r#"{"ok":true"#), "{body}");
+        }
+    }
+
+    #[test]
+    fn fail_open_shape_errors_reject_locally() {
+        // Go normalizeResponsesInput @82f140b: these shapes fail
+        // the typed decode and Go forwards the body unconverted;
+        // here they reject locally, never forwarded.
+        for body in [
+            r#"{"model":"m","input":42}"#,
+            r#"{"model":"m","input":true}"#,
+            r#"{"model":"m","input":null}"#,
+            r#"{"model":"m","input":{"role":"user","content":"hi"}}"#,
+            r#"{"model":"m","input":["hi"]}"#,
+            r#"{"model":"m","input":[[{"role":"user"}]]}"#,
+            r#"{"model":"m","input":[{"type":7,"role":"user","content":"hi"}]}"#,
+            r#"{"model":"m","input":[{"role":7,"content":"hi"}]}"#,
+            r#"{"model":"m","input":[{"type":"function_call","call_id":7,"name":"f","arguments":"{}"}]}"#,
+            r#"{"model":"m","input":[{"type":"function_call","call_id":"c","name":7,"arguments":"{}"}]}"#,
+            r#"{"model":"m","input":[{"type":"function_call","call_id":"c","name":"f","arguments":{"a":1}}]}"#,
+            r#"{"model":"m","input":[{"type":"reasoning","encrypted_content":7}]}"#,
+            r#"{"model":"m","input":[{"type":"reasoning","summary":"x"}]}"#,
+            r#"{"model":"m","input":[{"type":"reasoning","summary":[{"text":7}]}]}"#,
+            r#"{"model":"m","input":[{"type":"additional_tools","tools":{}}]}"#,
+            r#"{"model":"m","input":[{"type":"additional_tools","tools":[7]}]}"#,
+            // Duplicate keys: Go decode is last-wins, so the bad
+            // second role is the shape error.
+            r#"{"model":"m","input":[{"role":"user","role":7,"content":"hi"}]}"#,
+        ] {
+            let turn = parse_responses_turn(&parse(body));
+            assert!(
+                turn.to_json_string().starts_with(r#"{"ok":false"#),
+                "{body} -> {}",
+                turn.to_json_string()
+            );
+        }
+        // Null decodes to Go's zero value: null item skipped,
+        // null typed fields are absent, not errors.
+        for body in [
+            r#"{"model":"m","input":[null,{"role":"user","content":"hi"}]}"#,
+            r#"{"model":"m","input":[{"type":null,"role":"user","content":"hi"}]}"#,
+            r#"{"model":"m","input":[{"type":"reasoning","summary":[null,{"type":null,"text":null}],"encrypted_content":null},{"role":"user","content":"hi"}]}"#,
+            r#"{"model":"m","input":[{"type":"additional_tools","tools":[null]}]}"#,
+            r#"{"model":"m","input":"hi"}"#,
+        ] {
+            let turn = parse_responses_turn(&parse(body));
+            assert!(
+                turn.to_json_string().starts_with(r#"{"ok":true"#),
+                "{body} -> {}",
+                turn.to_json_string()
+            );
         }
     }
 
