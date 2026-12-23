@@ -35,6 +35,7 @@ pub mod failover;
 pub mod guardrails;
 pub mod health;
 pub mod keys;
+pub mod rtk;
 pub mod tokensaver;
 pub mod web_ui;
 use std::sync::Mutex;
@@ -359,9 +360,8 @@ fn route_table(cfg: &mut web::ServiceConfig) {
     route!(cfg, "/api/combos/{id}/smart/preview", post api_combo_preview);
     route!(cfg, "/api/combos/{id}/smart/load", post api_combo_load);
     route!(cfg, "/api/playground/chat", post api_playground_chat);
-    // T1a tokensaver: caveman test/preview; RTK test/filters
-    // are explicit 501 named gaps until the T1b engine lands
-    // (dashboard-gated like caveman/test, never bare 404).
+    // Tokensaver: caveman test/preview (T1a) and the RTK
+    // test/filters engine routes (T1b), dashboard-gated.
     route!(cfg, "/api/tokensaver/caveman/test", post api_caveman_test);
     route!(cfg, "/api/tokensaver/caveman/test/", post api_caveman_test);
     route!(cfg, "/api/tokensaver/rtk/test", post api_rtk_test);
@@ -2261,20 +2261,35 @@ async fn api_caveman_test(body: String) -> Response {
     )
 }
 
-/// `POST /api/tokensaver/rtk/test` (T1a gap): dashboard-gated
+/// `POST /api/tokensaver/rtk/test` (T1b): dashboard-gated
 /// like caveman/test (session once login is on, CSRF on
-/// mutation, client key never grants); the payload rides the
-/// route table cap via the `String` extractor and is dropped
-/// unread — never logged, persisted or echoed. Explicit 501
-/// in Go's error envelope until the T1b RTK engine lands.
-async fn api_rtk_test(_body: String) -> Response {
-    envelope_error_response(501, tokensaver::RTK_GAP)
+/// mutation, client key never grants); the payload rides
+/// the route table cap (2MiB + 256KiB) via the `String`
+/// extractor and the sample is answered, never logged or
+/// persisted.
+async fn api_rtk_test(State(state): State, body: String) -> Response {
+    let stored = stored_snapshot(&state);
+    let raw = raw_config_map(&stored);
+    let (status, value) = rtk::rtk_test(&body, &raw, &stored.plugins.rtk.level);
+    reply_response(
+        status,
+        Some("application/json"),
+        value.to_string().into_bytes(),
+    )
 }
 
-/// `GET /api/tokensaver/rtk/filters` (T1a gap): same named
-/// 501 as `rtk/test`, dashboard-gated, until T1b.
-async fn api_rtk_filters() -> Response {
-    envelope_error_response(501, tokensaver::RTK_GAP)
+/// `GET /api/tokensaver/rtk/filters` (T1b): the filter
+/// catalog with stored categories/filters applied,
+/// dashboard-gated like `rtk/test`.
+async fn api_rtk_filters(State(state): State) -> Response {
+    let stored = stored_snapshot(&state);
+    let raw = raw_config_map(&stored);
+    let (status, value) = rtk::rtk_filters(&raw, &stored.plugins.rtk.level);
+    reply_response(
+        status,
+        Some("application/json"),
+        value.to_string().into_bytes(),
+    )
 }
 
 /// Guardrails dashboard routes (log-only unit): one core
@@ -5547,6 +5562,13 @@ async fn forward_chat_inner(
     if !bypass {
         let stored = stored_snapshot(state);
         let raw = raw_config_map(&stored);
+        // T1b RTK (Go applyTokenSavers order: RTK before the
+        // style savers). Default off (plugin toggle); when
+        // off or nothing compresses the body is untouched.
+        if stored.plugins.rtk.enabled {
+            let cfg = rtk::stored_config(&raw, &stored.plugins.rtk.level);
+            body = rtk::compress_messages(&body, &cfg).0;
+        }
         let scopes = tokensaver::resolve_caveman_scopes(raw.get("cavemanScopes"));
         let (caveman_enabled, caveman_level) = tokensaver::caveman_scoped(
             &scopes,
@@ -8366,38 +8388,55 @@ mod tests {
         raw.split(';').next().expect("pair").to_string()
     }
 
-    /// T1a gate-blocker fix: RTK test/filters are explicit
-    /// dashboard-gated 501 named gaps (Go error envelope,
-    /// message naming RTK/T1b), never bare 404 or fake
-    /// success. Auth-off and session-authorized callers get
-    /// the 501; login-on without a session (client key
-    /// included) is gated like caveman/test; cross-origin
-    /// POST is CSRF-refused; wrong methods are the router's
-    /// 405; the sample is never echoed (the handler drops
-    /// the capped payload unread and the trace log carries
-    /// method/path/status only).
+    /// T1b RTK routes: real engine behind the dashboard
+    /// gate. Auth-off and session-authorized callers get
+    /// compression + the 68-filter catalog; login-on
+    /// without a session (client key included) is gated
+    /// like caveman/test; cross-origin POST is
+    /// CSRF-refused; wrong methods are the router's 405;
+    /// oversized payloads hit the route cap; the sample
+    /// marker only ever appears in the authorized test
+    /// response itself (never in refusals).
     #[tokio::test]
     #[allow(clippy::too_many_lines)] // gate fixture table
-    async fn rtk_gap_routes_dashboard_gated_501() {
+    async fn rtk_routes_dashboard_gated_engine() {
         let lo = "127.0.0.1:12345";
         let parse = |text: &str| serde_json::from_str::<Value>(text).expect("json");
-        let sample = r#"{"text":"RTK-SAMPLE-MARKER-7f3a"}"#;
-        let assert_gap = |status: StatusCode, text: &str| {
-            assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{text}");
+        let sample_text = format!(
+            "On branch main\nChanges not staged for commit:\n  (use \"git add\" to update)\n\tmodified: RTK-SAMPLE-MARKER-7f3a.ts\n{}",
+            "\tmodified: src/app.ts\n".repeat(40)
+        );
+        let sample = serde_json::json!({ "text": sample_text }).to_string();
+        let assert_engine = |method: &str, status: StatusCode, text: &str| {
+            assert_eq!(status, StatusCode::OK, "{method}: {text}");
             let view = parse(text);
-            assert_eq!(view["error"]["message"], json!(tokensaver::RTK_GAP));
-            assert_eq!(view["error"]["type"], json!("invalid_request_error"));
-            assert_eq!(view["error"]["code"], json!("not_implemented"));
-            assert!(!text.contains("RTK-SAMPLE-MARKER"), "{text}");
+            if method == "POST" {
+                assert_eq!(view["matchedFilter"], json!("git-status"), "{text}");
+                assert!(view["savedTokens"].as_u64().expect("saved") > 0, "{text}");
+                assert!(
+                    view["text"]
+                        .as_str()
+                        .expect("text")
+                        .contains("RTK-SAMPLE-MARKER"),
+                    "{text}"
+                );
+            } else {
+                let filters = view["filters"].as_array().expect("filters");
+                assert_eq!(filters.len(), 68, "{text}");
+                assert!(
+                    filters
+                        .iter()
+                        .any(|f| f["id"] == json!("git-status") && f["enabled"] == json!(true)),
+                    "{text}"
+                );
+                assert!(!text.contains("RTK-SAMPLE-MARKER"), "{text}");
+            }
         };
 
-        // Login off (explicit skip): both routes 501, slash
-        // spellings included; caveman/test still answers.
-        let dir = std::env::temp_dir().join(format!(
-            "rtk-gap-off-test-{}-{}",
-            std::process::id(),
-            now_ms()
-        ));
+        // Login off (explicit skip): both routes answer,
+        // slash spellings included; caveman/test too.
+        let dir =
+            std::env::temp_dir().join(format!("rtk-off-test-{}-{}", std::process::id(), now_ms()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
         let config = Config {
@@ -8417,26 +8456,28 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{text}");
         for (method, uri, body) in [
-            ("POST", "/api/tokensaver/rtk/test", Some(sample)),
-            ("POST", "/api/tokensaver/rtk/test/", Some(sample)),
+            ("POST", "/api/tokensaver/rtk/test", Some(sample.as_str())),
+            ("POST", "/api/tokensaver/rtk/test/", Some(sample.as_str())),
             ("GET", "/api/tokensaver/rtk/filters", None),
             ("GET", "/api/tokensaver/rtk/filters/", None),
         ] {
             let (status, text, _) = call_state(&state, method, uri, body, None, &[], lo).await;
-            assert_gap(status, &text);
+            assert_engine(method, status, &text);
         }
+        // Invalid JSON is Go's 400 envelope, sample absent.
         let (status, text, _) = call_state(
             &state,
             "POST",
-            "/api/tokensaver/caveman/test",
-            Some(r#"{"text":"","mode":"preview"}"#),
+            "/api/tokensaver/rtk/test",
+            Some("RTK-SAMPLE-MARKER not json"),
             None,
             &[],
             lo,
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "{text}");
-        // Wrong methods: router 405, not the 501 gap.
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert!(!text.contains("RTK-SAMPLE-MARKER"), "{text}");
+        // Wrong methods: router 405.
         for (method, uri, body) in [
             ("GET", "/api/tokensaver/rtk/test", None),
             ("POST", "/api/tokensaver/rtk/filters", Some("{}")),
@@ -8450,8 +8491,7 @@ mod tests {
             );
             assert!(!text.contains("RTK-SAMPLE-MARKER"), "{text}");
         }
-        // Payload cap (route-table 2MiB + 256KiB): oversized
-        // sample is refused before the handler, never echoed.
+        // Payload cap (route-table 2MiB + 256KiB).
         let oversized = "x".repeat(2 * 1024 * 1024 + 512 * 1024);
         let (status, text, _) = call_state(
             &state,
@@ -8468,12 +8508,9 @@ mod tests {
 
         // Login on: no session and client-key callers gated
         // (401 like caveman/test), cross-origin POST CSRF
-        // 403, session caller reaches the 501.
-        let dir = std::env::temp_dir().join(format!(
-            "rtk-gap-on-test-{}-{}",
-            std::process::id(),
-            now_ms()
-        ));
+        // 403, session caller reaches the engine.
+        let dir =
+            std::env::temp_dir().join(format!("rtk-on-test-{}-{}", std::process::id(), now_ms()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
         let config = Config {
@@ -8494,9 +8531,13 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{text}");
         let session = cookie_pair(&set_cookie);
         for (method, uri, body) in [
-            ("POST", "/api/tokensaver/rtk/test", Some(sample)),
+            ("POST", "/api/tokensaver/rtk/test", Some(sample.as_str())),
             ("GET", "/api/tokensaver/rtk/filters", None),
-            ("POST", "/api/tokensaver/caveman/test", Some(sample)),
+            (
+                "POST",
+                "/api/tokensaver/caveman/test",
+                Some(sample.as_str()),
+            ),
         ] {
             let (status, text, _) = call_state(&state, method, uri, body, None, &[], lo).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}: {text}");
@@ -8507,7 +8548,7 @@ mod tests {
             &state,
             "POST",
             "/api/keys",
-            Some(r#"{"name":"rtk-gap"}"#),
+            Some(r#"{"name":"rtk"}"#),
             Some(&session),
             &[],
             lo,
@@ -8517,7 +8558,7 @@ mod tests {
         let secret = parse(&text)["key"].as_str().expect("secret").to_string();
         let bearer = format!("Bearer {secret}");
         for (method, uri, body) in [
-            ("POST", "/api/tokensaver/rtk/test", Some(sample)),
+            ("POST", "/api/tokensaver/rtk/test", Some(sample.as_str())),
             ("GET", "/api/tokensaver/rtk/filters", None),
         ] {
             let (status, text, _) = call_state(
@@ -8539,7 +8580,7 @@ mod tests {
             &state,
             "POST",
             "/api/tokensaver/rtk/test",
-            Some(sample),
+            Some(&sample),
             Some(&session),
             &[("origin", "http://evil.example")],
             lo,
@@ -8547,14 +8588,14 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
         assert!(!text.contains("RTK-SAMPLE-MARKER"), "{text}");
-        // Session-authorized: both routes the named 501.
+        // Session-authorized: engine answers both routes.
         for (method, uri, body) in [
-            ("POST", "/api/tokensaver/rtk/test", Some(sample)),
+            ("POST", "/api/tokensaver/rtk/test", Some(sample.as_str())),
             ("GET", "/api/tokensaver/rtk/filters", None),
         ] {
             let (status, text, _) =
                 call_state(&state, method, uri, body, Some(&session), &[], lo).await;
-            assert_gap(status, &text);
+            assert_engine(method, status, &text);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

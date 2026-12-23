@@ -37,6 +37,21 @@
 
 ### Added
 
+- RTK tool-output compression (tokensaver T1b): the
+  TokenSaver RTK toggle now runs the real engine —
+  68 filters (git/build/test/package/docker/system
+  lanes, coverage/hexdump/base64/lockfile/devserver/
+  npm-ls special lanes, normalize + dedup stages)
+  compress large tool results in chat/Responses/Claude
+  shapes before the style savers, with protected
+  (read/grep/edit/…) and error results left untouched
+  and `X-9Router-Token-Saver` bypassing everything.
+  `POST /api/tokensaver/rtk/test` and
+  `GET /api/tokensaver/rtk/filters` answer for real
+  (dashboard-gated, sample never logged or stored),
+  replacing the T1a 501 named gaps. Default off;
+  all-off traffic is byte-identical.
+
 - Guardrails (log-only): inbound PII / prompt-injection /
   secrets detectors with policy CRUD and audit logs/stats
   in the Security panel (`/api/guardrails/*`). Policies

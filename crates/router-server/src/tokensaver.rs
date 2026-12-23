@@ -8,10 +8,9 @@
 //! caveman scopes, `internal/handlers/chat/fallback_tokensaver.go`
 //! persona order), three-way checked against decolua/9router @
 //! `44e0aa4` (`open-sse/rtk/{caveman,ponytail,systemInject}.js`;
-//! ADHD is Go-only, no JS counterpart). RTK compression is T1b:
-//! no RTK engine here; its `rtk/test`/`rtk/filters` routes are
-//! explicit dashboard-gated 501 named gaps until T1b lands. Antislop stays
-//! config-only legacy. REA-allow/Persona/Headroom are out.
+//! ADHD is Go-only, no JS counterpart). RTK compression is
+//! T1b (`crate::rtk`). Antislop stays config-only legacy.
+//! REA-allow/Persona/Headroom are out.
 //!
 //! Recorded with rust-anything's bridge first: it scaffolded
 //! every exported tokensaver function (RTK included, out of
@@ -678,13 +677,6 @@ pub fn apply_style_savers(body: &Value, cfg: &StyleSavers, claude_native: bool) 
     }
     out
 }
-
-// ---------- RTK named gap (T1b) ----------
-
-/// Explicit refusal for the RTK dashboard routes until the
-/// T1b engine lands: never fake success, never a bare 404
-/// the dashboard cannot tell from a routing bug.
-pub const RTK_GAP: &str = "RTK compression is not implemented yet; it lands in tokensaver unit T1b";
 
 // ---------- POST /api/tokensaver/caveman/test ----------
 
