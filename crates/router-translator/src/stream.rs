@@ -913,10 +913,90 @@ struct RespTextItem {
     closed: bool,
 }
 
+/// Go `extractThinkingText` (`response_content.go`) @`82f140b`: a
+/// string `thinking` wins verbatim (even empty), an array joins its
+/// string / `{text}` entries, anything else falls back to `text`.
+fn extract_thinking_text(part: &Value) -> String {
+    let thinking = get(part, "thinking");
+    if let Some(s) = as_str(&thinking) {
+        return s.to_string();
+    }
+    if is_arr(&thinking) {
+        let mut out = String::new();
+        for entry in items(&thinking) {
+            if let Some(s) = as_str(&entry) {
+                out.push_str(s);
+            } else if let Some(s) = as_str(&get(&entry, "text")) {
+                out.push_str(s);
+            }
+        }
+        return out;
+    }
+    str_or(&get(part, "text"), "").to_string()
+}
+
+/// Go `extractContentParts` @`82f140b`: split a delta `content`
+/// value into (visible text, thinking text). A string is all
+/// visible; an array contributes its `text` parts to the visible
+/// side and its `thinking` parts to the thinking side, in order;
+/// every other shape contributes nothing.
+fn content_parts(content: &Value) -> (String, String) {
+    if let Some(s) = as_str(content) {
+        return (s.to_string(), String::new());
+    }
+    let (mut text, mut think) = (String::new(), String::new());
+    if is_arr(content) {
+        for part in items(content) {
+            match str_or(&get(&part, "type"), "") {
+                "thinking" => think.push_str(&extract_thinking_text(&part)),
+                "text" => text.push_str(str_or(&get(&part, "text"), "")),
+                _ => {}
+            }
+        }
+    }
+    (text, think)
+}
+
+/// Go `extractReasoningText` (`response_usage.go`) @`82f140b`:
+/// first non-empty of `reasoning_content`, `reason_result`,
+/// `reasoning`, `reasoning_details` (per entry `text` else
+/// `content`; a bare string entry is its text), then thinking
+/// parts inside an array `content`. Exactly one source wins;
+/// sources never concatenate.
+fn extract_reasoning_text(delta: &Value) -> String {
+    for key in ["reasoning_content", "reason_result", "reasoning"] {
+        if let Some(value) = as_str(&get(delta, key))
+            && !value.is_empty()
+        {
+            return value.to_string();
+        }
+    }
+    let details = get(delta, "reasoning_details");
+    if is_arr(&details) {
+        let mut out = String::new();
+        for detail in items(&details) {
+            if let Some(s) = as_str(&detail) {
+                out.push_str(s);
+            } else if let Some(text) = as_str(&get(&detail, "text"))
+                && !text.is_empty()
+            {
+                out.push_str(text);
+            } else if let Some(content) = as_str(&get(&detail, "content")) {
+                out.push_str(content);
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    content_parts(&get(delta, "content")).1
+}
+
 /// Translates `OpenAI` chat stream chunks into Responses SSE events
 /// (`response.created`/`in_progress`, output-item/content-part
 /// lifecycle, reasoning summary, function-call arguments,
 /// `response.completed`).
+#[allow(clippy::struct_excessive_bools)] // mirrors the Go encoder state
 pub struct ResponsesEncoder {
     model: String,
     tools: Option<CallerTools>,
@@ -928,6 +1008,14 @@ pub struct ResponsesEncoder {
     next_index: i64,
     message: Option<RespTextItem>,
     reasoning: Option<RespTextItem>,
+    /// Go `ReasoningBuf`: every reasoning delta ever emitted,
+    /// including orphan `</think>` text before the item opens and
+    /// deltas after it closes; the done frames carry the buffer
+    /// as of close.
+    reasoning_buf: String,
+    /// Go `InThinking`: inside an inline `<think>` block split
+    /// out of delta content, across chunk boundaries.
+    in_thinking: bool,
     calls: HashMap<i64, RespStreamCall>,
     call_order: Vec<i64>,
     items: Vec<RespStreamItem>,
@@ -954,6 +1042,8 @@ impl ResponsesEncoder {
             next_index: 0,
             message: None,
             reasoning: None,
+            reasoning_buf: String::new(),
+            in_thinking: false,
             calls: HashMap::new(),
             call_order: Vec::new(),
             items: Vec::new(),
@@ -1098,79 +1188,15 @@ impl ResponsesEncoder {
             self.raw_finish = s.to_string();
         }
 
-        let reasoning_delta = format!(
-            "{}{}",
-            str_or(&get(&delta, "reasoning"), ""),
-            str_or(&get(&delta, "reasoning_content"), "")
-        );
-        if !reasoning_delta.is_empty() {
-            if self.reasoning.as_ref().is_some_and(|r| r.closed) {
-                self.reasoning = None;
-            }
-            if self.reasoning.is_none() {
-                let item = RespTextItem {
-                    id: format!("rs_{}", base36_rand(10)),
-                    output_index: self.next_index,
-                    text: String::new(),
-                    closed: false,
-                };
-                self.next_index += 1;
-                out.push(self.frame(
-                    "response.output_item.added",
-                    &obj(vec![
-                        mem("output_index", Value::from(item.output_index)),
-                        mem(
-                            "item",
-                            obj(vec![
-                                mem("id", str_val(&item.id)),
-                                mem("type", str_val("reasoning")),
-                                mem("summary", Value::Array(Vec::new())),
-                            ]),
-                        ),
-                    ]),
-                ));
-                out.push(self.frame(
-                    "response.reasoning_summary_part.added",
-                    &obj(vec![
-                        mem("item_id", str_val(&item.id)),
-                        mem("output_index", Value::from(item.output_index)),
-                        mem("summary_index", Value::from(0_i64)),
-                        mem(
-                            "part",
-                            obj(vec![
-                                mem("type", str_val("summary_text")),
-                                mem("text", str_val("")),
-                            ]),
-                        ),
-                    ]),
-                ));
-                self.reasoning = Some(item);
-            }
-            let (id, output_index) = self
-                .reasoning
-                .as_ref()
-                .map_or_else(|| (String::new(), 0), |r| (r.id.clone(), r.output_index));
-            if let Some(r) = &mut self.reasoning {
-                r.text.push_str(&reasoning_delta);
-            }
-            out.push(self.frame(
-                "response.reasoning_summary_text.delta",
-                &obj(vec![
-                    mem("item_id", str_val(&id)),
-                    mem("output_index", Value::from(output_index)),
-                    mem("summary_index", Value::from(0_i64)),
-                    mem("delta", str_val(&reasoning_delta)),
-                ]),
-            ));
+        // Go TranslateOpenAIToResponses @82f140b: the winning
+        // reasoning source first, then the content with any
+        // inline <think> block split out as reasoning.
+        let reasoning_text = extract_reasoning_text(&delta);
+        if !reasoning_text.is_empty() {
+            out.extend(self.start_reasoning());
+            out.extend(self.emit_reasoning_delta(&reasoning_text));
         }
-
-        if let Some(s) = as_str(&get(&delta, "content"))
-            && !s.is_empty()
-        {
-            let s = s.to_string();
-            out.extend(self.close_reasoning());
-            out.extend(self.append_text(&s));
-        }
+        out.extend(self.translate_content(&delta));
 
         let tcs = get(&delta, "tool_calls");
         if is_arr(&tcs) {
@@ -1511,6 +1537,124 @@ impl ResponsesEncoder {
                 ]),
             )]),
         ));
+        out
+    }
+
+    /// Go `startReasoning` @`82f140b`: the reasoning item opens
+    /// exactly once per stream. After it closes, later reasoning
+    /// deltas still land on the same item (no second added/part
+    /// pair, no second done), matching Go's single `ReasoningID`.
+    fn start_reasoning(&mut self) -> Vec<String> {
+        if self.reasoning.is_some() {
+            return Vec::new();
+        }
+        let item = RespTextItem {
+            id: format!("rs_{}", base36_rand(10)),
+            output_index: self.next_index,
+            // Orphan </think> text buffered before the item
+            // opened is part of Go's ReasoningBuf at close.
+            text: self.reasoning_buf.clone(),
+            closed: false,
+        };
+        self.next_index += 1;
+        let out = vec![
+            self.frame(
+                "response.output_item.added",
+                &obj(vec![
+                    mem("output_index", Value::from(item.output_index)),
+                    mem(
+                        "item",
+                        obj(vec![
+                            mem("id", str_val(&item.id)),
+                            mem("type", str_val("reasoning")),
+                            mem("summary", Value::Array(Vec::new())),
+                        ]),
+                    ),
+                ]),
+            ),
+            self.frame(
+                "response.reasoning_summary_part.added",
+                &obj(vec![
+                    mem("item_id", str_val(&item.id)),
+                    mem("output_index", Value::from(item.output_index)),
+                    mem("summary_index", Value::from(0_i64)),
+                    mem(
+                        "part",
+                        obj(vec![
+                            mem("type", str_val("summary_text")),
+                            mem("text", str_val("")),
+                        ]),
+                    ),
+                ]),
+            ),
+        ];
+        self.reasoning = Some(item);
+        out
+    }
+
+    /// Go `emitReasoningDelta` @`82f140b`: unconditional once the
+    /// text is non-empty — before the item ever opened (orphan
+    /// `</think>`) it carries the zero id/index, and after close
+    /// it still emits on the closed item.
+    fn emit_reasoning_delta(&mut self, text: &str) -> Vec<String> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        self.reasoning_buf.push_str(text);
+        let (id, output_index) = self
+            .reasoning
+            .as_ref()
+            .map_or_else(|| (String::new(), 0), |r| (r.id.clone(), r.output_index));
+        if let Some(r) = &mut self.reasoning {
+            r.text.push_str(text);
+        }
+        vec![self.frame(
+            "response.reasoning_summary_text.delta",
+            &obj(vec![
+                mem("item_id", str_val(&id)),
+                mem("output_index", Value::from(output_index)),
+                mem("summary_index", Value::from(0_i64)),
+                mem("delta", str_val(text)),
+            ]),
+        )]
+    }
+
+    /// Go `translateContent` @`82f140b`: visible delta text with
+    /// any inline `<think>...</think>` block split out as
+    /// reasoning. Only the first `<think>` is consumed (text
+    /// before it joins the reasoning), the first `</think>`
+    /// closes reasoning and later ones stay in the answer, and
+    /// `in_thinking` carries an unclosed block across chunks.
+    fn translate_content(&mut self, delta: &Value) -> Vec<String> {
+        let mut out = Vec::new();
+        let (mut content, _) = content_parts(&get(delta, "content"));
+        if content.is_empty() {
+            return out;
+        }
+        if content.contains("<think>") {
+            self.in_thinking = true;
+            content = content.replacen("<think>", "", 1);
+            out.extend(self.start_reasoning());
+        }
+        if content.contains("</think>") {
+            let mut parts = content.splitn(2, "</think>");
+            let think_part = parts.next().unwrap_or_default().to_string();
+            let rest = parts.next().unwrap_or_default().to_string();
+            out.extend(self.emit_reasoning_delta(&think_part));
+            out.extend(self.close_reasoning());
+            self.in_thinking = false;
+            content = rest;
+        }
+        if self.in_thinking && !content.is_empty() {
+            out.extend(self.emit_reasoning_delta(&content));
+            return out;
+        }
+        if !content.is_empty() {
+            // The answer starts, so thinking is over: reasoning
+            // reported via fields never emits "</think>".
+            out.extend(self.close_reasoning());
+            out.extend(self.append_text(&content));
+        }
         out
     }
 
@@ -2459,6 +2603,253 @@ mod tests {
         let joined = enc.finish().concat();
         assert!(!joined.contains("response.created"), "{joined}");
         assert!(joined.contains("response.completed"), "{joined}");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // one case table
+    fn responses_reasoning_precedence_and_think_split_match_go() {
+        // Go extractReasoningText + translateContent
+        // (responses_stream.go / response_usage.go /
+        // response_content.go) @82f140b, traced case by case:
+        // one reasoning source wins, <think> splits out of
+        // content across chunks, the reasoning item is
+        // single-shot. Each case is (deltas, reasoning deltas,
+        // text deltas) in emission order.
+        fn run(deltas: &[&str]) -> (Vec<String>, Vec<String>, String) {
+            let mut enc = ResponsesEncoder::new("m", None);
+            let mut frames = Vec::new();
+            for delta in deltas {
+                frames.extend(enc.push(&chunk(delta, "null")));
+            }
+            frames.extend(enc.finish());
+            let (mut reasoning, mut text) = (Vec::new(), Vec::new());
+            for frame in &frames {
+                let Some(data) = frame.lines().find_map(|l| l.strip_prefix("data: ")) else {
+                    continue;
+                };
+                let Ok(event) = Value::parse(data) else {
+                    continue;
+                };
+                let delta = str_or(&get(&event, "delta"), "").to_string();
+                match str_or(&get(&event, "type"), "") {
+                    "response.reasoning_summary_text.delta" => reasoning.push(delta),
+                    "response.output_text.delta" => text.push(delta),
+                    _ => {}
+                }
+            }
+            (reasoning, text, frames.concat())
+        }
+        let cases: &[(&[&str], &[&str], &[&str])] = &[
+            // Precedence: reasoning_content > reason_result >
+            // reasoning > reasoning_details > content thinking.
+            (
+                &[
+                    r#"{"reasoning_content":"RC","reason_result":"RR","reasoning":"R","reasoning_details":[{"text":"DT"}],"content":[{"type":"thinking","thinking":"T"},{"type":"text","text":"A"}]}"#,
+                ],
+                &["RC"],
+                &["A"],
+            ),
+            (
+                &[
+                    r#"{"reason_result":"RR","reasoning":"R","reasoning_details":[{"text":"DT"}],"content":[{"type":"thinking","thinking":"T"},{"type":"text","text":"A"}]}"#,
+                ],
+                &["RR"],
+                &["A"],
+            ),
+            (
+                &[
+                    r#"{"reasoning":"R","reasoning_details":[{"text":"DT"}],"content":[{"type":"thinking","thinking":"T"},{"type":"text","text":"A"}]}"#,
+                ],
+                &["R"],
+                &["A"],
+            ),
+            // Details: text else content per entry, bare string
+            // is text, non-string text falls to content, junk
+            // entries contribute nothing; content thinking loses.
+            (
+                &[
+                    r#"{"reasoning_details":[{"text":"DT","content":"DC"},"bare",{"content":"DC2"},{"text":"","content":"DC3"},42,{"text":42,"content":"DC4"}],"content":[{"type":"thinking","thinking":"T"},{"type":"text","text":"A"}]}"#,
+                ],
+                &["DTbareDC2DC3DC4"],
+                &["A"],
+            ),
+            // Empty details fall through to content thinking.
+            (
+                &[
+                    r#"{"reasoning_details":[{},""],"content":[{"type":"thinking","thinking":"T"},{"type":"text","text":"A"}]}"#,
+                ],
+                &["T"],
+                &["A"],
+            ),
+            // Empty legacy fields fall through too.
+            (
+                &[
+                    r#"{"reasoning_content":"","reason_result":"","reasoning":"","reasoning_details":[],"content":[{"type":"thinking","thinking":"T"},{"type":"text","text":"A"}]}"#,
+                ],
+                &["T"],
+                &["A"],
+            ),
+            // Thinking-part shapes: string verbatim (empty string
+            // still wins over text), array joins string/{text}
+            // entries, non-string/array falls back to text; only
+            // text parts are visible.
+            (
+                &[
+                    r#"{"content":[{"type":"thinking","thinking":"s1"},{"type":"thinking","thinking":["a",{"text":"b"},{"thinking":"x"},42,"c"]},{"type":"thinking","text":"t1"},{"type":"thinking","thinking":"","text":"ignored"},{"type":"thinking","thinking":42,"text":"t2"},{"type":"text","text":"A"},{"type":"other","text":"no"},"bare",{"type":"text","text":42}]}"#,
+                ],
+                &["s1abct1t2"],
+                &["A"],
+            ),
+            // Array content text parts join into one delta.
+            (
+                &[r#"{"content":[{"type":"text","text":"he"},{"type":"text","text":"llo"}]}"#],
+                &[],
+                &["hello"],
+            ),
+            // Think-split, single chunk and across chunks.
+            (
+                &[r#"{"content":"<think>abc</think>answer"}"#],
+                &["abc"],
+                &["answer"],
+            ),
+            (
+                &[
+                    r#"{"content":"<think>ab"}"#,
+                    r#"{"content":"cd"}"#,
+                    r#"{"content":"ef</think>ans"}"#,
+                    r#"{"content":"wer"}"#,
+                ],
+                &["ab", "cd", "ef"],
+                &["ans", "wer"],
+            ),
+            // Text before <think> joins the reasoning (only the
+            // tag is consumed).
+            (
+                &[r#"{"content":"pre<think>abc</think>post"}"#],
+                &["preabc"],
+                &["post"],
+            ),
+            // Orphan </think>: delta on the zero id, no item.
+            (
+                &[r#"{"content":"abc</think>answer"}"#],
+                &["abc"],
+                &["answer"],
+            ),
+            // Orphan text stays in the buffer: a later think
+            // block's done carries both (asserted below).
+            (
+                &[
+                    r#"{"content":"abc</think>ans"}"#,
+                    r#"{"content":"<think>def</think>more"}"#,
+                ],
+                &["abc", "def"],
+                &["ans", "more"],
+            ),
+            // Only the first </think> closes; later ones are
+            // answer text. Only the first <think> is consumed.
+            (
+                &[r#"{"content":"<think>a</think>b</think>c"}"#],
+                &["a"],
+                &["b</think>c"],
+            ),
+            (
+                &[r#"{"content":"<think>a<think>b</think>c"}"#],
+                &["a<think>b"],
+                &["c"],
+            ),
+            // Bare <think> opens the item, delta follows later;
+            // bare </think> closes with no extra delta.
+            (
+                &[r#"{"content":"<think>"}"#, r#"{"content":"x</think>y"}"#],
+                &["x"],
+                &["y"],
+            ),
+            (
+                &[r#"{"content":"<think>a"}"#, r#"{"content":"</think>ans"}"#],
+                &["a"],
+                &["ans"],
+            ),
+            // Field reasoning and think-split in one chunk: field
+            // delta first, then the split delta, then the answer.
+            (
+                &[r#"{"reasoning_content":"RC","content":"<think>T</think>A"}"#],
+                &["RC", "T"],
+                &["A"],
+            ),
+            // Reasoning field inside an open think block: all
+            // reasoning, in chunk order.
+            (
+                &[
+                    r#"{"content":"<think>a"}"#,
+                    r#"{"reasoning_content":"F","content":"b"}"#,
+                    r#"{"content":"c</think>ans"}"#,
+                ],
+                &["a", "F", "b", "c"],
+                &["ans"],
+            ),
+            // Single-shot item: a second think block (or field)
+            // after the answer deltas on the closed item, with
+            // no second added/done (asserted below).
+            (
+                &[
+                    r#"{"content":"<think>a</think>ans"}"#,
+                    r#"{"content":"<think>b</think>more"}"#,
+                ],
+                &["a", "b"],
+                &["ans", "more"],
+            ),
+            (
+                &[
+                    r#"{"reasoning_content":"a","content":"ans"}"#,
+                    r#"{"reasoning_content":"b","content":"more"}"#,
+                ],
+                &["a", "b"],
+                &["ans", "more"],
+            ),
+        ];
+        for (deltas, want_reasoning, want_text) in cases {
+            let (reasoning, text, joined) = run(deltas);
+            assert_eq!(&reasoning, want_reasoning, "{deltas:?}\n{joined}");
+            assert_eq!(&text, want_text, "{deltas:?}\n{joined}");
+        }
+        // Orphan </think> delta carries the zero item id and
+        // opens no reasoning item.
+        let (_, _, joined) = run(&[r#"{"content":"abc</think>answer"}"#]);
+        assert!(
+            joined.contains(r#""item_id":"","output_index":0"#),
+            "{joined}"
+        );
+        assert!(!joined.contains(r#""type":"reasoning""#), "{joined}");
+        // Orphan buffer folds into the later item's done text.
+        let (_, _, joined) = run(&[
+            r#"{"content":"abc</think>ans"}"#,
+            r#"{"content":"<think>def</think>more"}"#,
+        ]);
+        assert!(
+            joined.contains(r#""type":"response.reasoning_summary_text.done""#)
+                && joined.contains(r#""text":"abcdef""#),
+            "{joined}"
+        );
+        // Second think block: exactly one reasoning item added
+        // and one done, carrying only the first block.
+        let (_, _, joined) = run(&[
+            r#"{"content":"<think>a</think>ans"}"#,
+            r#"{"content":"<think>b</think>more"}"#,
+        ]);
+        assert_eq!(joined.matches(r#""summary":[]"#).count(), 1, "{joined}");
+        assert_eq!(
+            joined
+                .matches(r#""type":"response.reasoning_summary_text.done""#)
+                .count(),
+            1,
+            "{joined}"
+        );
+        assert!(joined.contains(r#""text":"a""#), "{joined}");
+        // Reasoning closes before the answer delta starts.
+        let (_, _, joined) = run(&[r#"{"reasoning_content":"RC","content":"A"}"#]);
+        let done = joined.find("reasoning_summary_text.done").expect("done");
+        let answer = joined.find("response.output_text.delta").expect("answer");
+        assert!(done < answer, "{joined}");
     }
 
     #[test]

@@ -4,6 +4,9 @@
 
 ### Fixed
 
+- Responses stream reasoning precedence + `<think>` split match Go (one source wins).
+- Anthropic tool history repaired: missing results inserted, missing call ids minted.
+
 - Responses stream: `response.created` is lazy (first choice
   chunk, Go shape/id), usage-only chunks emit nothing.
 - Anthropic lowering drops argumentless tool calls (with

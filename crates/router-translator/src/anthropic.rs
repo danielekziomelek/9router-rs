@@ -204,6 +204,97 @@ fn drop_argumentless(messages: Vec<Value>) -> Vec<Value> {
         .collect()
 }
 
+/// Go `EnsureToolCallIDs` + `fixMissingToolResponsesOpenAI`
+/// @82f140b, run on the converted `OpenAI` history: an id-less
+/// assistant call mints `call_<seq>_<k>` (`seq` counts assistant
+/// turns carrying calls), an id-less tool result pairs with the
+/// oldest pending call or mints `call_tool_<i>` (`i` = message
+/// index, system turn included), and every call left without a
+/// result in the contiguous tool block after its turn gets a
+/// `[No response received]` result inserted at that block's end
+/// — a result arriving after a non-tool turn does not count.
+fn repair_tool_history(messages: Vec<Value>) -> Vec<Value> {
+    use std::collections::HashSet;
+    let mut messages = messages;
+    let mut pending: Vec<String> = Vec::new();
+    let mut tool_seq = 0_usize;
+    for (i, msg) in messages.iter_mut().enumerate() {
+        let role = str_or(&get(msg, "role"), "").to_string();
+        let calls = items(&get(msg, "tool_calls"));
+        if role == "assistant" && !calls.is_empty() {
+            let mut fixed: Vec<Value> = Vec::new();
+            for (k, tc) in calls.into_iter().enumerate() {
+                let mut id = str_or(&get(&tc, "id"), "").to_string();
+                let tc = if id.is_empty() {
+                    id = format!("call_{tool_seq}_{k}");
+                    with(&tc, "id", str_val(&id))
+                } else {
+                    tc
+                };
+                pending.push(id);
+                fixed.push(tc);
+            }
+            *msg = with(msg, "tool_calls", Value::Array(fixed));
+            tool_seq += 1;
+        } else if role == "tool" {
+            let id = str_or(&get(msg, "tool_call_id"), "").to_string();
+            if id.is_empty() {
+                let minted = if pending.is_empty() {
+                    format!("call_tool_{i}")
+                } else {
+                    pending.remove(0)
+                };
+                *msg = with(msg, "tool_call_id", str_val(&minted));
+            } else if let Some(pos) = pending.iter().position(|p| p == &id) {
+                pending.remove(pos);
+            }
+        }
+    }
+    let mut result = messages;
+    let mut i = 0;
+    while i < result.len() {
+        let calls = if str_or(&get(&result[i], "role"), "") == "assistant" {
+            items(&get(&result[i], "tool_calls"))
+        } else {
+            Vec::new()
+        };
+        if !calls.is_empty() {
+            let mut responded: HashSet<String> = HashSet::new();
+            let mut insert = i + 1;
+            for m in &result[i + 1..] {
+                let tid = str_or(&get(m, "tool_call_id"), "").to_string();
+                if str_or(&get(m, "role"), "") == "tool" && !tid.is_empty() {
+                    responded.insert(tid);
+                    insert += 1;
+                } else {
+                    break;
+                }
+            }
+            let missing: Vec<Value> = calls
+                .iter()
+                .map(|tc| str_or(&get(tc, "id"), "").to_string())
+                .filter(|id| !responded.contains(id))
+                .map(|id| {
+                    obj(vec![
+                        mem("role", str_val("tool")),
+                        mem("tool_call_id", str_val(&id)),
+                        mem("content", str_val("[No response received]")),
+                    ])
+                })
+                .collect();
+            if !missing.is_empty() {
+                let n = missing.len();
+                let tail: Vec<Value> = result.drain(insert..).collect();
+                result.extend(missing);
+                result.extend(tail);
+                i = insert + n - 1;
+            }
+        }
+        i += 1;
+    }
+    result
+}
+
 #[allow(clippy::too_many_lines)] // one recorded conversion pass
 fn convert_message(m: &Value) -> Option<Vec<Value>> {
     if !is_obj(m) {
@@ -239,9 +330,11 @@ fn convert_message(m: &Value) -> Option<Vec<Value>> {
             }
         }
         "tool" => {
+            // Empty id stays empty: `repair_tool_history` pairs
+            // or mints it (Go `EnsureToolCallIDs`).
             let id = coalesce(
                 coalesce(get(m, "tool_call_id"), get(m, "tool_use_id")),
-                str_val("unknown"),
+                str_val(""),
             );
             Some(vec![obj(vec![
                 mem("role", str_val("tool")),
@@ -500,6 +593,9 @@ pub fn parse_anthropic_request(body: &Value) -> Value {
         };
         out.extend(conv);
     }
+    // Go: `fixMissingToolResponsesOpenAI` on the converted
+    // history, system turn included in the index.
+    let out = repair_tool_history(out);
     let stream = get(body, "stream").as_bool().unwrap_or(false);
     let mut chat_body = obj(vec![
         mem("model", str_val(&model)),
@@ -821,5 +917,74 @@ mod tests {
         assert!(!out.contains("missing required parameter"), "{out}");
         assert!(!out.contains("t2"), "{out}");
         assert!(out.contains("TodoRead"), "{out}");
+    }
+
+    #[test]
+    fn tr4_missing_result_insert_matches_go() {
+        // Recorded Go @82f140b: partial answer inserts the
+        // missing result at the tool block's end, before the
+        // next user turn; a late result after a user turn does
+        // not prevent the insert.
+        let body = Value::parse(
+            r#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}},{"type":"tool_use","id":"t2","name":"Read","input":{"path":"x"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]},{"role":"user","content":"next"}]}"#,
+        )
+        .expect("parse");
+        let out = parse_anthropic_request(&body).to_json_string();
+        assert_eq!(out.matches("[No response received]").count(), 1, "{out}");
+        let ok = out.find(r#""tool_call_id":"t1""#).expect("t1 result");
+        let ins = out.find("[No response received]").expect("insert");
+        let next = out.find("next").expect("next turn");
+        assert!(ok < ins && ins < next, "{out}");
+        let ins_id = out.find(r#""tool_call_id":"t2""#).expect("t2 insert id");
+        assert!(ok < ins_id && ins_id < ins, "{out}");
+        let late = Value::parse(
+            r#"{"model":"m","max_tokens":16,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]},{"role":"user","content":"wait"},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"late"}]}]}"#,
+        )
+        .expect("parse");
+        let out = parse_anthropic_request(&late).to_json_string();
+        assert_eq!(out.matches("[No response received]").count(), 1, "{out}");
+        assert!(
+            out.find("[No response received]").expect("insert") < out.find("wait").expect("wait"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn tr4_id_minting_matches_go() {
+        // Recorded Go @82f140b: id-less calls mint
+        // call_<seq>_<k> per assistant turn and their missing
+        // results insert under the minted ids.
+        let body = Value::parse(
+            r#"{"model":"m","max_tokens":16,"system":"sys","messages":[{"role":"assistant","content":[{"type":"tool_use","name":"Bash","input":{"command":"ls"}},{"type":"tool_use","id":"","name":"Read","input":{"path":"x"}}]},{"role":"assistant","content":[{"type":"tool_use","name":"Bash","input":{"command":"pwd"}}]}]}"#,
+        )
+        .expect("parse");
+        let out = parse_anthropic_request(&body).to_json_string();
+        for id in ["call_0_0", "call_0_1", "call_1_0"] {
+            assert_eq!(out.matches(id).count(), 2, "{id} in {out}");
+        }
+        assert_eq!(out.matches("[No response received]").count(), 3, "{out}");
+        // Id-less result pairs with the pending minted call;
+        // no insert. Orphan id-less result mints call_tool_<i>
+        // counting the system turn; named orphan stays verbatim.
+        let pair = Value::parse(
+            r#"{"model":"m","max_tokens":16,"messages":[{"role":"assistant","content":[{"type":"tool_use","name":"Bash","input":{"command":"ls"}}]},{"role":"user","content":[{"type":"tool_result","content":"ok"}]}]}"#,
+        )
+        .expect("parse");
+        let out = parse_anthropic_request(&pair).to_json_string();
+        assert_eq!(out.matches("call_0_0").count(), 2, "{out}");
+        assert!(!out.contains("[No response received]"), "{out}");
+        let orphan = Value::parse(
+            r#"{"model":"m","max_tokens":16,"system":"sys","messages":[{"role":"user","content":[{"type":"tool_result","content":"ok"}]}]}"#,
+        )
+        .expect("parse");
+        let out = parse_anthropic_request(&orphan).to_json_string();
+        assert!(out.contains(r#""tool_call_id":"call_tool_1""#), "{out}");
+        let ghost = Value::parse(
+            r#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"ghost","content":"ok"}]}]}"#,
+        )
+        .expect("parse");
+        let out = parse_anthropic_request(&ghost).to_json_string();
+        assert!(out.contains(r#""tool_call_id":"ghost""#), "{out}");
+        assert!(!out.contains("[No response received]"), "{out}");
     }
 }
