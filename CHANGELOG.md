@@ -22,6 +22,17 @@
   `!== false`; it now defaults off and reads
   `=== true`, matching the settings API
   (`rtkEnabled: false` fresh, fixture-proven).
+  Device PASS 2026-12-24 at `4c68cdc` for the
+  guardrails follow-ups: doctor line exact (off,
+  log-only clamp, policies 0/0 → 1/1, retention
+  90d/10,000, scope note), provider policy
+  `effectiveAction: log_only` + `scopeNote`, RTK
+  true/false PUT → restart read exact, real restore
+  health 200. **RTK anomaly NOT closed:** fresh
+  isolated device read `rtkEnabled: true` /
+  `standard` with doctor `plugins: rtk/full` (want
+  false/all off) while sandbox fresh read false —
+  sandbox/device discrepancy open for Pax.
 
 - Caveman level persistence: switching level (e.g.
   `wenyan-ultra` back to `full`) now persists across
