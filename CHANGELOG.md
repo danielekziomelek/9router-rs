@@ -23,6 +23,17 @@
 
 ### Added
 
+- Guardrails (log-only): inbound PII / prompt-injection /
+  secrets detectors with policy CRUD and audit logs/stats
+  in the Security panel (`/api/guardrails/*`). Policies
+  keep their configured warn/mask/block action, but this
+  unit enforces log-only: requests are never mutated or
+  blocked, policy views report `effectiveAction:
+  "log_only"`, and audit rows name the clamp. The tap is
+  opt-in (`guardrailsEnabled`, default off) and matched
+  text is never logged — findings carry detector, span
+  and severity only. Outbound scanning, masking and
+  blocking are deferred.
 - Synced-catalog modalities/limits (models.dev): the
   background catalog sync now also ports input modalities
   (vision/pdf/audio/video) and token limits, not just

@@ -82,6 +82,14 @@ pub fn settings_view(
     );
     out.insert("adhdEnabled".to_string(), json!(plugins.adhd.enabled));
     out.insert("adhdLevel".to_string(), json!(plugins.adhd.level.clone()));
+    // Guardrails log-only tap: typed, default false (opt-in;
+    // Go defaults on, the vendored UI defaults true when the
+    // field is absent — the typed overlay is what makes the
+    // panel show the real state).
+    out.insert(
+        "guardrailsEnabled".to_string(),
+        json!(crate::guardrails::guardrails_enabled(raw)),
+    );
     out.remove("tokenVersion");
     out.insert("requireApiKey".to_string(), json!(require_api_key));
     out.insert("requireLogin".to_string(), json!(auth.require_login()));

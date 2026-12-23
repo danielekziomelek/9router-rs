@@ -32,6 +32,7 @@ pub mod dashboard_stub;
 pub mod dashboard_usage;
 pub mod dashboard_writes;
 pub mod failover;
+pub mod guardrails;
 pub mod health;
 pub mod keys;
 pub mod tokensaver;
@@ -201,6 +202,12 @@ struct AppState {
     /// Smart-router session pins (`combo:session`, TTL/cap in
     /// `combo_exec::SmartSticky`).
     smart_sticky: Mutex<combo_exec::SmartSticky>,
+    /// Guardrails policy/audit store (log-only unit). When
+    /// the DB cannot open this is `None` with
+    /// `guardrails_error` set: dashboard routes then 500
+    /// honestly and the inbound tap fails open.
+    guardrails: Mutex<Option<guardrails::Store>>,
+    guardrails_error: Option<String>,
 }
 
 /// Clone of the live stored config (dashboard writes swap
@@ -243,6 +250,10 @@ fn build_state(config: &Config) -> std::sync::Arc<AppState> {
         Ok(store) => (Some(store), None),
         Err(error) => (None, Some(error)),
     };
+    let (guardrails_store, guardrails_error) = match guardrails::Store::open(&config.data_dir) {
+        Ok(store) => (Some(store), None),
+        Err(error) => (None, Some(error)),
+    };
     std::sync::Arc::new(AppState {
         store: tokio::sync::Mutex::new(ZenIdentityStore::new(config.data_dir.clone())),
         catalog: Mutex::new(None),
@@ -273,6 +284,8 @@ fn build_state(config: &Config) -> std::sync::Arc<AppState> {
         verify_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
         bind_ip: config.bind.ip(),
         smart_sticky: Mutex::new(combo_exec::SmartSticky::new()),
+        guardrails: Mutex::new(guardrails_store),
+        guardrails_error,
     })
 }
 
@@ -355,6 +368,16 @@ fn route_table(cfg: &mut web::ServiceConfig) {
     route!(cfg, "/api/tokensaver/rtk/test/", post api_rtk_test);
     route!(cfg, "/api/tokensaver/rtk/filters", get api_rtk_filters);
     route!(cfg, "/api/tokensaver/rtk/filters/", get api_rtk_filters);
+    // Guardrails log-only: policy CRUD + audit logs/stats
+    // (dashboard-gated like keys; configured warn/mask/block
+    // clamps to log_only, reported via effectiveAction).
+    route!(cfg, "/api/guardrails/policies", get api_guardrails, post api_guardrails);
+    route!(cfg, "/api/guardrails/policies/", get api_guardrails, post api_guardrails);
+    route!(cfg, "/api/guardrails/policies/{id}", put api_guardrails_id, delete api_guardrails_id);
+    route!(cfg, "/api/guardrails/logs", get api_guardrails);
+    route!(cfg, "/api/guardrails/logs/", get api_guardrails);
+    route!(cfg, "/api/guardrails/stats", get api_guardrails);
+    route!(cfg, "/api/guardrails/stats/", get api_guardrails);
     route!(cfg, "/api/system/restart", post api_system_restart);
     route!(cfg, "/api/provider-nodes", get api_provider_nodes, post api_gap_custom);
     route!(cfg, "/api/provider-nodes/", get api_provider_nodes);
@@ -2252,6 +2275,92 @@ async fn api_rtk_test(_body: String) -> Response {
 /// 501 as `rtk/test`, dashboard-gated, until T1b.
 async fn api_rtk_filters() -> Response {
     envelope_error_response(501, tokensaver::RTK_GAP)
+}
+
+/// Guardrails dashboard routes (log-only unit): one core
+/// over the store; a store that failed to open answers an
+/// honest 500 instead of bricking the server.
+fn guardrails_reply(
+    state: &AppState,
+    method: &str,
+    path: &str,
+    id: Option<&str>,
+    query: Option<&str>,
+    body: &str,
+) -> Response {
+    let outcome = state.guardrails.lock().map_or_else(
+        |_| {
+            (
+                500,
+                json!({"error": {"message": "guardrails store lock poisoned",
+                        "type": "server_error", "code": "internal_server_error"}}),
+            )
+        },
+        |guard| match guard.as_ref() {
+            Some(store) => guardrails::dashboard_op(store, method, path, id, query, body, now_ms()),
+            None => (
+                500,
+                json!({"error": {"message": format!(
+                            "guardrails store unavailable: {}",
+                            state.guardrails_error.as_deref().unwrap_or("unknown error")),
+                        "type": "server_error", "code": "internal_server_error"}}),
+            ),
+        },
+    );
+    reply_response(
+        outcome.0,
+        Some("application/json"),
+        outcome.1.to_string().into_bytes(),
+    )
+}
+
+async fn api_guardrails(req: HttpRequest, State(state): State, uri: Uri, body: String) -> Response {
+    guardrails_reply(
+        &state,
+        req.method().as_str(),
+        req.path(),
+        None,
+        uri.query(),
+        &body,
+    )
+}
+
+async fn api_guardrails_id(
+    req: HttpRequest,
+    State(state): State,
+    uri: Uri,
+    path: web::Path<String>,
+    body: String,
+) -> Response {
+    guardrails_reply(
+        &state,
+        req.method().as_str(),
+        "/api/guardrails/policies",
+        Some(&path),
+        uri.query(),
+        &body,
+    )
+}
+
+/// Inbound guardrails tap (log-only, fail-open): audit any
+/// detector firing under the resolved policy; the request
+/// body is never mutated and never blocked.
+fn guardrails_inbound(state: &AppState, identity: Option<&keys::AuthIdentity>, body: &str) {
+    let raw = fresh_raw(state);
+    if !guardrails::guardrails_enabled(&raw) {
+        return;
+    }
+    if let Ok(guard) = state.guardrails.lock()
+        && let Some(store) = guard.as_ref()
+    {
+        guardrails::inbound_scan(
+            store,
+            &raw,
+            identity.map_or("", |identity| identity.id.as_str()),
+            body,
+            now_ms(),
+        );
+    }
 }
 
 /// Playground: validate + rebuild, then forward through the
@@ -4536,6 +4645,7 @@ async fn chat_completions(
         Ok(identity) => identity,
         Err(refusal) => return *refusal,
     };
+    guardrails_inbound(&state, identity.as_ref(), &body);
     let Some(parsed) = parse_request_body(&body) else {
         return error_response(400, "", "invalid request body", 0);
     };
@@ -6722,6 +6832,7 @@ async fn messages(
         Ok(identity) => identity,
         Err(refusal) => return *refusal,
     };
+    guardrails_inbound(&state, identity.as_ref(), &body);
     // Go seeds (len(body)+3)/4 as the terminal-usage input
     // fallback (chat_messages.go @82f140b).
     let prompt_estimate = i64::try_from(body.len().div_ceil(4)).unwrap_or(0);
@@ -6921,6 +7032,7 @@ async fn responses(
         Ok(identity) => identity,
         Err(refusal) => return *refusal,
     };
+    guardrails_inbound(&state, identity.as_ref(), &body);
     let parsed = tokio::task::spawn_blocking(move || {
         let value = TtValue::parse(&body).map_err(|_| "invalid JSON body".to_string())?;
         let envelope = router_translator::responses::parse_responses_turn(&value);
