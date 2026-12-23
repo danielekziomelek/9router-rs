@@ -1089,69 +1089,91 @@ fn reasoning_item_text(item: &Value) -> String {
 fn resp_blocks_to_text(blocks: &[Value]) -> String {
     blocks
         .iter()
-        .map(|b| {
-            if str_or(&get(b, "type"), "") == "text" {
-                str_or(&get(b, "text"), "").to_string()
-            } else {
-                "[image]".to_string()
-            }
+        .filter_map(|b| match str_or(&get(b, "type"), "") {
+            "text" => as_str(&get(b, "text")).map(str::to_string),
+            "image_url" => Some("[image]".to_string()),
+            _ => None,
         })
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-/// Map a string or typed parts to a string or content blocks;
-/// `Err` carries the original's error message.
-fn responses_content(content: &Value) -> Result<Value, &'static str> {
-    if let Some(s) = as_str(content) {
-        return Ok(str_val(s));
+/// Last member wins, as in Go's decoded-JSON maps.
+fn last_member<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    match value {
+        Value::Object(members) => members.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v),
+        _ => None,
     }
-    if is_arr(content) {
-        let mut blocks: Vec<Value> = Vec::new();
-        for c in items(content) {
-            if !is_obj(&c) && !is_arr(&c) {
-                continue;
-            }
-            if let Some(s) = as_str(&get(&c, "text")) {
-                blocks.push(obj(vec![
-                    mem("type", str_val("text")),
-                    mem("text", str_val(s)),
-                ]));
-            } else if str_or(&get(&c, "type"), "") == "input_image"
-                || matches!(get(&c, "image_url"), Value::String(_))
-            {
-                let mut url = get(&c, "image_url");
-                if !matches!(url, Value::String(_)) {
-                    url = get(&url, "url");
+}
+
+/// Go `convertResponsesContent` @`82f140b`: a string passes
+/// through; a part array converts `input_text`/`output_text` to
+/// chat text parts (text verbatim, `null` when absent) and
+/// `input_image` to `image_url` (`image_url`, else `file_id`,
+/// else `""`; `detail` else `"auto"`), and forwards every other
+/// part untouched (`null` parts become `{}` in Go's map slice).
+/// Anything else — scalar, object, or an array holding a
+/// non-object part, which Go's `[]map[string]any` decode refuses
+/// — is forwarded as-is; missing content is `null`.
+fn responses_content(content: &Value) -> Value {
+    let Value::Array(parts) = content else {
+        return if matches!(content, Value::Undefined) {
+            Value::Null
+        } else {
+            content.clone()
+        };
+    };
+    if !parts
+        .iter()
+        .all(|part| matches!(part, Value::Object(_) | Value::Null))
+    {
+        return content.clone();
+    }
+    Value::Array(
+        parts
+            .iter()
+            .map(|part| {
+                if matches!(part, Value::Null) {
+                    return obj(Vec::new());
                 }
-                if let Some(s) = as_str(&url)
-                    && !s.is_empty()
-                {
-                    blocks.push(obj(vec![
-                        mem("type", str_val("image_url")),
-                        mem("url", str_val(s)),
-                    ]));
+                match last_member(part, "type").and_then(Value::as_str) {
+                    Some("input_text" | "output_text") => obj(vec![
+                        mem("type", str_val("text")),
+                        mem(
+                            "text",
+                            last_member(part, "text").cloned().unwrap_or(Value::Null),
+                        ),
+                    ]),
+                    Some("input_image") => {
+                        let mut url = last_member(part, "image_url")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if url.is_empty()
+                            && let Some(file_id) =
+                                last_member(part, "file_id").and_then(Value::as_str)
+                        {
+                            url = file_id;
+                        }
+                        let detail = last_member(part, "detail")
+                            .and_then(Value::as_str)
+                            .filter(|d| !d.is_empty())
+                            .unwrap_or("auto");
+                        obj(vec![
+                            mem("type", str_val("image_url")),
+                            mem(
+                                "image_url",
+                                obj(vec![
+                                    mem("url", str_val(url)),
+                                    mem("detail", str_val(detail)),
+                                ]),
+                            ),
+                        ])
+                    }
+                    _ => part.clone(),
                 }
-            }
-        }
-        let mut texts: Vec<String> = Vec::new();
-        let mut all_text = true;
-        for b in &blocks {
-            if str_or(&get(b, "type"), "") != "text" {
-                all_text = false;
-                break;
-            }
-            texts.push(str_or(&get(b, "text"), "").to_string());
-        }
-        if all_text {
-            return Ok(str_val(&texts.join("\n")));
-        }
-        return Ok(Value::Array(blocks));
-    }
-    if nullish(content) {
-        return Ok(str_val(""));
-    }
-    Err("unsupported responses content shape")
+            })
+            .collect(),
+    )
 }
 
 const SKIPPED_INPUT_ITEMS: [&str; 5] = [
@@ -1351,16 +1373,18 @@ fn responses_input_to_messages(input: &Value) -> Result<(Vec<Value>, Vec<Value>)
         let Some(role) = as_str(&get(item, "role")).map(str::to_string) else {
             return Err("responses input item missing role".to_string());
         };
-        let content = responses_content(&get(item, "content")).map_err(str::to_string)?;
+        let content = responses_content(&get(item, "content"));
         if role == "tool" {
             thinking.clear();
             encrypted.clear();
             let call_id = as_str(&get(item, "tool_call_id"))
                 .unwrap_or("unknown")
                 .to_string();
-            let text = match as_str(&content) {
-                Some(s) => s.to_string(),
-                None => resp_blocks_to_text(&items(&content)),
+            let text = match &content {
+                Value::String(s) => s.clone(),
+                Value::Array(blocks) => resp_blocks_to_text(blocks),
+                Value::Null => String::new(),
+                other => js_stringify(other),
             };
             messages.push(obj(vec![
                 mem("role", str_val("tool")),

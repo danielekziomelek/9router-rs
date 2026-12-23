@@ -40,6 +40,12 @@
   function tools are no longer dropped, and `functions.`-prefixed
   tool names are normalized like upstream.
 
+- Responses content parts now convert like 9router-go: text and
+  image parts become chat parts (image `file_id` fallback,
+  `detail` preserved), and file/refusal/other parts reach the
+  chat wire verbatim instead of being dropped; all-text part
+  arrays are no longer joined into one string.
+
 - Responses requests with a roleless message item are now refused
   locally with the exact `input[i].role` parameter named, instead
   of forwarding an empty role upstream; typeless items without
