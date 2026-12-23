@@ -18,10 +18,13 @@
 //! - Combo `id` is the combo name (the read view's id), so a
 //!   client-supplied create id is honored only as the name
 //!   lookup key in the response; creates answer `id: <name>`.
-//! - Auth is off and keys are undecided: password change and
-//!   SSO lockout gating are named gaps — `newPassword` is
-//!   refused, never fake-applied. Secret settings are stored
-//!   but never echoed (the settings view strips them).
+//! - Dashboard auth (1a-iii) is intercepted in `lib.rs`
+//!   before this core runs: `newPassword`/`currentPassword`/
+//!   `requireLogin`/SSO fields never reach the raw map (the
+//!   core strips them defensively), and the password hash
+//!   lives only in `auth.sqlite3`. Secret settings are
+//!   stored but never echoed (the settings view strips
+//!   them).
 //! - There is no semantic cache: cache deletes validate like
 //!   Go and report the empty-cache counts Go reports when no
 //!   cache is configured.
@@ -177,7 +180,7 @@ const PLUGIN_TOGGLES: [(&str, &str, &str); 5] = [
 
 /// `PUT|PATCH /api/settings`: merge the object key-by-key
 /// into the raw map with Go's validation order (protected
-/// keys, sessionTimeout, password refusal, providerThinking,
+/// keys, sessionTimeout, providerThinking,
 /// hooks, numeric keys, blank-secret drop). The response body
 /// is built by the caller through `settings_view` (the same
 /// sanitized shape as GET); here it is a placeholder the
@@ -205,15 +208,12 @@ pub fn settings_write(raw: &Map<String, Value>, body: &str) -> WriteOutcome {
             return error(400, "sessionTimeout must be one of 15m, 1h, 24h, 7d, never");
         }
     }
-    // Auth is off: a password change cannot be honored, and
-    // faking it would lock nobody out while claiming success.
-    if updates.contains_key("newPassword") {
-        return error(
-            400,
-            "password change is not supported while dashboard auth is off",
-        );
-    }
+    // Auth fields are intercepted in lib.rs (1a-iii); strip
+    // defensively so a password or login toggle can never
+    // land in raw config.json through this core.
+    updates.remove("newPassword");
     updates.remove("currentPassword");
+    updates.remove("requireLogin");
     if let Some(thinking) = updates.get_mut("providerThinking") {
         let Some(providers) = thinking.as_object_mut() else {
             return error(400, "providerThinking must be an object");

@@ -4,6 +4,33 @@
 
 ### Added
 
+- Dashboard login + bind revisit (unit 1a-iii): a fresh
+  install gets a loopback-only setup wizard (set a
+  password or explicitly skip); existing installs upgrade
+  with login off and are never locked out. There is no
+  default password. Passwords are Argon2id (OWASP
+  parameters) in a separate `auth.sqlite3`; sessions are
+  opaque, server-side and revocable (logout, password
+  change, require-login toggle and the new local-only
+  `9router-rs auth reset-password` CLI all revoke
+  immediately; there is no remote reset endpoint). Once
+  login is on, the dashboard API requires the session
+  cookie — a client API key never grants dashboard
+  access, and a session never grants `/v1` — with CSRF
+  checks on mutations and per-IP failed-login backoff
+  (the correct password always works). Always-protected
+  routes (shutdown, restart, lockouts, TOTP, database
+  export/import) require a session even with login off,
+  apart from Go's storage-maintenance exception. TOTP,
+  SSO and CLI-token are named 501 gaps. Non-loopback
+  binds are now possible only with requireLogin on, a
+  password set and at least one active client key;
+  otherwise the bind is refused naming each missing
+  piece, with no escape hatch, and doctor/start warn
+  that plain HTTP on a LAN is sniffable (use a tunnel or
+  TLS reverse proxy). Settings report the real
+  `requireApiKey`/`requireLogin`/`hasPassword` state.
+
 - Client API key enforcement (unit 1a-ii): once any key is
   stored, the engine lanes (`GET /v1/models`,
   `POST /v1/chat/completions`, `POST /v1/messages`,

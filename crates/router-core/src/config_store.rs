@@ -1871,8 +1871,8 @@ fn security_warnings(raw: Option<&Json>) -> Vec<String> {
     if jsonv_get(Some(raw), "unsafeAllowNonLoopbackBind").is_some() {
         warnings.push(
             "security.unsafeAllowNonLoopbackBind is dropped: non-loopback \
-             bind is refused while dashboard auth is off (no escape hatch); \
-             remove the setting"
+             bind needs requireLogin on, a dashboard password and an \
+             active client key (no escape hatch); remove the setting"
                 .to_string(),
         );
     }
@@ -1900,8 +1900,8 @@ pub fn load_config_warnings(path: &str, content: Option<&[u8]>) -> Vec<String> {
                  keeping loopback default"
             )),
             Ok(ip) if !ip.is_loopback() => warnings.push(format!(
-                "bind {bind} is non-loopback and will be refused while \
-                 dashboard auth is off"
+                "bind {bind} is non-loopback: it binds only with requireLogin \
+                 on, a dashboard password set and an active client key"
             )),
             Ok(_) => {}
         }

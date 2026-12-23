@@ -25,6 +25,9 @@ repository = "https://github.com/jamesandrs/9router-rs"
 # BoringSSL client whose ClientHello matches Bun exactly.
 [workspace.dependencies]
 anyhow = "1.0.105"
+# Dashboard password hashing (1a-iii, 2026-12-23, latest on
+# crates.io): pure-Rust Argon2id, OWASP params m=19456KiB t=2 p=1.
+argon2 = "0.6.0"
 actix-web = { version = "4.24.2", default-features = false }
 btls = { version = "0.5.6", features = ["mlkem"] }
 btls-sys = { version = "0.5.6", features = ["mlkem"] }

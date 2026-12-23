@@ -28,19 +28,17 @@
 //!   An absent keys DB is the fresh-install state (open creates
 //!   it empty = auth off); a present-but-corrupt or
 //!   present-but-unreadable DB fails closed (503 on `/v1/*`),
-//!   never open. Dashboard session + bind revisit are 1a-iii.
-//! - Pre-login reachability (Pax round-2 blocker): until the
-//!   1a-iii dashboard session exists, every `/api/keys*` route
-//!   is loopback-only at the HTTP edge ([`guard`]): peer must
+//!   never open. Dashboard session + bind revisit landed in 1a-iii (`auth`).
+//! - Reachability (Pax round-2 blocker): every `/api/keys*`
+//!   route passes [`guard`] at the HTTP edge: peer must
 //!   be loopback (unknown peer fails closed), `Host` must be a
 //!   loopback/localhost authority (DNS-rebinding), and
 //!   `Origin`/`Referer`/`Sec-Fetch-Site`, when present, must be
 //!   same-origin (browser-to-loopback CSRF). Headerless loopback
-//!   callers (curl device probe) still work. The bind gate
-//!   already refuses non-loopback binds while auth is off; this
-//!   guard is the second layer, and 1a-iii session auth
-//!   replaces/augments it rather than removing the peer check
-//!   silently.
+//!   callers (curl device probe) still work. Since 1a-iii a
+//!   valid dashboard session + same-origin evidence is the
+//!   alternative path (LAN dashboard); the peer check itself
+//!   was augmented, not silently dropped.
 //!
 //! Storage is a separate `<data_dir>/keys.sqlite3` (0600, WAL,
 //! `synchronous=FULL`), not the activity DB, so the activity
@@ -84,7 +82,7 @@ pub const RESET_QUOTA_GAP: &str = "per-key quota reset is not implemented yet (n
 /// silently change who can call `/v1` must say so in the API
 /// response and the audit log (doctor mirrors the second).
 /// The vendored dashboard ignores the `warning` field today;
-/// surfacing it there lands with 1a-iii.
+/// surfacing it there is still owed (1a-iii kept the API + doctor + audit).
 pub const WARN_AUTH_REOPENED: &str =
     "last key deleted: client-key auth is now OFF, /v1 is open without a key";
 pub const WARN_NO_ACTIVE_KEY: &str = "no active key remains: enforcement stays on and /v1 will 401 until a key is toggled on or created";
@@ -499,8 +497,10 @@ pub fn store_unavailable(reason: Option<&str>) -> KeysOutcome {
     )
 }
 
-/// Pre-login loopback guard for `/api/keys*` (Pax round-2
-/// blocker). Pure: the actix edge passes peer + headers.
+/// Loopback guard for `/api/keys*` (Pax round-2 blocker;
+/// 1a-iii augments it with the session alternative at the
+/// edge, this peer check itself stays). Pure: the actix
+/// edge passes peer + headers.
 /// `Err` is a 403 in the existing error envelope. Rules:
 /// peer loopback (unknown fails closed); `Host` a
 /// loopback/localhost authority; `Origin`/`Referer`, when
@@ -517,7 +517,7 @@ pub fn guard(
     let forbidden = |why: &str| {
         Err(error(
             403,
-            &format!("keys API is loopback-only until dashboard login lands: {why}"),
+            &format!("keys API requires a loopback peer or a dashboard session: {why}"),
         ))
     };
     match peer {
@@ -546,7 +546,7 @@ pub fn guard(
     Ok(())
 }
 
-fn is_loopback(ip: IpAddr) -> bool {
+pub fn is_loopback(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_loopback(),
         IpAddr::V6(v6) => {
@@ -584,7 +584,7 @@ fn authority_host(authority: &str) -> Option<String> {
     Some(host.trim_end_matches('.').to_ascii_lowercase())
 }
 
-fn host_is_loopback(host: &str) -> bool {
+pub fn host_is_loopback(host: &str) -> bool {
     let Some(name) = authority_host(host) else {
         return false;
     };
@@ -597,7 +597,7 @@ fn host_is_loopback(host: &str) -> bool {
 /// authority as `Host` (port included; default-port spellings
 /// of the same authority are not equated — the dashboard and
 /// curl both send the authority they dialed).
-fn origin_matches_host(value: &str, host: &str) -> bool {
+pub fn origin_matches_host(value: &str, host: &str) -> bool {
     let Some((scheme, rest)) = value.split_once("://") else {
         return false;
     };

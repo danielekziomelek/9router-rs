@@ -44,11 +44,10 @@ pub const CUSTOM_GAP: &str =
 /// Named-gap refusal message for proxy-pool work.
 pub const PROXY_GAP: &str = "proxy pools are not in the Zen/Kilo-free scope of this router";
 /// Named-gap refusal message for tunnel work.
-pub const TUNNEL_GAP: &str = "tunnels need dashboard auth and tunnel infrastructure, which are out of scope while auth is off";
+pub const TUNNEL_GAP: &str = "tunnel infrastructure is not implemented yet";
 
 /// Named-gap refusal message for self-update/shutdown.
-pub const VERSION_GAP: &str =
-    "self-update and remote shutdown are out of scope while dashboard auth is off";
+pub const VERSION_GAP: &str = "self-update and remote shutdown are not implemented yet";
 
 /// Explicit named-gap refusal (501, Go error envelope).
 #[must_use]
@@ -2560,7 +2559,7 @@ pub fn apply_stub_op(
             "0.1.0", None, "", "", "linux", "x86_64", now_ms,
         )),
         "version_update" | "version_shutdown" => {
-            gap("self-update and shutdown are out of scope while dashboard auth is off")
+            gap("self-update and shutdown are not implemented yet")
         }
         _ => return None,
     };

@@ -11,6 +11,7 @@ router-core.workspace = true
 router-providers.workspace = true
 router-translator.workspace = true
 actix-web.workspace = true
+argon2.workspace = true
 futures-core.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

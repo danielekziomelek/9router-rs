@@ -39,10 +39,17 @@ const SETTINGS_SECRET_KEYS: [&str; 6] = [
 /// `navVisibility` / `displayCurrency` / whitelabel fields
 /// normalized when present (the Go sub-sanitizers), then the
 /// owned overlay: token-saver plugin toggles/levels from the
-/// stored plugins, auth off (`requireApiKey` / `requireLogin`
-/// / `hasPassword` all false — this router has no dashboard
-/// login). Unknown raw fields round-trip untouched.
-pub fn settings_view(raw: &Map<String, Value>, plugins: &PluginsConfig) -> Value {
+/// stored plugins, and the real auth state (1a-iii:
+/// `requireApiKey` = a client key is stored, `requireLogin`
+/// / `hasPassword` from the auth store — never raw config,
+/// whose legacy auth keys are stripped here too). Unknown
+/// raw fields round-trip untouched.
+pub fn settings_view(
+    raw: &Map<String, Value>,
+    plugins: &PluginsConfig,
+    auth: &crate::auth::AuthSnapshot,
+    require_api_key: bool,
+) -> Value {
     let mut out: Map<String, Value> = raw
         .iter()
         .filter(|(key, _)| !SETTINGS_SECRET_KEYS.contains(&key.as_str()))
@@ -75,9 +82,10 @@ pub fn settings_view(raw: &Map<String, Value>, plugins: &PluginsConfig) -> Value
     );
     out.insert("adhdEnabled".to_string(), json!(plugins.adhd.enabled));
     out.insert("adhdLevel".to_string(), json!(plugins.adhd.level.clone()));
-    out.insert("requireApiKey".to_string(), json!(false));
-    out.insert("requireLogin".to_string(), json!(false));
-    out.insert("hasPassword".to_string(), json!(false));
+    out.remove("tokenVersion");
+    out.insert("requireApiKey".to_string(), json!(require_api_key));
+    out.insert("requireLogin".to_string(), json!(auth.require_login()));
+    out.insert("hasPassword".to_string(), json!(auth.has_password));
     Value::Object(out)
 }
 
@@ -1894,6 +1902,12 @@ mod tests {
                 "appLogoUrl": "http://insecure.example/logo.png",
             })),
             &plugins(),
+            &crate::auth::AuthSnapshot {
+                state: crate::auth::SetupState::Off,
+                fresh: false,
+                has_password: false,
+            },
+            false,
         );
         let text = view.to_string();
         for secret in ["hash", "s1", "s2", "s3", "s4", "localUpstreams"] {
@@ -1929,8 +1943,19 @@ mod tests {
 
     #[test]
     fn settings_fresh_is_overlay_only() {
-        let view = settings_view(&Map::new(), &plugins());
-        assert_eq!(view["hasPassword"], json!(false));
+        let view = settings_view(
+            &Map::new(),
+            &plugins(),
+            &crate::auth::AuthSnapshot {
+                state: crate::auth::SetupState::On,
+                fresh: false,
+                has_password: true,
+            },
+            true,
+        );
+        assert_eq!(view["requireLogin"], json!(true));
+        assert_eq!(view["requireApiKey"], json!(true));
+        assert_eq!(view["hasPassword"], json!(true));
         assert!(view.get("navVisibility").is_none());
         assert!(view.get("displayCurrency").is_none());
     }
