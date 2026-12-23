@@ -154,12 +154,30 @@ pub fn combo_queue(
     Ok(queue)
 }
 
+/// Whether execution honours a stored strategy today:
+/// `fallback` (stored order), round-robin spellings and
+/// `sticky` (honoured since the F1.1 follow-up; the F1 gap
+/// was ordering only — sticky limit already persisted via
+/// dashboard writes). Every other UI-offered strategy
+/// (capacity/smart/fusion/tokenmaxxing/expiry-first/cascade/
+/// lkgp/least-used/usage-based/random/strict-random) is
+/// accepted and stored by dashboard writes but executes as
+/// stored order; the driver logs a warning per request so
+/// the gap is never a silent lie.
+#[must_use]
+pub fn strategy_honoured(strategy: &str) -> bool {
+    matches!(
+        strategy,
+        "" | "fallback" | "round-robin" | "roundrobin" | "round_robin" | "sticky"
+    )
+}
+
 /// Strategy honouring (F1): `fallback` keeps stored order;
 /// round-robin spellings rotate the start member by
 /// `rotation` (driver increments per request, failover then
-/// walks the rotated order). Other Go strategies
-/// (sticky/fusion/smart/…) are named gaps — stored order,
-/// never silently claimed honoured.
+/// walks the rotated order); `sticky` rotates every
+/// `sticky_limit` requests. Unhonoured strategies (see
+/// `strategy_honoured`) keep stored order.
 #[must_use]
 pub fn order_queue(
     queue: Vec<ModelDef>,

@@ -721,6 +721,7 @@ fn tool_id_or(id: &Value, tool_index: i64) -> Value {
 
 // ---------- Responses stream encoder ----------
 
+#[derive(Clone)]
 struct RespStreamCall {
     item_id: String,
     call_id: String,
@@ -764,6 +765,7 @@ pub struct ResponsesEncoder {
     output_tokens: i64,
     saw_usage: bool,
     raw_finish: String,
+    seq: i64,
 }
 
 impl ResponsesEncoder {
@@ -786,7 +788,15 @@ impl ResponsesEncoder {
             output_tokens: 0,
             saw_usage: false,
             raw_finish: String::new(),
+            seq: 0,
         }
+    }
+
+    /// Go stamps every event with `sequence_number` from 1.
+    fn frame(&mut self, type_: &str, data: &Value) -> String {
+        self.seq += 1;
+        let data = data.with("sequence_number", Value::from(self.seq));
+        responses_event_frame(type_, &data)
     }
 
     /// Emit `response.created` + `response.in_progress`. `push` and
@@ -814,8 +824,8 @@ impl ResponsesEncoder {
             ]),
         )]);
         vec![
-            responses_event_frame("response.created", &created),
-            responses_event_frame("response.in_progress", &created),
+            self.frame("response.created", &created),
+            self.frame("response.in_progress", &created),
         ]
     }
 
@@ -860,7 +870,7 @@ impl ResponsesEncoder {
                     closed: false,
                 };
                 self.next_index += 1;
-                out.push(responses_event_frame(
+                out.push(self.frame(
                     "response.output_item.added",
                     &obj(vec![
                         mem("output_index", Value::from(item.output_index)),
@@ -874,7 +884,7 @@ impl ResponsesEncoder {
                         ),
                     ]),
                 ));
-                out.push(responses_event_frame(
+                out.push(self.frame(
                     "response.reasoning_summary_part.added",
                     &obj(vec![
                         mem("item_id", str_val(&item.id)),
@@ -898,7 +908,7 @@ impl ResponsesEncoder {
             if let Some(r) = &mut self.reasoning {
                 r.text.push_str(&reasoning_delta);
             }
-            out.push(responses_event_frame(
+            out.push(self.frame(
                 "response.reasoning_summary_text.delta",
                 &obj(vec![
                     mem("item_id", str_val(&id)),
@@ -957,7 +967,7 @@ impl ResponsesEncoder {
                         self.next_index += 1;
                     }
                     let added = (!dropped).then(|| {
-                        responses_event_frame(
+                        self.frame(
                             "response.output_item.added",
                             &obj(vec![
                                 mem("output_index", Value::from(call.output_index)),
@@ -986,18 +996,21 @@ impl ResponsesEncoder {
                 {
                     let arg_delta = arg_delta.to_string();
                     let mut frame = None;
-                    if let Some(call) = self.calls.get_mut(&index) {
+                    let call_snapshot = if let Some(call) = self.calls.get_mut(&index) {
                         call.args.push_str(&arg_delta);
-                        if !call.dropped {
-                            frame = Some(responses_event_frame(
-                                "response.function_call_arguments.delta",
-                                &obj(vec![
-                                    mem("item_id", str_val(&call.item_id)),
-                                    mem("output_index", Value::from(call.output_index)),
-                                    mem("delta", str_val(&arg_delta)),
-                                ]),
-                            ));
-                        }
+                        (!call.dropped).then(|| call.clone())
+                    } else {
+                        None
+                    };
+                    if let Some(call) = call_snapshot {
+                        frame = Some(self.frame(
+                            "response.function_call_arguments.delta",
+                            &obj(vec![
+                                mem("item_id", str_val(&call.item_id)),
+                                mem("output_index", Value::from(call.output_index)),
+                                mem("delta", str_val(&arg_delta)),
+                            ]),
+                        ));
                     }
                     if let Some(frame) = frame {
                         out.push(frame);
@@ -1084,10 +1097,10 @@ impl ResponsesEncoder {
             if let Some(call) = self.calls.get_mut(index) {
                 call.output_index = output_index;
             }
-            let Some(call) = self.calls.get(index) else {
+            let Some(call) = self.calls.get(index).cloned() else {
                 continue;
             };
-            out.push(responses_event_frame(
+            out.push(self.frame(
                 "response.output_item.added",
                 &obj(vec![
                     mem("output_index", Value::from(call.output_index)),
@@ -1104,7 +1117,7 @@ impl ResponsesEncoder {
                     ),
                 ]),
             ));
-            out.push(responses_event_frame(
+            out.push(self.frame(
                 "response.function_call_arguments.delta",
                 &obj(vec![
                     mem("item_id", str_val(&call.item_id)),
@@ -1114,7 +1127,7 @@ impl ResponsesEncoder {
             ));
         }
         for index in &visible {
-            let Some(call) = self.calls.get(index) else {
+            let Some(call) = self.calls.get(index).cloned() else {
                 continue;
             };
             let args = if call.args.is_empty() {
@@ -1122,7 +1135,7 @@ impl ResponsesEncoder {
             } else {
                 call.args.clone()
             };
-            out.push(responses_event_frame(
+            out.push(self.frame(
                 "response.function_call_arguments.done",
                 &obj(vec![
                     mem("item_id", str_val(&call.item_id)),
@@ -1143,7 +1156,7 @@ impl ResponsesEncoder {
                 output_index,
                 item: item.clone(),
             });
-            out.push(responses_event_frame(
+            out.push(self.frame(
                 "response.output_item.done",
                 &obj(vec![
                     mem("output_index", Value::from(output_index)),
@@ -1154,31 +1167,52 @@ impl ResponsesEncoder {
         let mut sorted: Vec<&RespStreamItem> = self.items.iter().collect();
         sorted.sort_by_key(|item| item.output_index);
         let output: Vec<Value> = sorted.iter().map(|item| item.item.clone()).collect();
-        out.push(responses_event_frame(
-            "response.completed",
-            &obj(vec![mem(
-                "response",
+        // Go: length/content_filter -> response.incomplete.
+        let incomplete_reason = match self.raw_finish.as_str() {
+            "length" => Some("max_output_tokens"),
+            "content_filter" => Some("content_filter"),
+            _ => None,
+        };
+        let mut response = obj(vec![
+            mem("id", str_val(&self.response_id)),
+            mem("object", str_val("response")),
+            mem("created_at", Value::from(now_milli() / 1000)),
+            mem(
+                "status",
+                str_val(if incomplete_reason.is_some() {
+                    "incomplete"
+                } else {
+                    "completed"
+                }),
+            ),
+            mem("model", str_val(&self.model)),
+            mem("output", Value::Array(output)),
+            mem("parallel_tool_calls", Value::Bool(true)),
+            mem(
+                "usage",
                 obj(vec![
-                    mem("id", str_val(&self.response_id)),
-                    mem("object", str_val("response")),
-                    mem("created_at", Value::from(now_milli() / 1000)),
-                    mem("status", str_val("completed")),
-                    mem("model", str_val(&self.model)),
-                    mem("output", Value::Array(output)),
-                    mem("parallel_tool_calls", Value::Bool(true)),
+                    mem("input_tokens", Value::from(self.input_tokens)),
+                    mem("output_tokens", Value::from(self.output_tokens)),
                     mem(
-                        "usage",
-                        obj(vec![
-                            mem("input_tokens", Value::from(self.input_tokens)),
-                            mem("output_tokens", Value::from(self.output_tokens)),
-                            mem(
-                                "total_tokens",
-                                Value::from(self.input_tokens.wrapping_add(self.output_tokens)),
-                            ),
-                        ]),
+                        "total_tokens",
+                        Value::from(self.input_tokens.wrapping_add(self.output_tokens)),
                     ),
                 ]),
-            )]),
+            ),
+        ]);
+        if let Some(reason) = incomplete_reason {
+            response = response.with(
+                "incomplete_details",
+                obj(vec![mem("reason", str_val(reason))]),
+            );
+        }
+        out.push(self.frame(
+            if incomplete_reason.is_some() {
+                "response.incomplete"
+            } else {
+                "response.completed"
+            },
+            &obj(vec![mem("response", response)]),
         ));
         out
     }
@@ -1191,7 +1225,7 @@ impl ResponsesEncoder {
         self.finished = true;
         let model = self.model_or_unknown().to_string();
         let mut out = self.open(&model);
-        out.push(responses_event_frame(
+        out.push(self.frame(
             "response.failed",
             &obj(vec![mem(
                 "response",
@@ -1240,7 +1274,7 @@ impl ResponsesEncoder {
                 closed: false,
             };
             self.next_index += 1;
-            out.push(responses_event_frame(
+            out.push(self.frame(
                 "response.output_item.added",
                 &obj(vec![
                     mem("output_index", Value::from(item.output_index)),
@@ -1256,7 +1290,7 @@ impl ResponsesEncoder {
                     ),
                 ]),
             ));
-            out.push(responses_event_frame(
+            out.push(self.frame(
                 "response.content_part.added",
                 &obj(vec![
                     mem("output_index", Value::from(item.output_index)),
@@ -1282,7 +1316,7 @@ impl ResponsesEncoder {
             if let Some(m) = &mut self.message {
                 m.text.push_str(text);
             }
-            out.push(responses_event_frame(
+            out.push(self.frame(
                 "response.output_text.delta",
                 &obj(vec![
                     mem("item_id", str_val(&id)),
@@ -1321,7 +1355,7 @@ impl ResponsesEncoder {
             item: item.clone(),
         });
         vec![
-            responses_event_frame(
+            self.frame(
                 "response.output_text.done",
                 &obj(vec![
                     mem("item_id", str_val(&id)),
@@ -1330,7 +1364,7 @@ impl ResponsesEncoder {
                     mem("text", str_val(&text)),
                 ]),
             ),
-            responses_event_frame(
+            self.frame(
                 "response.content_part.done",
                 &obj(vec![
                     mem("output_index", Value::from(output_index)),
@@ -1339,7 +1373,7 @@ impl ResponsesEncoder {
                     mem("part", part),
                 ]),
             ),
-            responses_event_frame(
+            self.frame(
                 "response.output_item.done",
                 &obj(vec![
                     mem("output_index", Value::from(output_index)),
@@ -1372,7 +1406,7 @@ impl ResponsesEncoder {
             item: item.clone(),
         });
         vec![
-            responses_event_frame(
+            self.frame(
                 "response.reasoning_summary_text.done",
                 &obj(vec![
                     mem("item_id", str_val(&id)),
@@ -1381,7 +1415,7 @@ impl ResponsesEncoder {
                     mem("text", str_val(&text)),
                 ]),
             ),
-            responses_event_frame(
+            self.frame(
                 "response.reasoning_summary_part.done",
                 &obj(vec![
                     mem("output_index", Value::from(output_index)),
@@ -1390,7 +1424,7 @@ impl ResponsesEncoder {
                     mem("part", part),
                 ]),
             ),
-            responses_event_frame(
+            self.frame(
                 "response.output_item.done",
                 &obj(vec![
                     mem("output_index", Value::from(output_index)),
@@ -2134,6 +2168,14 @@ mod tests {
         let joined = frames.concat();
         assert!(joined.contains("response.created"), "{joined}");
         assert!(joined.contains("response.completed"), "{joined}");
+        assert!(joined.contains(r#""sequence_number":1"#), "{joined}");
+
+        let mut enc = ResponsesEncoder::new("m", None);
+        let mut frames = enc.push(&chunk(r#"{"content":"hi"}"#, "\"length\""));
+        frames.extend(enc.finish());
+        let joined = frames.concat();
+        assert!(joined.contains("response.incomplete"), "{joined}");
+        assert!(joined.contains("max_output_tokens"), "{joined}");
     }
 
     #[test]

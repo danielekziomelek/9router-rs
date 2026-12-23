@@ -23,6 +23,22 @@
 
 ### Fixed
 
+- Anthropic translation closer to 9router-go: thinking maps
+  to `reasoning_effort`, billing header stripped from system
+  (cache prefix stable), invalid `max_tokens` omitted instead
+  of 400, usage cache tokens split out of `input_tokens`,
+  reasoning blocks preserved, `content_filter` -> `refusal`.
+
+
+- Legacy bansos import hardening: canonical config, backups
+  and marker are mode 0600, backups are numbered and never
+  overwritten, a deleted canonical config no longer
+  resurrects from legacy, and `doctor` reports migrated
+  state + backup count. Combo strategies that are stored
+  but not honoured yet (fusion/smart/…) now log a warning
+  per request instead of silently executing stored order.
+
+
 - Kilo non-stream SSE fold keeps tool calls verbatim;
   sticky combo strategy honoured; plugin toggles migrate
   to flat canonical keys on save.

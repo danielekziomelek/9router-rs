@@ -188,6 +188,13 @@ fn print_stored_config(config: &Config) {
             "absent, defaults"
         }
     );
+    let (migrated, backups) = config_store::legacy_import_state(&config.data_dir);
+    if migrated || backups > 0 {
+        println!(
+            "legacy:   bansos import {} backups {backups}",
+            if migrated { "migrated" } else { "not migrated" }
+        );
+    }
     let content = std::fs::read(&file).ok();
     for warning in
         config_store::load_config_warnings(&file.display().to_string(), content.as_deref())

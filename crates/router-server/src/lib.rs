@@ -3183,6 +3183,13 @@ async fn forward_chat_inner(
                     .and_then(Value::as_u64)
             })
             .unwrap_or(1);
+        if !failover::strategy_honoured(&strategy) {
+            tracing::warn!(
+                combo = %combo.name,
+                strategy = %strategy,
+                "combo strategy stored but not honoured yet; executing stored order"
+            );
+        }
         queue = failover::order_queue(
             queue,
             &strategy,
@@ -4780,10 +4787,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(
-            text.contains("missing required field: max_tokens"),
-            "{text}"
-        );
+        assert!(text.contains("missing required field: messages"), "{text}");
         assert!(text.contains("invalid_request_error"), "{text}");
     }
 

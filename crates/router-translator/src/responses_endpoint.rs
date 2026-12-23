@@ -153,7 +153,9 @@ pub fn responses_turn_to_chat_body(parsed: &Value, supports_developer_role: bool
             if let Some(id) = member(m, "toolCallId") {
                 out.push(mem("tool_call_id", id.clone()));
             }
-            if member(m, "role").and_then(Value::as_str) == Some("assistant") {
+            if member(m, "role").and_then(Value::as_str) == Some("assistant")
+                && !str_field(m, "thinking").is_empty()
+            {
                 out.push(mem(
                     "reasoning_content",
                     Value::from(str_field(m, "thinking")),
@@ -195,14 +197,17 @@ pub fn responses_turn_to_chat_body(parsed: &Value, supports_developer_role: bool
             .map(|t| {
                 obj(vec![
                     mem("type", Value::from("function")),
-                    mem(
-                        "function",
-                        obj(vec![
+                    mem("function", {
+                        let mut f = vec![
                             mem("name", member_or_null(t, "name")),
                             mem("description", member_or_null(t, "description")),
                             mem("parameters", member_or_null(t, "parameters")),
-                        ]),
-                    ),
+                        ];
+                        if let Some(strict) = member(t, "strict") {
+                            f.push(mem("strict", strict.clone()));
+                        }
+                        obj(f)
+                    }),
                 ])
             })
             .collect();
@@ -213,6 +218,14 @@ pub fn responses_turn_to_chat_body(parsed: &Value, supports_developer_role: bool
         && max_tokens.as_f64().is_some_and(|f| f != 0.0)
     {
         chat_body.push(mem("max_tokens", max_tokens.clone()));
+    }
+    if let Some(tc) = member(&parsed, "toolChoice") {
+        chat_body.push(mem("tool_choice", tc.clone()));
+    }
+    if let Some(Value::Object(extra)) = member(&parsed, "passthrough") {
+        for (key, value) in extra {
+            chat_body.push(mem(key, value.clone()));
+        }
     }
     let reasoning_effort = str_field(&parsed, "reasoningEffort");
     if !reasoning_effort.is_empty() {
@@ -360,6 +373,28 @@ mod tests {
         assert_eq!(
             responses_turn_to_chat_body(&value, false).to_json_string(),
             r#"{"messages":[{"content":"sys","role":"system"},{"content":"hello","role":"user"}],"model":"m","stream":false}"#
+        );
+    }
+
+    #[test]
+    fn tr2_envelope_allowed_tools_blank() {
+        let turn = parse_responses_turn(&parse(
+            r#"{"model":"m","input":"","temperature":0.5,"tool_choice":"required","parallel_tool_calls":false,"reasoning":{"effort":"none"},"previous_response_id":"resp_1"}"#,
+        ));
+        let value = turn.get("value").expect("value").clone();
+        let out = responses_turn_to_chat_body(&value, false).to_json_string();
+        assert!(out.contains(r#""content":"...""#), "{out}");
+        assert!(out.contains(r#""temperature":0.5"#), "{out}");
+        assert!(out.contains(r#""tool_choice":"required""#), "{out}");
+        assert!(out.contains(r#""reasoning_effort":"none""#), "{out}");
+        assert!(!out.contains("previous_response_id"), "{out}");
+        let bad = parse_responses_turn(&parse(
+            r#"{"model":"m","input":"hi","tools":[{"type":"function","name":"a"}],"tool_choice":{"type":"allowed_tools","mode":"auto","tools":[{"type":"function","name":"zzz"}]}}"#,
+        ));
+        assert!(
+            bad.to_json_string()
+                .contains("allowed_tools matched no declared tool"),
+            "{bad:?}"
         );
     }
 

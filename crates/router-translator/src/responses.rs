@@ -953,37 +953,99 @@ fn responses_effort(reasoning: &Value) -> Option<String> {
     if (is_obj(reasoning) || is_arr(reasoning)) && has(reasoning, "effort") {
         let effort_value = get(reasoning, "effort");
         let effort = str_or(&effort_value, "");
-        if matches!(
-            effort,
-            "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
-        ) {
+        // Go forwards any effort string ("none", unknown).
+        if !effort.is_empty() {
             return Some(effort.to_string());
         }
     }
     None
 }
 
+#[allow(clippy::items_after_statements)]
 fn responses_tools_to_internal(tools: &Value) -> Option<Value> {
     if !is_arr(tools) {
         return None;
     }
-    let mut out: Vec<Value> = Vec::new();
-    for t in items(tools) {
-        if !is_obj(&t) || str_or(&get(&t, "type"), "") != "function" {
-            continue;
+    fn collect(tools: &[Value], out: &mut Vec<Value>) {
+        for t in tools {
+            if !is_obj(t) {
+                continue;
+            }
+            match str_or(&get(t, "type"), "") {
+                "namespace" => {
+                    for key in ["tools", "functions", "items"] {
+                        if is_arr(&get(t, key)) {
+                            collect(&items(&get(t, key)), out);
+                        }
+                    }
+                }
+                "custom" => {
+                    let name = as_str(&get(t, "name")).unwrap_or("").to_string();
+                    let name = name.as_str();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let mut tool = obj(vec![mem("name", str_val(name))]);
+                    let desc = as_str(&get(t, "description")).unwrap_or("").to_string();
+                    let desc = desc.as_str();
+                    tool = with(
+                        &tool,
+                        "description",
+                        str_val(&format!("{desc} (custom tool: pass input as a string)")),
+                    );
+                    tool = with(
+                        &tool,
+                        "parameters",
+                        obj(vec![
+                            mem("type", str_val("object")),
+                            mem(
+                                "properties",
+                                obj(vec![mem(
+                                    "input",
+                                    obj(vec![mem("type", str_val("string"))]),
+                                )]),
+                            ),
+                        ]),
+                    );
+                    out.push(tool);
+                }
+                "function" => {
+                    // Flat or already-chat {function:{...}} shape.
+                    let inner = if is_obj(&get(t, "function")) {
+                        get(t, "function")
+                    } else {
+                        t.clone()
+                    };
+                    let name = as_str(&get(&inner, "name")).unwrap_or("").to_string();
+                    let name = name.as_str();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let mut tool = obj(vec![mem("name", str_val(name))]);
+                    if let Some(description) = as_str(&get(&inner, "description")) {
+                        tool = with(&tool, "description", str_val(description));
+                    }
+                    let mut params = coalesce(get(&inner, "parameters"), obj(Vec::new()));
+                    if !is_obj(&params) || str_or(&get(&params, "type"), "") != "object" {
+                        params = obj(vec![
+                            mem("type", str_val("object")),
+                            mem("properties", obj(Vec::new())),
+                        ]);
+                    } else if !has(&params, "properties") {
+                        params = with(&params, "properties", obj(Vec::new()));
+                    }
+                    tool = with(&tool, "parameters", params);
+                    if let Some(strict) = get(&inner, "strict").as_bool() {
+                        tool = with(&tool, "strict", Value::Bool(strict));
+                    }
+                    out.push(tool);
+                }
+                _ => {}
+            }
         }
-        let name = js_template(&coalesce(get(&t, "name"), str_val("")));
-        let mut tool = obj(vec![mem("name", str_val(&name))]);
-        if let Some(description) = as_str(&get(&t, "description")) {
-            tool = with(&tool, "description", str_val(description));
-        }
-        tool = with(
-            &tool,
-            "parameters",
-            coalesce(get(&t, "parameters"), obj(Vec::new())),
-        );
-        out.push(tool);
     }
+    let mut out: Vec<Value> = Vec::new();
+    collect(&items(tools), &mut out);
     if out.is_empty() {
         None
     } else {
@@ -1005,9 +1067,10 @@ fn reasoning_item_text(item: &Value) -> String {
         }
         out
     };
-    let mut content = texts(&get(item, "content"));
+    // Go: summary text wins over content text.
+    let mut content = texts(&get(item, "summary"));
     if content.is_empty() {
-        content = texts(&get(item, "summary"));
+        content = texts(&get(item, "content"));
     }
     content.join("\n")
 }
@@ -1091,12 +1154,22 @@ const SKIPPED_INPUT_ITEMS: [&str; 5] = [
 #[allow(clippy::too_many_lines)] // one recorded conversion pass
 fn responses_input_to_messages(input: &Value) -> Result<Vec<Value>, &'static str> {
     let input_items: Vec<Value> = if let Some(s) = as_str(input) {
+        // Go: blank input becomes "..." (upstream rejects empty).
+        let text = if s.trim().is_empty() { "..." } else { s };
         vec![obj(vec![
             mem("role", str_val("user")),
-            mem("content", str_val(s)),
+            mem("content", str_val(text)),
         ])]
     } else if is_arr(input) {
-        items(input)
+        let items = items(input);
+        if items.is_empty() {
+            vec![obj(vec![
+                mem("role", str_val("user")),
+                mem("content", str_val("...")),
+            ])]
+        } else {
+            items
+        }
     } else {
         vec![input.clone()]
     };
@@ -1125,12 +1198,11 @@ fn responses_input_to_messages(input: &Value) -> Result<Vec<Value>, &'static str
             continue;
         }
         if item_type == "function_call_output" || item_type == "custom_tool_call_output" {
-            let call_id = as_str(&get(item, "call_id"))
-                .unwrap_or("unknown")
-                .to_string();
+            let call_id = as_str(&get(item, "call_id")).unwrap_or("").to_string();
             let content = match as_str(&get(item, "output")) {
                 Some(s) => s.to_string(),
-                None => js_stringify(&coalesce(get(item, "output"), str_val(""))),
+                None if nullish(&get(item, "output")) => String::new(),
+                None => js_stringify(&get(item, "output")),
             };
             messages.push(obj(vec![
                 mem("role", str_val("tool")),
@@ -1140,14 +1212,25 @@ fn responses_input_to_messages(input: &Value) -> Result<Vec<Value>, &'static str
             continue;
         }
         if item_type == "function_call" || item_type == "custom_tool_call" {
-            let call_id = match as_str(&get(item, "call_id")) {
-                Some(s) => s.to_string(),
-                None => format!("call_{}", messages.len()),
-            };
-            let name = as_str(&get(item, "name")).unwrap_or("tool").to_string();
-            let arguments = if let Some(s) = as_str(&get(item, "arguments")) {
-                s.to_string()
-            } else if let Some(s) = as_str(&get(item, "input")) {
+            let call_id = as_str(&get(item, "call_id")).unwrap_or("").to_string();
+            let raw_name = as_str(&get(item, "name")).unwrap_or("").to_string();
+            let raw_name = raw_name.as_str();
+            let name = raw_name
+                .strip_prefix("functions.")
+                .unwrap_or(raw_name)
+                .to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let arguments = if item_type == "custom_tool_call" {
+                // Go wraps custom input as {"input": …}.
+                let input = get(item, "input");
+                if let Some(s) = as_str(&input) {
+                    js_stringify(&obj(vec![mem("input", str_val(s))]))
+                } else {
+                    js_stringify(&obj(vec![mem("input", input)]))
+                }
+            } else if let Some(s) = as_str(&get(item, "arguments")) {
                 s.to_string()
             } else {
                 js_stringify(&coalesce(get(item, "arguments"), obj(Vec::new())))
@@ -1249,8 +1332,67 @@ pub fn parse_responses_turn(body: &Value) -> Value {
         value = with(&value, "system", str_val(&system));
     }
     value = with(&value, "messages", Value::Array(messages));
-    if let Some(tools) = responses_tools_to_internal(&get(body, "tools")) {
+    let mut tools = responses_tools_to_internal(&get(body, "tools"));
+    // Go allowed_tools: fail-closed filter + mode mapping.
+    let choice = get(body, "tool_choice");
+    let mut tool_choice: Option<Value> = None;
+    if is_obj(&choice) && str_or(&get(&choice, "type"), "") == "allowed_tools" {
+        let allowed: Vec<String> = items(&get(&choice, "tools"))
+            .iter()
+            .filter_map(|t| as_str(&get(t, "name")).map(str::to_string))
+            .collect();
+        let kept: Vec<Value> = tools
+            .as_ref()
+            .map_or_default(items)
+            .into_iter()
+            .filter(|t| allowed.iter().any(|a| a == str_or(&get(t, "name"), "")))
+            .collect();
+        if kept.is_empty() {
+            return err_result("allowed_tools matched no declared tool");
+        }
+        tools = Some(Value::Array(kept));
+        tool_choice = Some(str_val(match str_or(&get(&choice, "mode"), "") {
+            "none" => "none",
+            "any" | "required" => "required",
+            _ => "auto",
+        }));
+    } else if has(body, "tool_choice") {
+        // Hosted pin relaxes to auto; others pass through.
+        let hosted = is_obj(&choice)
+            && !matches!(
+                str_or(&get(&choice, "type"), ""),
+                "function" | "auto" | "none" | "required" | ""
+            );
+        tool_choice = Some(if hosted {
+            str_val("auto")
+        } else {
+            choice.clone()
+        });
+    }
+    if let Some(tools) = tools {
         value = with(&value, "tools", tools);
+    }
+    if let Some(tc) = tool_choice {
+        value = with(&value, "toolChoice", tc);
+    }
+    // Chat-safe envelope passthrough (Go spreads envelope;
+    // store/previous_response_id/metadata stripped here so
+    // they cannot leak into the Zen gate transform).
+    let mut passthrough: Vec<(String, Value)> = Vec::new();
+    for key in [
+        "temperature",
+        "top_p",
+        "parallel_tool_calls",
+        "text",
+        "service_tier",
+        "max_completion_tokens",
+    ] {
+        if has(body, key) {
+            passthrough.push(mem(key, get(body, key)));
+        }
+    }
+    if !passthrough.is_empty() {
+        value = with(&value, "passthrough", obj(passthrough));
     }
     if is_num(&get(body, "max_output_tokens")) {
         value = with(&value, "maxTokens", get(body, "max_output_tokens"));

@@ -444,6 +444,8 @@ pub struct ActivityStore {
     next_id: i64,
     next_flight_id: i64,
     tz: Tz,
+    /// Unparseable persisted lines seen (A1: never silent loss).
+    corrupt_lines: std::cell::Cell<usize>,
 }
 
 impl ActivityStore {
@@ -469,6 +471,7 @@ impl ActivityStore {
             next_id: 1,
             next_flight_id: 1,
             tz,
+            corrupt_lines: std::cell::Cell::new(0),
         };
         let _ = std::fs::create_dir_all(&store.dir);
         store.load_rollups();
@@ -565,9 +568,16 @@ impl ActivityStore {
             use std::os::unix::fs::OpenOptionsExt as _;
             options.mode(0o600);
         }
-        if let Ok(mut handle) = options.open(file) {
-            use std::io::Write as _;
-            let _ = writeln!(handle, "{line}");
+        match options.open(&file) {
+            Ok(mut handle) => {
+                use std::io::Write as _;
+                if let Err(error) = writeln!(handle, "{line}") {
+                    tracing::warn!(%error, file = %file.display(), "activity append failed");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, file = %file.display(), "activity append failed");
+            }
         }
     }
 
@@ -686,6 +696,7 @@ impl ActivityStore {
                     continue;
                 }
                 let Some(event) = parse_event_line(line) else {
+                    self.corrupt_lines.set(self.corrupt_lines.get() + 1);
                     continue;
                 };
                 if event.id >= below_id {
@@ -706,6 +717,14 @@ impl ActivityStore {
             }
         }
         out
+    }
+
+    /// Unparseable persisted event lines seen since open.
+    /// A1 migration must reconcile this count, never skip
+    /// silently.
+    #[must_use]
+    pub fn corrupt_lines(&self) -> usize {
+        self.corrupt_lines.get()
     }
 
     /// Up to `limit` events in `window`, newest first.
@@ -744,8 +763,13 @@ impl ActivityStore {
             if let Ok(data) = std::fs::read(&file) {
                 let text = String::from_utf8_lossy(&data);
                 for line in text.split('\n') {
+                    if line.is_empty() {
+                        continue;
+                    }
                     if let Some(event) = parse_event_line(line) {
                         all.push(event);
+                    } else {
+                        self.corrupt_lines.set(self.corrupt_lines.get() + 1);
                     }
                 }
             }

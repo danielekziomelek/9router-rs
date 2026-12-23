@@ -1,12 +1,13 @@
 //! Anthropic request/response translation: translator sub-unit B
 //! (with [`crate::stream`]).
 //!
-//! Ported from [bansos-router-go](https://github.com/jamesandrs/bansos-router-go)
-//! `internal/protocols` (`ParseAnthropicRequest`,
-//! `OpenAiCompletionToAnthropicMessage`, `ImageToOpenAi`, and the
-//! `convertMessage`/`convertTools`/`convertToolChoice`/`mapStop`
-//! helpers) under rust-anything (`porting/README.md`).
-//! The `{ok, value|error}` envelope shape is the original's.
+//! Originally ported from bansos-router-go `internal/protocols`;
+//! TR4/TR5 re-source behavior from
+//! [9router-go](https://github.com/luqman-v1/9router-go)
+//! `internal/translator` @ `82f140b` (`TranslateClaudeToOpenAI`,
+//! `TranslateOpenAIToClaude`): thinking -> `reasoning_effort`,
+//! billing-header strip, validation shapes, usage cache split.
+//! The `{ok, value|error}` envelope shape is ours.
 
 use crate::responses::{
     as_str, coalesce, err_result, extract_reasoning_text, get, is_arr, is_num, is_obj, items,
@@ -15,13 +16,29 @@ use crate::responses::{
 };
 use crate::value::Value;
 
+/// Go `stripAnthropicBillingHeader`: leading
+/// `x-anthropic-billing-header:…` line (case-insensitive)
+/// removed per system block; it changes every Claude Code
+/// turn and splits the cached prefix.
+fn strip_billing_header(text: &str) -> &str {
+    let lower = text.to_ascii_lowercase();
+    if lower.starts_with("x-anthropic-billing-header:") {
+        match text.find('\n') {
+            Some(i) => &text[i + 1..],
+            None => "",
+        }
+    } else {
+        text
+    }
+}
+
 fn normalize_text(x: &Value) -> Option<String> {
     if nullish(x) {
         return None;
     }
     if let Some(s) = as_str(x) {
-        let t = js_trim(s);
-        return (!t.is_empty()).then(|| t.to_string());
+        let t = strip_billing_header(s);
+        return (!js_trim(t).is_empty()).then(|| t.to_string());
     }
     if is_arr(x) {
         let mut parts: Vec<String> = Vec::new();
@@ -29,14 +46,15 @@ fn normalize_text(x: &Value) -> Option<String> {
             if !is_obj(&b) {
                 continue;
             }
-            if let Some(t) = as_str(&get(&b, "text"))
-                && !t.is_empty()
-            {
-                parts.push(t.to_string());
+            if let Some(t) = as_str(&get(&b, "text")) {
+                let t = strip_billing_header(t);
+                if !t.is_empty() {
+                    parts.push(t.to_string());
+                }
             }
         }
-        let t = js_trim(&parts.join("\n\n")).to_string();
-        return (!t.is_empty()).then_some(t);
+        let t = parts.join("\n");
+        return (!js_trim(&t).is_empty()).then_some(t);
     }
     None
 }
@@ -124,10 +142,23 @@ fn convert_message(m: &Value) -> Option<Vec<Value>> {
         String::new()
     };
     match role.as_str() {
-        "system" | "developer" => Some(vec![obj(vec![
-            mem("role", str_val("system")),
-            mem("content", str_val(&content_text(&content))),
-        ])]),
+        "system" | "developer" => {
+            // Go: mid-conversation system becomes a user
+            // `<instructions>` turn; empty drops.
+            let text = content_text(&content);
+            let text = js_trim(&text);
+            if text.is_empty() {
+                Some(Vec::new())
+            } else {
+                Some(vec![obj(vec![
+                    mem("role", str_val("user")),
+                    mem(
+                        "content",
+                        str_val(&format!("<instructions>\n{text}\n</instructions>")),
+                    ),
+                ])])
+            }
+        }
         "tool" => {
             let id = coalesce(
                 coalesce(get(m, "tool_call_id"), get(m, "tool_use_id")),
@@ -252,12 +283,9 @@ fn convert_message(m: &Value) -> Option<Vec<Value>> {
                     mem("content", content_val),
                 ]));
             }
-            if result.is_empty() && no_tool_results {
-                result.push(obj(vec![
-                    mem("role", str_val("user")),
-                    mem("content", str_val("")),
-                ]));
-            }
+            let _ = no_tool_results;
+            // Go drops empty user turns instead of forwarding
+            // `user:""` (upstream 400 / cache split).
             Some(result)
         }
         _ => Some(vec![obj(vec![
@@ -274,19 +302,21 @@ fn convert_tools(tools: &Value) -> Option<Value> {
     let out: Vec<Value> = items(tools)
         .iter()
         .map(|t| {
+            let mut function = obj(vec![
+                mem("name", get(t, "name")),
+                mem("description", coalesce(get(t, "description"), str_val(""))),
+                mem(
+                    "parameters",
+                    coalesce(get(t, "input_schema"), obj(Vec::new())),
+                ),
+            ]);
+            // Go preserves boolean `strict`, drops non-bool.
+            if let Some(strict) = get(t, "strict").as_bool() {
+                function = with(&function, "strict", Value::Bool(strict));
+            }
             obj(vec![
                 mem("type", str_val("function")),
-                mem(
-                    "function",
-                    obj(vec![
-                        mem("name", get(t, "name")),
-                        mem("description", coalesce(get(t, "description"), str_val(""))),
-                        mem(
-                            "parameters",
-                            coalesce(get(t, "input_schema"), obj(Vec::new())),
-                        ),
-                    ]),
-                ),
+                mem("function", function),
             ])
         })
         .collect();
@@ -294,19 +324,73 @@ fn convert_tools(tools: &Value) -> Option<Value> {
 }
 
 fn convert_tool_choice(tc: &Value) -> Option<Value> {
+    // Go: string form passes through verbatim ("none" must
+    // not fold to auto); unknown object type -> "auto".
+    if let Some(s) = as_str(tc) {
+        return Some(str_val(s));
+    }
     if !is_obj(tc) {
         return None;
     }
     match str_or(&get(tc, "type"), "") {
-        "auto" => Some(str_val("auto")),
         "any" => Some(str_val("required")),
         "none" => Some(str_val("none")),
         "tool" => Some(obj(vec![
             mem("type", str_val("function")),
             mem("function", obj(vec![mem("name", get(tc, "name"))])),
         ])),
-        _ => None,
+        _ => Some(str_val("auto")),
     }
+}
+
+/// Go thinking -> `reasoning_effort` (`BudgetToLevel` midpoints).
+fn reasoning_effort(body: &Value) -> Option<String> {
+    let effort_of = |raw: &str| {
+        let eff = raw.to_ascii_lowercase();
+        if eff == "xhigh" || eff == "auto" {
+            "high".to_string()
+        } else {
+            eff
+        }
+    };
+    let thinking = get(body, "thinking");
+    if is_obj(&thinking) {
+        match str_or(&get(&thinking, "type"), "") {
+            "enabled" => {
+                let budget = get(&thinking, "budget_tokens").as_f64().unwrap_or(0.0);
+                let level = if budget <= 0.0 {
+                    "medium"
+                } else if budget <= 768.0 {
+                    "minimal"
+                } else if budget <= 4096.0 {
+                    "low"
+                } else if budget <= 16384.0 {
+                    "medium"
+                } else if budget <= 28672.0 {
+                    "high"
+                } else if budget <= 80384.0 {
+                    "xhigh"
+                } else {
+                    "max"
+                };
+                return Some(level.to_string());
+            }
+            "disabled" => return Some("none".to_string()),
+            "adaptive" => {
+                let eff_val = get(&get(body, "output_config"), "effort");
+                let eff = str_or(&eff_val, "");
+                return Some(if eff.is_empty() {
+                    "high".to_string()
+                } else {
+                    effort_of(eff)
+                });
+            }
+            _ => {}
+        }
+    }
+    let eff_val = get(&get(body, "output_config"), "effort");
+    let eff = str_or(&eff_val, "");
+    (!eff.is_empty()).then(|| effort_of(eff))
 }
 
 /// Parse a `/v1/messages` body into the `{ok, value|error}` envelope;
@@ -320,9 +404,6 @@ pub fn parse_anthropic_request(body: &Value) -> Value {
     let model = str_or(&get(body, "model"), "").to_string();
     if model.is_empty() {
         return err_result("missing required field: model");
-    }
-    if !is_num(&get(body, "max_tokens")) {
-        return err_result("missing required field: max_tokens");
     }
     if !is_arr(&get(body, "messages")) {
         return err_result("missing required field: messages");
@@ -344,18 +425,49 @@ pub fn parse_anthropic_request(body: &Value) -> Value {
     let mut chat_body = obj(vec![
         mem("model", str_val(&model)),
         mem("messages", Value::Array(out)),
-        mem("max_tokens", get(body, "max_tokens")),
         mem("stream", Value::Bool(stream)),
     ]);
+    // Go claudePositiveInt: whole number > 0 only; invalid or
+    // absent max_tokens is omitted (upstream default), never
+    // forwarded verbatim and never a translator 400.
+    if let Some(n) = get(body, "max_tokens").as_f64()
+        && n > 0.0
+        && n.fract() == 0.0
+        && n <= f64::from(i32::MAX)
+    {
+        chat_body = with(&chat_body, "max_tokens", get(body, "max_tokens"));
+    }
+    if let Some(effort) = reasoning_effort(body) {
+        chat_body = with(&chat_body, "reasoning_effort", str_val(&effort));
+    }
     if is_num(&get(body, "temperature")) {
         chat_body = with(&chat_body, "temperature", get(body, "temperature"));
     }
     if is_num(&get(body, "top_p")) {
         chat_body = with(&chat_body, "top_p", get(body, "top_p"));
     }
+    // Go claudeStopSequences: string -> [string]; array ->
+    // non-empty string members only.
     let ss = get(body, "stop_sequences");
-    if is_arr(&ss) && !items(&ss).is_empty() {
-        chat_body = with(&chat_body, "stop", ss);
+    let stop: Vec<Value> = if let Some(s) = as_str(&ss) {
+        if s.is_empty() {
+            Vec::new()
+        } else {
+            vec![str_val(s)]
+        }
+    } else if is_arr(&ss) {
+        items(&ss)
+            .into_iter()
+            .filter(|item| as_str(item).is_some_and(|s| !s.is_empty()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if !stop.is_empty() {
+        chat_body = with(&chat_body, "stop", Value::Array(stop));
+    }
+    if get(&get(body, "tool_choice"), "disable_parallel_tool_use").as_bool() == Some(true) {
+        chat_body = with(&chat_body, "parallel_tool_calls", Value::Bool(false));
     }
     if let Some(tools) = convert_tools(&get(body, "tools")) {
         chat_body = with(&chat_body, "tools", tools);
@@ -383,12 +495,78 @@ pub fn parse_anthropic_request(body: &Value) -> Value {
     ])
 }
 
+/// Close truncated JSON containers (string/escape aware):
+/// `{"x":1` repairs to `{"x":1}` like Go `SafeToolCallInput`.
+fn repair_truncated_json(s: &str) -> String {
+    let mut stack: Vec<char> = Vec::new();
+    let mut in_str = false;
+    let mut escaped = false;
+    for c in s.chars() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => in_str = true,
+            '{' | '[' => stack.push(c),
+            '}' | ']' => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    let mut out = s.to_string();
+    if in_str {
+        out.push('"');
+    }
+    while let Some(open) = stack.pop() {
+        out.push(if open == '{' { '}' } else { ']' });
+    }
+    out
+}
+
+/// Go usage split: cached tokens move out of `input_tokens`
+/// into `cache_read_input_tokens` (Claude Code sums them;
+/// leaving them in double-counts), creation preserved.
+#[allow(clippy::cast_possible_truncation)] // token counts, non-negative
+fn anthropic_usage(usage: &Value) -> Value {
+    let num = |v: Value| v.as_f64().unwrap_or(0.0);
+    let prompt = num(get(usage, "prompt_tokens"));
+    let cached = num(get(&get(usage, "prompt_tokens_details"), "cached_tokens"));
+    let creation = num(get(usage, "cache_creation_input_tokens"));
+    let input = (prompt - cached).max(0.0);
+    let mut members = vec![
+        mem("input_tokens", Value::from(input as i64)),
+        mem(
+            "output_tokens",
+            coalesce(get(usage, "completion_tokens"), Value::from(0_i64)),
+        ),
+    ];
+    if cached > 0.0 {
+        members.push(mem("cache_read_input_tokens", Value::from(cached as i64)));
+    }
+    if creation > 0.0 {
+        members.push(mem(
+            "cache_creation_input_tokens",
+            Value::from(creation as i64),
+        ));
+    }
+    obj(members)
+}
+
 /// Chat `finish_reason` -> Anthropic `stop_reason`.
 #[must_use]
 pub fn map_stop(reason: &str) -> &'static str {
     match reason {
         "length" => "max_tokens",
-        "tool_calls" | "function_call" => "tool_use",
+        "tool_calls" => "tool_use",
+        "content_filter" => "refusal",
         _ => "end_turn",
     }
 }
@@ -413,8 +591,20 @@ pub fn openai_completion_to_anthropic_message(resp: &Value, model: &str) -> Valu
     {
         text = s.to_string();
     }
-    let mut reasoning = String::new();
-    if text.is_empty() {
+    if text.is_empty() && is_arr(&get(&message, "content")) {
+        // Go extractContentString: text parts joined " ".
+        let parts: Vec<String> = items(&get(&message, "content"))
+            .iter()
+            .filter_map(|b| as_str(&get(b, "text")).map(str::to_string))
+            .collect();
+        text = parts.join(" ");
+    }
+    // Go: reasoning_content becomes a thinking block whether
+    // or not text is present.
+    let mut reasoning = as_str(&get(&message, "reasoning_content"))
+        .unwrap_or("")
+        .to_string();
+    if reasoning.is_empty() {
         reasoning = extract_reasoning_text(&message);
     }
     if !reasoning.is_empty() {
@@ -432,11 +622,18 @@ pub fn openai_completion_to_anthropic_message(resp: &Value, model: &str) -> Valu
     let tcs = get(&message, "tool_calls");
     if is_arr(&tcs) {
         for tc in items(&tcs) {
+            if str_or(&get(&get(&tc, "function"), "name"), "").is_empty() {
+                continue;
+            }
             let mut input = obj(Vec::new());
             let args = coalesce(get(&get(&tc, "function"), "arguments"), str_val("{}"));
             if let Some(s) = as_str(&args) {
                 if let Some(v) = parse_json(s) {
                     input = v;
+                } else if let Some(v) = parse_json(&repair_truncated_json(s)) {
+                    input = v;
+                } else if !s.trim().is_empty() {
+                    input = obj(vec![mem("raw", str_val(s))]);
                 }
             } else if let Some(v) = parse_json(&js_template(&args)) {
                 // JSON.parse(non-string) coerces to string first
@@ -452,10 +649,16 @@ pub fn openai_completion_to_anthropic_message(resp: &Value, model: &str) -> Valu
     }
     let usage = coalesce(get(resp, "usage"), obj(Vec::new()));
     let id_val = get(resp, "id");
-    let id_str = if nullish(&id_val) {
+    let raw_id = if nullish(&id_val) {
+        String::new()
+    } else {
+        js_template(&id_val)
+    };
+    let stripped = raw_id.strip_prefix("chatcmpl-").unwrap_or(&raw_id);
+    let id_str = if stripped.is_empty() || stripped == "chat" {
         format!("msg_{}", now_milli())
     } else {
-        format!("msg_{}", js_template(&id_val))
+        stripped.to_string()
     };
     let finish = coalesce(get(&choice, "finish_reason"), str_val("stop"));
     obj(vec![
@@ -466,19 +669,7 @@ pub fn openai_completion_to_anthropic_message(resp: &Value, model: &str) -> Valu
         mem("stop_reason", str_val(map_stop(&js_template(&finish)))),
         mem("stop_sequence", Value::Null),
         mem("content", Value::Array(content)),
-        mem(
-            "usage",
-            obj(vec![
-                mem(
-                    "input_tokens",
-                    coalesce(get(&usage, "prompt_tokens"), Value::from(0_i64)),
-                ),
-                mem(
-                    "output_tokens",
-                    coalesce(get(&usage, "completion_tokens"), Value::from(0_i64)),
-                ),
-            ]),
-        ),
+        mem("usage", anthropic_usage(&usage)),
     ])
 }
 
@@ -505,7 +696,36 @@ mod tests {
         )
         .expect("parse");
         let msg = openai_completion_to_anthropic_message(&resp, "m").to_json_string();
-        assert!(msg.contains(r#""id":"msg_x""#), "{msg}");
+        assert!(msg.contains(r#""id":"x""#), "{msg}");
         assert!(msg.contains(r#""stop_reason":"end_turn""#), "{msg}");
+    }
+
+    #[test]
+    fn tr4_thinking_billing_validation() {
+        let body = Value::parse(
+            "{\"model\":\"m\",\"max_tokens\":0,\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":8192},\"system\":\"x-anthropic-billing-header: v=1\\nYou are X\",\"stop_sequences\":\"END\",\"tool_choice\":{\"type\":\"auto\",\"disable_parallel_tool_use\":true},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"user\",\"content\":\"\"}]}",
+        )
+        .expect("parse");
+        let out = parse_anthropic_request(&body).to_json_string();
+        assert!(out.contains(r#""reasoning_effort":"medium""#), "{out}");
+        assert!(!out.contains("billing-header"), "{out}");
+        assert!(!out.contains(r#""max_tokens""#), "{out}");
+        assert!(out.contains(r#""stop":["END"]"#), "{out}");
+        assert!(out.contains(r#""parallel_tool_calls":false"#), "{out}");
+        assert!(!out.contains(r#""content":"""#), "{out}");
+    }
+
+    #[test]
+    fn tr5_usage_reasoning_id() {
+        let resp = Value::parse(
+            r#"{"id":"chatcmpl-x","choices":[{"message":{"content":"hi","reasoning_content":"why"},"finish_reason":"content_filter"}],"usage":{"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":80},"cache_creation_input_tokens":10}}"#,
+        )
+        .expect("parse");
+        let msg = openai_completion_to_anthropic_message(&resp, "m").to_json_string();
+        assert!(msg.contains(r#""id":"x""#), "{msg}");
+        assert!(msg.contains(r#""thinking":"why""#), "{msg}");
+        assert!(msg.contains(r#""stop_reason":"refusal""#), "{msg}");
+        assert!(msg.contains(r#""input_tokens":20"#), "{msg}");
+        assert!(msg.contains(r#""cache_read_input_tokens":80"#), "{msg}");
     }
 }

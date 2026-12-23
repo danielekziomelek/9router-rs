@@ -1359,15 +1359,40 @@ const CANONICAL_KEYS: &[&str] = &[
     "navVisibility",
 ];
 
+/// Legacy-import state for `doctor`: whether the one-way
+/// import already ran (marker present) and how many numbered
+/// backups sit in the data dir. Backups are never overwritten
+/// or pruned by the importer; the count only grows.
+#[must_use]
+pub fn legacy_import_state(data_dir: &Path) -> (bool, usize) {
+    let migrated = data_dir.join(".bansos-imported").exists();
+    let backups = std::fs::read_dir(data_dir).map_or(0, |entries| {
+        entries
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("config.json.bansos-backup")
+            })
+            .count()
+    });
+    (migrated, backups)
+}
+
 /// C1 legacy import: when `<data_dir>/config.json` is absent
 /// and `~/.bansos/config.json` exists, import it canonicalized
-/// (dual-read), leaving the legacy file untouched, a backup
-/// copy `config.json.bansos-backup` and marker
-/// `.bansos-imported` in the data dir. Returns log lines.
-/// No-op when canonical exists or legacy is absent/invalid.
+/// (dual-read), leaving the legacy file untouched, a numbered
+/// backup copy `config.json.bansos-backup[.N]` (never
+/// overwritten) and marker `.bansos-imported` in the data
+/// dir, all mode 0600 (the file can carry keys). Returns log
+/// lines. No-op when canonical exists, when the marker says
+/// the import already ran (a deleted canonical config is a
+/// deliberate reset, not a re-import trigger), or when legacy
+/// is absent/invalid.
 pub fn import_legacy_bansos_config(data_dir: &Path, home: Option<&Path>) -> Vec<String> {
     let canonical = config_file(data_dir);
-    if canonical.exists() {
+    if canonical.exists() || data_dir.join(".bansos-imported").exists() {
         return Vec::new();
     }
     let Some(home) = home else {
@@ -1407,15 +1432,26 @@ pub fn import_legacy_bansos_config(data_dir: &Path, home: Option<&Path>) -> Vec<
         return logs;
     }
     let body = format!("{{{}}}\n", kept.join(","));
-    if std::fs::write(data_dir.join("config.json.bansos-backup"), &content).is_ok()
-        && std::fs::write(&canonical, body).is_ok()
+    // Numbered backup: first free suffix, never overwrite an
+    // earlier backup (each import is a distinct pre-image).
+    let mut backup = data_dir.join("config.json.bansos-backup");
+    let mut suffix = 2;
+    while backup.exists() {
+        backup = data_dir.join(format!("config.json.bansos-backup.{suffix}"));
+        suffix += 1;
+    }
+    let backup_name = backup
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    if write_file_0600(&backup.to_string_lossy(), &content).is_ok()
+        && write_file_0600(&canonical.to_string_lossy(), body.as_bytes()).is_ok()
     {
-        let _ = std::fs::write(
-            data_dir.join(".bansos-imported"),
-            format!("imported from {}\n", legacy.display()),
+        let _ = write_file_0600(
+            &data_dir.join(".bansos-imported").to_string_lossy(),
+            format!("imported from {}\n", legacy.display()).as_bytes(),
         );
         logs.push(format!(
-            "imported legacy bansos config {} -> {} (backup config.json.bansos-backup)",
+            "imported legacy bansos config {} -> {} (backup {backup_name})",
             legacy.display(),
             canonical.display()
         ));
@@ -1876,6 +1912,38 @@ mod tests {
             import_legacy_bansos_config(&data, Some(&home)),
             Vec::<String>::new()
         );
+        assert_eq!(legacy_import_state(&data), (true, 1));
+        // Deleted canonical + marker present: deliberate reset,
+        // no resurrection, backup count unchanged.
+        std::fs::remove_file(config_file(&data)).expect("rm canonical");
+        assert_eq!(
+            import_legacy_bansos_config(&data, Some(&home)),
+            Vec::<String>::new()
+        );
+        assert!(!config_file(&data).exists());
+        assert_eq!(legacy_import_state(&data), (true, 1));
+        // Marker removed too: re-import takes a numbered
+        // backup, never overwriting the first pre-image.
+        std::fs::remove_file(data.join(".bansos-imported")).expect("rm marker");
+        let logs = import_legacy_bansos_config(&data, Some(&home));
+        assert!(
+            logs.iter()
+                .any(|l| l.contains("config.json.bansos-backup.2")),
+            "{logs:?}"
+        );
+        assert_eq!(legacy_import_state(&data), (true, 2));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for name in ["config.json", "config.json.bansos-backup"] {
+                let mode = std::fs::metadata(data.join(name))
+                    .expect("meta")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o600, "{name}");
+            }
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 
