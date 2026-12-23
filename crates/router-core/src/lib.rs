@@ -7,6 +7,7 @@
 
 pub mod config_store;
 pub mod pricing;
+pub mod sha256;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;

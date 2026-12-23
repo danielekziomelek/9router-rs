@@ -32,6 +32,7 @@ pub mod dashboard_usage;
 pub mod dashboard_writes;
 pub mod failover;
 pub mod health;
+pub mod keys;
 pub mod web_ui;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -174,6 +175,11 @@ struct AppState {
     config_file: std::path::PathBuf,
     data_dir: std::path::PathBuf,
     activity: Mutex<activity::ActivityStore>,
+    /// Client-key store (1a-i); `None` + `keys_error` when the
+    /// DB cannot open — keys routes then 500 honestly instead
+    /// of bricking the whole server.
+    keys: Mutex<Option<keys::KeyStore>>,
+    keys_error: Option<String>,
     /// Smart-router session pins (`combo:session`, TTL/cap in
     /// `combo_exec::SmartSticky`).
     smart_sticky: Mutex<combo_exec::SmartSticky>,
@@ -208,6 +214,10 @@ fn build_state(config: &Config) -> std::sync::Arc<AppState> {
         kilo_models.as_deref(),
         env("ROUTER_KILO_FREE_PACE_MS").as_deref(),
     );
+    let (keys_store, keys_error) = match keys::KeyStore::open(&config.data_dir) {
+        Ok(store) => (Some(store), None),
+        Err(error) => (None, Some(error)),
+    };
     std::sync::Arc::new(AppState {
         store: tokio::sync::Mutex::new(ZenIdentityStore::new(config.data_dir.clone())),
         catalog: Mutex::new(None),
@@ -229,6 +239,8 @@ fn build_state(config: &Config) -> std::sync::Arc<AppState> {
         catalog_ready: AtomicBool::new(false),
         catalog_refreshing: AtomicBool::new(false),
         activity: Mutex::new(activity::ActivityStore::open(&config.data_dir)),
+        keys: Mutex::new(keys_store),
+        keys_error,
         smart_sticky: Mutex::new(combo_exec::SmartSticky::new()),
     })
 }
@@ -296,8 +308,20 @@ fn routes(cfg: &mut web::ServiceConfig) {
     route!(cfg, "/api/system/restart", post api_system_restart);
     route!(cfg, "/api/provider-nodes", get api_provider_nodes, post api_gap_custom);
     route!(cfg, "/api/provider-nodes/", get api_provider_nodes);
-    route!(cfg, "/api/keys", get api_keys);
-    route!(cfg, "/api/keys/", get api_keys);
+    route!(cfg, "/api/keys", get api_keys, post api_keys_create);
+    route!(cfg, "/api/keys/", get api_keys, post api_keys_create);
+    // Static segments before /api/keys/{id} (Go route order).
+    route!(cfg, "/api/keys/bulk", delete api_keys_bulk_delete);
+    route!(cfg, "/api/keys/import", post api_keys_import);
+    route!(cfg, "/api/keys/{id}", put api_keys_update, delete api_keys_delete);
+    route!(cfg, "/api/keys/{id}/toggle", put api_keys_toggle);
+    route!(cfg, "/api/keys/{id}/rotate", post api_keys_rotate);
+    route!(cfg, "/api/keys/{id}/reset-quota", post api_keys_reset_quota);
+    route!(cfg, "/api/keys/{id}/models", get api_keys_models, put api_keys_models);
+    route!(cfg, "/api/keys/{id}/budget", get api_keys_budget);
+    route!(cfg, "/api/plans", get api_plans, post api_plans);
+    route!(cfg, "/api/plans/{id}", get api_plans, put api_plans, delete api_plans);
+    route!(cfg, "/api/plans/{id}/keys", get api_plans);
     route!(cfg, "/api/notifications", get api_notifications, post api_notifications_post);
     route!(cfg, "/api/notifications/", get api_notifications);
     route!(cfg, "/api/version", get api_version);
@@ -852,8 +876,164 @@ async fn api_provider_nodes() -> Json<Value> {
     Json(json!({ "nodes": [] }))
 }
 
-async fn api_keys() -> Json<Value> {
-    Json(json!([]))
+fn run_keys(req: &HttpRequest, state: &AppState, op: &str, id: &str, body: &str) -> Response {
+    // Pre-login loopback guard (Pax round-2 blocker): until
+    // the 1a-iii dashboard session exists, keys CRUD is
+    // reachable only from a loopback peer with a loopback
+    // Host and same-origin evidence. See keys::guard.
+    let header = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok());
+    if let Err(outcome) = keys::guard(
+        req.peer_addr().map(|a| a.ip()),
+        header("host"),
+        header("origin"),
+        header("referer"),
+        header("sec-fetch-site"),
+    ) {
+        return reply_response(
+            outcome.status,
+            Some("application/json"),
+            outcome.body.to_string().into_bytes(),
+        );
+    }
+    let outcome = match state.keys.lock() {
+        Ok(mut guard) => match guard.as_mut() {
+            Some(store) => keys::apply_op(
+                store,
+                op,
+                id,
+                body,
+                &keys::rfc3339_utc(now_ms()),
+                &keys::mint,
+            ),
+            None => keys::store_unavailable(state.keys_error.as_deref()),
+        },
+        Err(_) => keys::store_unavailable(Some("keys store lock poisoned")),
+    };
+    reply_response(
+        outcome.status,
+        Some("application/json"),
+        outcome.body.to_string().into_bytes(),
+    )
+}
+
+async fn api_keys(req: HttpRequest, State(state): State) -> Response {
+    run_keys(&req, &state, "list", "", "")
+}
+
+async fn api_keys_create(req: HttpRequest, State(state): State, body: String) -> Response {
+    run_keys(&req, &state, "create", "", &body)
+}
+
+async fn api_keys_bulk_delete(req: HttpRequest, State(state): State, body: String) -> Response {
+    run_keys(&req, &state, "bulk_delete", "", &body)
+}
+
+async fn api_keys_import(req: HttpRequest, State(state): State, body: String) -> Response {
+    run_keys(&req, &state, "import", "", &body)
+}
+
+async fn api_keys_delete(
+    req: HttpRequest,
+    State(state): State,
+    path: web::Path<String>,
+) -> Response {
+    run_keys(
+        &req,
+        &state,
+        "delete",
+        &dashboard_stub::unescape_segment(&path.into_inner()),
+        "",
+    )
+}
+
+async fn api_keys_update(
+    req: HttpRequest,
+    State(state): State,
+    path: web::Path<String>,
+    body: String,
+) -> Response {
+    run_keys(
+        &req,
+        &state,
+        "update",
+        &dashboard_stub::unescape_segment(&path.into_inner()),
+        &body,
+    )
+}
+
+async fn api_keys_toggle(
+    req: HttpRequest,
+    State(state): State,
+    path: web::Path<String>,
+    body: String,
+) -> Response {
+    run_keys(
+        &req,
+        &state,
+        "toggle",
+        &dashboard_stub::unescape_segment(&path.into_inner()),
+        &body,
+    )
+}
+
+async fn api_keys_rotate(
+    req: HttpRequest,
+    State(state): State,
+    path: web::Path<String>,
+) -> Response {
+    run_keys(
+        &req,
+        &state,
+        "rotate",
+        &dashboard_stub::unescape_segment(&path.into_inner()),
+        "",
+    )
+}
+
+async fn api_keys_reset_quota(
+    req: HttpRequest,
+    State(state): State,
+    path: web::Path<String>,
+) -> Response {
+    run_keys(
+        &req,
+        &state,
+        "reset_quota",
+        &dashboard_stub::unescape_segment(&path.into_inner()),
+        "",
+    )
+}
+
+async fn api_keys_models(
+    req: HttpRequest,
+    State(state): State,
+    path: web::Path<String>,
+) -> Response {
+    run_keys(
+        &req,
+        &state,
+        "models_get",
+        &dashboard_stub::unescape_segment(&path.into_inner()),
+        "",
+    )
+}
+
+async fn api_keys_budget(
+    req: HttpRequest,
+    State(state): State,
+    path: web::Path<String>,
+) -> Response {
+    run_keys(
+        &req,
+        &state,
+        "budget",
+        &dashboard_stub::unescape_segment(&path.into_inner()),
+        "",
+    )
+}
+
+async fn api_plans(req: HttpRequest, State(state): State) -> Response {
+    run_keys(&req, &state, "plans", "", "")
 }
 
 async fn api_notifications(State(state): State, uri: Uri) -> Response {
@@ -5564,9 +5744,13 @@ mod tests {
                 .configure(routes),
         )
         .await;
+        // The harness models the loopback dashboard caller
+        // (keys routes are loopback-only pre-login).
         let mut request = actix_web::test::TestRequest::default()
             .method(actix_web::http::Method::from_bytes(method.as_bytes()).expect("method"))
-            .uri(uri);
+            .uri(uri)
+            .peer_addr("127.0.0.1:12345".parse().expect("peer"))
+            .insert_header(("host", "127.0.0.1:20128"));
         if let Some(body) = body {
             request = request.set_payload(body.to_string());
         }

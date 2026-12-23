@@ -4,6 +4,39 @@
 
 ### Added
 
+- Client API keys, storage + dashboard CRUD (unit 1a-i;
+  enforcement is 1a-ii): keys now live in their own
+  `<data_dir>/keys.sqlite3` (0600, WAL), separate from the
+  activity DB so an activity rollback can never take
+  credentials with it, with a numbered 0600 snapshot before
+  every mutation (retention 3; a failed backup fails the
+  write). Secrets are minted server-side (`sk-` + 256-bit
+  hex), shown exactly once at create/rotate, and stored
+  only as a SHA-256 hash plus masked display — the list
+  always answers `key: ""`, which the dashboard already
+  handles (no reveal button, copy errors honestly instead
+  of copying the mask). Create/list/delete/bulk-delete
+  (per-key partial failure)/toggle/rotate/name+note edit
+  match the dashboard contract; rotate replaces the hash
+  in one statement so the old secret stops resolving on
+  the next lookup (no auth cache). Per-key governance
+  (quota/budget/rate limits/allowlists/plans/expiry) is
+  deliberately not stored yet: writes carrying it, and the
+  policy/models/budget/plans/import/reset-quota routes,
+  answer an explicit 501 named gap instead of silently
+  ignoring values nothing enforces. Caller-supplied
+  secrets/ids are rejected. `doctor` reports
+  `keys: N stored, M active` (counts only). Auth stays off
+  until 1a-ii enforcement lands; creating a key does not
+  yet gate `/v1/*`. Until dashboard login lands, the
+  keys API itself is loopback-only: non-loopback peers,
+  non-loopback `Host` headers (DNS rebinding) and
+  cross-origin browser requests are refused with 403,
+  while local tools (curl) keep working. Backup snapshots
+  coalesce within 60 seconds so a burst of edits cannot
+  rotate away every good backup, and `doctor` reports a
+  corrupt keys database as an explicit error.
+
 - Synced-catalog pricing from models.dev: the router now
   syncs list prices in the background (first pass 30s after
   serve, then every 24h, ETag-aware, 50MiB cap, plain

@@ -314,6 +314,7 @@ fn main() -> anyhow::Result<()> {
                 "{}",
                 router_server::catalog_sync::doctor_line(&config.data_dir)
             );
+            println!("{}", router_server::keys::doctor_line(&config.data_dir));
             print_stored_config(&config);
             for provider in router_providers::descriptors() {
                 println!(
