@@ -467,7 +467,6 @@ pub struct SecurityConfig {
     pub mode: String,
     pub allowed_upstreams: Vec<String>,
     pub allow_cross_provider_failover: bool,
-    pub unsafe_allow_non_loopback_bind: bool,
     pub dlp: String,
 }
 
@@ -541,7 +540,6 @@ fn default_security() -> SecurityConfig {
         mode: "normal".to_string(),
         allowed_upstreams: Vec::new(),
         allow_cross_provider_failover: true,
-        unsafe_allow_non_loopback_bind: false,
         dlp: "redact".to_string(),
     }
 }
@@ -842,8 +840,6 @@ pub fn normalize_security(raw: Option<&Json>) -> SecurityConfig {
         mode: mode.to_string(),
         allowed_upstreams: allowed,
         allow_cross_provider_failover: failover,
-        unsafe_allow_non_loopback_bind: field("unsafeAllowNonLoopbackBind")
-            == Some(&Json::Bool(true)),
         dlp: dlp.to_string(),
     }
 }
@@ -1828,9 +1824,8 @@ pub fn start_args(flags: Option<&Json>) -> Result<Vec<String>, String> {
         out.push("--bind".to_string());
         out.push(js_string(Some(bind)));
     }
-    if js_truthy(jsonv_get(flags, "unsafeAllowNonLoopback")) {
-        out.push("--unsafe-allow-non-loopback".to_string());
-    }
+    // unsafeAllowNonLoopback dropped 2026-12-23: no escape
+    // hatch while auth is off (bind gate in router-core).
     Ok(out)
 }
 
@@ -1873,6 +1868,14 @@ fn security_warnings(raw: Option<&Json>) -> Vec<String> {
             jsonv_string(raw_dlp)
         ));
     }
+    if jsonv_get(Some(raw), "unsafeAllowNonLoopbackBind").is_some() {
+        warnings.push(
+            "security.unsafeAllowNonLoopbackBind is dropped: non-loopback \
+             bind is refused while dashboard auth is off (no escape hatch); \
+             remove the setting"
+                .to_string(),
+        );
+    }
     warnings
 }
 
@@ -1889,7 +1892,21 @@ pub fn load_config_warnings(path: &str, content: Option<&[u8]>) -> Vec<String> {
     if !matches!(raw, Json::Object(_)) {
         return vec![invalid_object_warning(path)];
     }
-    security_warnings(jsonv_get(Some(&raw), "security"))
+    let mut warnings = security_warnings(jsonv_get(Some(&raw), "security"));
+    if let Some(Json::String(bind)) = jsonv_get(Some(&raw), "bind") {
+        match bind.parse::<std::net::IpAddr>() {
+            Err(_) => warnings.push(format!(
+                "bind {bind:?} is not an IP address (hostnames are rejected); \
+                 keeping loopback default"
+            )),
+            Ok(ip) if !ip.is_loopback() => warnings.push(format!(
+                "bind {bind} is non-loopback and will be refused while \
+                 dashboard auth is off"
+            )),
+            Ok(_) => {}
+        }
+    }
+    warnings
 }
 
 fn invalid_object_warning(path: &str) -> String {
@@ -2007,14 +2024,17 @@ mod tests {
         );
         assert_eq!(effective_bind(Some(br#"{"bind":5}"#), None), "5");
         let flags = parse_json(br#"{"port":1234,"unsafeAllowNonLoopback":true}"#).unwrap();
-        assert_eq!(
-            start_args(Some(&flags)).unwrap(),
-            ["--port", "1234", "--unsafe-allow-non-loopback"]
-        );
+        assert_eq!(start_args(Some(&flags)).unwrap(), ["--port", "1234"]);
         assert!(start_args(Some(&Json::Null)).is_err());
         let warnings = load_config_warnings("c.json", Some(br#"{"security":{"mode":"x"}}"#));
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("security.mode"));
+        let warnings = load_config_warnings(
+            "c.json",
+            Some(br#"{"security":{"unsafeAllowNonLoopbackBind":true}}"#),
+        );
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("dropped"), "{warnings:?}");
     }
 
     #[test]

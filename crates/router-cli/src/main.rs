@@ -64,6 +64,7 @@ fn pid_alive(pid: u32) -> bool {
 }
 
 fn start_bg(config: &Config) -> anyhow::Result<()> {
+    config.ensure_loopback_bind()?;
     if let Some((pid, _)) = read_pid(config)
         && pid_alive(pid)
     {
@@ -300,6 +301,13 @@ fn main() -> anyhow::Result<()> {
             let config = Config::from_env()?;
             println!("9router-rs {}", env!("CARGO_PKG_VERSION"));
             println!("bind:     {}", config.bind);
+            println!(
+                "bind gate: {}",
+                match config.ensure_loopback_bind() {
+                    Ok(()) => "loopback only (auth off) — ok".to_string(),
+                    Err(err) => format!("REFUSED — {err}"),
+                }
+            );
             println!("data dir: {}", config.data_dir.display());
             print_stored_config(&config);
             for provider in router_providers::descriptors() {

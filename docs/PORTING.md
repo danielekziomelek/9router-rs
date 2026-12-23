@@ -117,7 +117,7 @@ Zen/Kilo bansos improved logic stays, reachability-scoped only.
 | 9 | Combo failover/retry (`failover.rs` + forward driver) | shared forward path | F1: Go combos/resilience/modelbreaker decision cores recorded; error messages Go-shaped |
 | 10 | Activity store (`activity.rs` month JSONL + rollups) | stored state, usage reads Go-shaped | A1: Go usagetracker/db usage shape; dual-read/migrate existing activity files, no silent data loss |
 | 11 | Dashboard helpers (`dashboard.rs` relay/harness/usage extraction) | shared | absorbed by F1/A1; relay state dropped if no Go counterpart in scope |
-| 12 | Non-loopback bind gate (`unsafeAllowNonLoopbackBind` unenforced, auth off) | security | **decision pending Jayden**: refuse non-loopback (Pax lean) vs escape hatch; flagged, does not block units 1–11 |
+| 12 | Non-loopback bind gate (auth off) | security | **done 2026-12-23** Jayden decision: refuse non-loopback unconditionally while auth off; `unsafeAllowNonLoopbackBind` dropped (warning on load, removed from normalize/start-args); gate in `Config::ensure_loopback_bind`, enforced in `serve` + `start --bg`, doctor prints gate state; 0.0.0.0/:: refused, 127/8+::1 allowed |
 
 Ordering (Pax critique accepted 2026-12-22): combo execution
 fix jumps the queue — F1 acceptance is outcome-based: a combo

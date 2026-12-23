@@ -23,6 +23,11 @@
 
 ### Fixed
 
+- Non-loopback bind refused while dashboard auth is off (no
+  escape hatch; `unsafeAllowNonLoopbackBind` dropped with a
+  warning). Loopback only until keys/auth land.
+
+
 - Responses requests with a roleless message item are now refused
   locally with the exact `input[i].role` parameter named, instead
   of forwarding an empty role upstream; typeless items without

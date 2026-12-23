@@ -4484,6 +4484,7 @@ async fn responses(State(state): State, caller_headers: CallerHeaders, body: Str
 /// # Errors
 /// Returns the bind/serve IO error.
 pub fn serve(config: &Config) -> Result<(), router_core::Error> {
+    config.ensure_loopback_bind()?;
     health::start_stall_recorder();
     let state = build_state(config);
     let bind = config.bind;
