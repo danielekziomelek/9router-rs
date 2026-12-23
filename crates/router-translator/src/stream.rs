@@ -924,6 +924,7 @@ pub struct ResponsesEncoder {
     started: bool,
     finished: bool,
     response_id: String,
+    created_at: i64,
     next_index: i64,
     message: Option<RespTextItem>,
     reasoning: Option<RespTextItem>,
@@ -949,6 +950,7 @@ impl ResponsesEncoder {
             started: false,
             finished: false,
             response_id: format!("resp_{}{}", now_base36(), base36_of(seq)),
+            created_at: now_milli() / 1000,
             next_index: 0,
             message: None,
             reasoning: None,
@@ -1021,33 +1023,45 @@ impl ResponsesEncoder {
         responses_event_frame(type_, &data)
     }
 
-    /// Emit `response.created` + `response.in_progress`. `push` and
-    /// `finish` call it implicitly.
+    /// Go lazy start: `response.created`/`in_progress` wait for
+    /// the first chunk carrying a choice; usage-only and empty
+    /// chunks emit nothing. Explicit start is therefore a no-op.
     pub fn start(&mut self) -> Vec<String> {
-        let model = self.model.clone();
-        self.open(&model)
+        Vec::new()
     }
 
-    fn open(&mut self, model: &str) -> Vec<String> {
+    fn open(&mut self) -> Vec<String> {
         if self.started {
             return Vec::new();
         }
         self.started = true;
+        // Go responses_stream.go @82f140b exact shapes: created
+        // carries background/error/output, in_progress is minimal,
+        // neither carries model/usage.
         let created = obj(vec![mem(
             "response",
             obj(vec![
                 mem("id", str_val(&self.response_id)),
                 mem("object", str_val("response")),
-                mem("created_at", Value::from(now_milli() / 1000)),
+                mem("created_at", Value::from(self.created_at)),
                 mem("status", str_val("in_progress")),
-                mem("model", str_val(model)),
+                mem("background", Value::Bool(false)),
+                mem("error", Value::Null),
                 mem("output", Value::Array(Vec::new())),
-                mem("usage", Value::Null),
+            ]),
+        )]);
+        let in_progress = obj(vec![mem(
+            "response",
+            obj(vec![
+                mem("id", str_val(&self.response_id)),
+                mem("object", str_val("response")),
+                mem("created_at", Value::from(self.created_at)),
+                mem("status", str_val("in_progress")),
             ]),
         )]);
         vec![
             self.frame("response.created", &created),
-            self.frame("response.in_progress", &created),
+            self.frame("response.in_progress", &in_progress),
         ]
     }
 
@@ -1058,7 +1072,6 @@ impl ResponsesEncoder {
         if self.finished {
             return Vec::new();
         }
-        let mut out = self.start();
         if truthy(&get(chunk, "usage")) {
             self.usage_source = get(chunk, "usage");
         }
@@ -1069,8 +1082,15 @@ impl ResponsesEncoder {
             &mut self.saw_usage,
         );
         let Some(choice) = first_choice(chunk) else {
-            return out;
+            return Vec::new();
         };
+        if !self.started
+            && let Some(id) = as_str(&get(chunk, "id"))
+            && !id.is_empty()
+        {
+            self.response_id = format!("resp_{id}");
+        }
+        let mut out = self.open();
         let delta = choice_delta(&choice);
         if let Some(s) = as_str(&get(&choice, "finish_reason"))
             && !s.is_empty()
@@ -1257,8 +1277,7 @@ impl ResponsesEncoder {
             return Vec::new();
         }
         self.finished = true;
-        let model = self.model_or_unknown().to_string();
-        let mut out = self.open(&model);
+        let mut out = Vec::new();
         for index in self.call_order.clone() {
             let Some(call) = self.calls.get(&index) else {
                 continue;
@@ -1429,7 +1448,7 @@ impl ResponsesEncoder {
         let mut response = obj(vec![
             mem("id", str_val(&self.response_id)),
             mem("object", str_val("response")),
-            mem("created_at", Value::from(now_milli() / 1000)),
+            mem("created_at", Value::from(self.created_at)),
             mem(
                 "status",
                 str_val(if incomplete_reason.is_some() {
@@ -1469,8 +1488,7 @@ impl ResponsesEncoder {
             return Vec::new();
         }
         self.finished = true;
-        let model = self.model_or_unknown().to_string();
-        let mut out = self.open(&model);
+        let mut out = self.open();
         out.push(self.frame(
             "response.failed",
             &obj(vec![mem(
@@ -1478,7 +1496,7 @@ impl ResponsesEncoder {
                 obj(vec![
                     mem("id", str_val(&self.response_id)),
                     mem("object", str_val("response")),
-                    mem("created_at", Value::from(now_milli() / 1000)),
+                    mem("created_at", Value::from(self.created_at)),
                     mem("status", str_val("failed")),
                     mem("model", str_val(&self.model)),
                     mem("output", Value::Array(Vec::new())),
@@ -1494,14 +1512,6 @@ impl ResponsesEncoder {
             )]),
         ));
         out
-    }
-
-    fn model_or_unknown(&self) -> &str {
-        if self.model.is_empty() {
-            "unknown"
-        } else {
-            &self.model
-        }
     }
 
     fn append_text(&mut self, text: &str) -> Vec<String> {
@@ -2422,6 +2432,33 @@ mod tests {
         let joined = frames.concat();
         assert!(joined.contains("response.incomplete"), "{joined}");
         assert!(joined.contains("max_output_tokens"), "{joined}");
+    }
+
+    #[test]
+    fn responses_lazy_created_matches_go() {
+        // Go TranslateOpenAIToResponses @82f140b: usage-only /
+        // empty-choices chunks emit nothing; first choice chunk
+        // opens with resp_<chunk id>, created carries
+        // background/error/output, in_progress minimal.
+        let mut enc = ResponsesEncoder::new("m", None);
+        assert_eq!(enc.start().len(), 0);
+        let usage_only = Value::parse(
+            r#"{"id":"chatcmpl-9","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":1}}"#,
+        )
+        .expect("parse");
+        assert_eq!(enc.push(&usage_only).len(), 0);
+        let frames = enc.push(&chunk(r#"{"content":"hi"}"#, "null"));
+        let joined = frames.concat();
+        assert!(joined.contains(r#""id":"resp_chatcmpl-1""#), "{joined}");
+        assert!(joined.contains(r#""background":false"#), "{joined}");
+        assert!(joined.contains(r#""error":null"#), "{joined}");
+        assert!(!joined.contains(r#""model""#), "{joined}");
+        assert!(!joined.contains(r#""usage""#), "{joined}");
+        // Empty stream flush: terminal only, no created.
+        let mut enc = ResponsesEncoder::new("m", None);
+        let joined = enc.finish().concat();
+        assert!(!joined.contains("response.created"), "{joined}");
+        assert!(joined.contains("response.completed"), "{joined}");
     }
 
     #[test]

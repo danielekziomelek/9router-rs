@@ -125,6 +125,85 @@ fn tool_result_content(content: &Value) -> String {
     String::new()
 }
 
+/// Go `emptyToolInput`: nil, empty object, or blank/`{}`/`null`
+/// string carries no arguments.
+fn empty_tool_input(input: &Value) -> bool {
+    match input {
+        Value::Null | Value::Undefined => true,
+        Value::Object(members) => members.is_empty(),
+        Value::String(text) => matches!(js_trim(text), "" | "{}" | "null"),
+        _ => false,
+    }
+}
+
+/// Go `DropArgumentlessToolCalls` @82f140b, converted lane: a
+/// bare `tool_use` drops only when another call to the same
+/// tool in this conversation carries arguments (a tool only
+/// ever called bare survives); its paired `tool_result` /
+/// `web_search_tool_result` drops with it, never orphaned.
+fn drop_argumentless(messages: Vec<Value>) -> Vec<Value> {
+    use std::collections::HashSet;
+    let mut with_args: HashSet<String> = HashSet::new();
+    for m in &messages {
+        for b in items(&get(m, "content")) {
+            if str_or(&get(&b, "type"), "") == "tool_use" {
+                let name = str_or(&get(&b, "name"), "").to_string();
+                let name = name.as_str();
+                if !name.is_empty() && !empty_tool_input(&get(&b, "input")) {
+                    with_args.insert(name.to_string());
+                }
+            }
+        }
+    }
+    if with_args.is_empty() {
+        return messages;
+    }
+    let mut dropped: HashSet<String> = HashSet::new();
+    for m in &messages {
+        for b in items(&get(m, "content")) {
+            if str_or(&get(&b, "type"), "") == "tool_use"
+                && with_args.contains(str_or(&get(&b, "name"), ""))
+                && empty_tool_input(&get(&b, "input"))
+            {
+                let id = str_or(&get(&b, "id"), "").to_string();
+                let id = id.as_str();
+                if !id.is_empty() {
+                    dropped.insert(id.to_string());
+                }
+            }
+        }
+    }
+    messages
+        .into_iter()
+        .map(|m| {
+            let content = get(&m, "content");
+            if !is_arr(&content) {
+                return m;
+            }
+            let kept: Vec<Value> = items(&content)
+                .into_iter()
+                .filter(|b| {
+                    let ty = str_or(&get(b, "type"), "").to_string();
+                    let ty = ty.as_str();
+                    if ty == "tool_use"
+                        && with_args.contains(str_or(&get(b, "name"), ""))
+                        && empty_tool_input(&get(b, "input"))
+                    {
+                        return false;
+                    }
+                    if (ty == "tool_result" || ty == "web_search_tool_result")
+                        && dropped.contains(str_or(&get(b, "tool_use_id"), ""))
+                    {
+                        return false;
+                    }
+                    true
+                })
+                .collect();
+            with(&m, "content", Value::Array(kept))
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_lines)] // one recorded conversion pass
 fn convert_message(m: &Value) -> Option<Vec<Value>> {
     if !is_obj(m) {
@@ -415,7 +494,7 @@ pub fn parse_anthropic_request(body: &Value) -> Value {
             mem("content", str_val(&system)),
         ]));
     }
-    for m in items(&get(body, "messages")) {
+    for m in drop_argumentless(items(&get(body, "messages"))) {
         let Some(conv) = convert_message(&m) else {
             return err_result("unsupported message content");
         };
@@ -727,5 +806,20 @@ mod tests {
         assert!(msg.contains(r#""stop_reason":"refusal""#), "{msg}");
         assert!(msg.contains(r#""input_tokens":20"#), "{msg}");
         assert!(msg.contains(r#""cache_read_input_tokens":80"#), "{msg}");
+    }
+    #[test]
+    fn tr4_argumentless_drop_matches_go() {
+        // Go DropArgumentlessToolCalls @82f140b: bare Bash drops
+        // with its result when another Bash carries arguments;
+        // a tool only ever bare (TodoRead) survives.
+        let body = Value::parse(
+            r#"{"model":"m","max_tokens":16,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"a b"}]},{"role":"assistant","content":[{"type":"tool_use","id":"t2","name":"Bash","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":"missing required parameter"}]},{"role":"assistant","content":[{"type":"tool_use","id":"t3","name":"TodoRead","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t3","content":"[]"}]}]}"#,
+        )
+        .expect("parse");
+        let out = parse_anthropic_request(&body).to_json_string();
+        assert!(out.contains("ls"), "{out}");
+        assert!(!out.contains("missing required parameter"), "{out}");
+        assert!(!out.contains("t2"), "{out}");
+        assert!(out.contains("TodoRead"), "{out}");
     }
 }

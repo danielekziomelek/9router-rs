@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixed
+
+- Responses stream: `response.created` is lazy (first choice
+  chunk, Go shape/id), usage-only chunks emit nothing.
+- Anthropic lowering drops argumentless tool calls (with
+  their results) when the same tool elsewhere has arguments.
+
 ### Added
 
 - Legacy bansos config import: a `~/.bansos/config.json` is

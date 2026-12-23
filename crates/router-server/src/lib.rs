@@ -4219,11 +4219,6 @@ fn transform_anthropic_reply(
         }
     }
     let _ = content_type;
-    if !started {
-        for frame in encoder.start() {
-            out.push_str(&frame);
-        }
-    }
     let tail = match failed {
         Some(message) => encoder.fail(&message),
         None => encoder.finish(),
@@ -4377,7 +4372,6 @@ fn transform_responses_reply(
     // Go parity: ChatResponseToResponses receives no names there.
     encoder.set_custom_tool_names(custom_tool_names);
     let mut out = String::new();
-    let mut started = false;
     let mut failed: Option<String> = None;
     for frame in split_frames(&body) {
         let Some(data) = frame_data(&frame) else {
@@ -4389,23 +4383,12 @@ fn transform_responses_reply(
         let Ok(chunk) = TtValue::parse(&data) else {
             continue;
         };
-        if !started {
-            started = true;
-            for frame in encoder.start() {
-                out.push_str(&frame);
-            }
-        }
         let message = sse_error_message(&chunk);
         if !message.is_empty() {
             failed = Some(message);
             break;
         }
         for frame in encoder.push(&chunk) {
-            out.push_str(&frame);
-        }
-    }
-    if !started {
-        for frame in encoder.start() {
             out.push_str(&frame);
         }
     }
