@@ -1,4 +1,5 @@
-//! models.dev synced-catalog pricing sync: cache load at
+//! models.dev synced-catalog sync (pricing, modalities,
+//! limits): cache load at
 //! boot, background refresh off the request path, and the
 //! `doctor` source/staleness line.
 //!
@@ -19,10 +20,11 @@
 //! seeded cache still loads and prices, only the background
 //! refresh stops); failures retain the old snapshot and
 //! persist `lastError` into the cache so `doctor` can label
-//! it; pricing-only scope, but a foreign cache's
-//! `models`/`providers` sections are preserved verbatim
-//! across every rewrite (sync, failure, 304) — never
-//! clobbered with empty maps.
+//! it; a foreign cache section that cannot parse typed is
+//! preserved verbatim across every rewrite (sync, failure,
+//! 304) — never clobbered with empty maps; a successful
+//! sync's typed modalities/limits supersede the raw
+//! sections they replace.
 //!
 //! Keying honesty: seeds canonicalize `zen`/`oc` to
 //! `opencode`, so synced prices the Zen lane via models.dev
@@ -185,7 +187,8 @@ pub fn load_cache(data_dir: &Path) -> SyncedState {
 }
 
 /// Doctor line: source, cache path, syncedAt/staleness,
-/// price rows, malformed dropped, last error — with
+/// price/modality/limit rows, malformed dropped, last
+/// error — with
 /// absent/malformed/off states explicit. Read-only; the
 /// cache file is the state (the server persists
 /// `lastError` there), so doctor needs no running server.
@@ -269,9 +272,11 @@ fn doctor_line_inner(data_dir: &Path, now_ms: i64, disabled: bool) -> String {
         cache.last_error.clone()
     };
     format!(
-        "{source} cache {} {staleness} rows {} malformed {} last error: {last_error}",
+        "{source} cache {} {staleness} rows {} modalities {} limits {} malformed {} last error: {last_error}",
         path.display(),
         cache.synced.rows(),
+        cache.synced.modality_rows(),
+        cache.synced.limit_rows(),
         cache.synced.malformed,
     )
 }
@@ -445,10 +450,23 @@ async fn sync_inner(
         // Go sets the ETag from the response even when the
         // header is absent (clearing it); keep that.
         state.etag = new_etag;
+        // Typed rows supersede any raw foreign section; an
+        // aspect the new sync carries none of keeps the raw
+        // section preserved (no-clobber).
+        if !parsed.modalities.is_empty() {
+            state.models = None;
+        }
+        if !parsed.limits.is_empty() {
+            state.providers = None;
+        }
+        let modality_rows = parsed.modality_rows();
+        let limit_rows = parsed.limit_rows();
         state.pricing = Arc::new(parsed);
         persist(&state, data_dir);
         tracing::info!(
             rows = state.rows,
+            modality_rows,
+            limit_rows,
             malformed = state.malformed,
             "pricing catalog synchronized (models.dev)"
         );

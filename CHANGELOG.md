@@ -4,6 +4,25 @@
 
 ### Added
 
+- Synced-catalog modalities/limits (models.dev): the
+  background catalog sync now also ports input modalities
+  (vision/pdf/audio/video) and token limits, not just
+  pricing. `/api/models` capabilities gain pdf/videoInput
+  from the synced catalog (modalities only ever turn a
+  capability on), and context/output fill from synced
+  limits when the catalog row leaves them unset, before
+  the 128k/4k defaults; combos fold the same per-leaf
+  overlay. Cache `models`/`providers` sections are typed
+  (Go shape); a foreign section that cannot parse typed
+  is still preserved verbatim, never clobbered. Doctor
+  reports modality/limit row counts. Keying honesty is
+  unchanged: the Zen lane reads models.dev `opencode`
+  rows, and the Kilo lane keeps Go's keying gap
+  (kc/kilocode never reach models.dev `kilo` rows), so
+  synced modalities/limits do not cover the Kilo lane.
+  Caps/meta views and `/v1/models` do not read the synced
+  snapshot yet.
+
 - Dashboard login + bind revisit (unit 1a-iii): a fresh
   install gets a loopback-only setup wizard (set a
   password or explicitly skip); existing installs upgrade
