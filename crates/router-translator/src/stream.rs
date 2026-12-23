@@ -140,7 +140,7 @@ fn cache_write(
     (creation, in_prompt)
 }
 
-fn responses_usage(input: i64, output: i64, source: &Value) -> Value {
+pub(crate) fn responses_usage(input: i64, output: i64, source: &Value) -> Value {
     let prompt_details = get(source, "prompt_tokens_details");
     let input_details = get(source, "input_tokens_details");
     // GetCachedTokens: flat wins, then prompt details; the

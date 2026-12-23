@@ -845,6 +845,7 @@ pub(crate) fn next_resp_seq() -> i64 {
 
 /// Render a chat completion as a Responses response object.
 #[must_use]
+#[allow(clippy::too_many_lines)] // one response-object assembly, Go-shaped
 pub fn render_response(chat_json: &Value, model: &str) -> Value {
     let choices = get(chat_json, "choices");
     let choice = if is_arr(&choices) && !items(&choices).is_empty() {
@@ -865,7 +866,7 @@ pub fn render_response(chat_json: &Value, model: &str) -> Value {
         direct
     };
     let mut output: Vec<Value> = Vec::new();
-    if !text.is_empty() || tool_calls.is_empty() {
+    if !text.is_empty() {
         output.push(obj(vec![
             mem("type", str_val("message")),
             mem("status", str_val("completed")),
@@ -900,31 +901,51 @@ pub fn render_response(chat_json: &Value, model: &str) -> Value {
             ),
         ]));
     }
+    // Usage twin: Go ChatResponseToResponses replays through the
+    // stream translator, so non-stream usage is the stream
+    // toResponsesUsage shape (details, cache-write fold, zero
+    // prompt/completion/cached members), not a bare triple.
     let usage = coalesce(get(chat_json, "usage"), obj(Vec::new()));
-    let in_tok = coalesce(get(&usage, "prompt_tokens"), Value::from(0_i64));
-    let out_tok = coalesce(get(&usage, "completion_tokens"), Value::from(0_i64));
-    let total = usage_total(&usage, &in_tok, &out_tok);
+    let in_tok = go_int64(get(&usage, "prompt_tokens").as_f64().unwrap_or(0.0));
+    let out_tok = go_int64(get(&usage, "completion_tokens").as_f64().unwrap_or(0.0));
+    let usage = crate::stream::responses_usage(in_tok, out_tok, &usage);
     let seq = next_resp_seq();
     let id = format!("resp_{}{}", base36_of(now_milli()), base36_of(seq));
     #[allow(clippy::cast_precision_loss)]
     let created_at = go_int64(now_milli() as f64 / 1000.0);
-    obj(vec![
+    // Go applyFinishReasonIncomplete: length/content_filter
+    // turns are incomplete, not completed.
+    let finish_val = get(&choice, "finish_reason");
+    let finish = str_or(&finish_val, "");
+    let incomplete_reason = match finish {
+        "length" => Some("max_output_tokens"),
+        "content_filter" => Some("content_filter"),
+        _ => None,
+    };
+    let mut members = vec![
         mem("id", str_val(&id)),
         mem("object", str_val("response")),
         mem("created_at", Value::from(created_at)),
         mem("model", str_val(model)),
-        mem("status", str_val("completed")),
-        mem("output", Value::Array(output)),
-        mem("parallel_tool_calls", Value::Bool(true)),
         mem(
-            "usage",
-            obj(vec![
-                mem("input_tokens", in_tok),
-                mem("output_tokens", out_tok),
-                mem("total_tokens", total),
-            ]),
+            "status",
+            str_val(if incomplete_reason.is_some() {
+                "incomplete"
+            } else {
+                "completed"
+            }),
         ),
-    ])
+    ];
+    if let Some(reason) = incomplete_reason {
+        members.push(mem(
+            "incomplete_details",
+            obj(vec![mem("reason", str_val(reason))]),
+        ));
+    }
+    members.push(mem("output", Value::Array(output)));
+    members.push(mem("parallel_tool_calls", Value::Bool(true)));
+    members.push(mem("usage", usage));
+    obj(members)
 }
 
 // ---------- ParseResponsesTurn ----------

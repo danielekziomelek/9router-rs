@@ -9,6 +9,7 @@
 //! billing-header strip, validation shapes, usage cache split.
 //! The `{ok, value|error}` envelope shape is ours.
 
+use crate::dsml::extract_dsml_tool_calls;
 use crate::responses::{
     as_str, coalesce, err_result, extract_reasoning_text, get, is_arr, is_num, is_obj, items,
     js_stringify, js_template, js_trim, mem, now_milli, nullish, obj, parse_json, str_or, str_val,
@@ -959,7 +960,14 @@ pub fn parse_anthropic_request(body: &Value) -> Value {
 /// into `cache_read_input_tokens` (Claude Code sums them;
 /// leaving them in double-counts), creation preserved.
 #[allow(clippy::cast_possible_truncation)] // token counts, non-negative
-fn anthropic_usage(usage: &Value) -> Value {
+/// Pricing-cost (Go `StampCost`, types.go @ `82f140b`): a model
+/// priced at zero — every free lane this gateway serves
+/// (big-pickle, `cline-free/`, `-free`/`:free` catalog ids) — or
+/// one the tables do not price leaves `cost`/`cost_details`
+/// unset, so omission here is exact Go behavior, not a gap.
+/// Paid-model rate tables are not ported (named remainder in
+/// PORTING.md); no rate is ever invented.
+fn anthropic_usage(usage: &Value, _model: &str) -> Value {
     let num = |v: Value| v.as_f64().unwrap_or(0.0);
     let prompt = num(get(usage, "prompt_tokens"));
     let cached = num(get(&get(usage, "prompt_tokens_details"), "cached_tokens"));
@@ -1000,7 +1008,8 @@ pub fn map_stop(reason: &str) -> &'static str {
 /// no id) is nondeterministic in the original; recording normalized
 /// it.
 #[must_use]
-pub fn openai_completion_to_anthropic_message(resp: &Value, model: &str) -> Value {
+#[allow(clippy::too_many_lines)] // one recorded conversion pass
+pub fn openai_completion_to_anthropic_message(resp: &Value, _model: &str) -> Value {
     let choices = get(resp, "choices");
     let choice = if is_arr(&choices) && !items(&choices).is_empty() {
         coalesce(items(&choices)[0].clone(), obj(Vec::new()))
@@ -1023,6 +1032,14 @@ pub fn openai_completion_to_anthropic_message(resp: &Value, model: &str) -> Valu
             .collect();
         text = parts.join(" ");
     }
+    // Go DSML: strip inline DSML markup from prose, promote
+    // invokes to tool_use blocks after structured tool_calls.
+    let (cleaned_text, dsml_calls) = if text.is_empty() {
+        (text, Vec::new())
+    } else {
+        extract_dsml_tool_calls(&text)
+    };
+    let text = cleaned_text;
     // Go: reasoning_content becomes a thinking block whether
     // or not text is present.
     let mut reasoning = as_str(&get(&message, "reasoning_content"))
@@ -1084,6 +1101,24 @@ pub fn openai_completion_to_anthropic_message(resp: &Value, model: &str) -> Valu
             ]));
         }
     }
+    for call in &dsml_calls {
+        // Go: SafeToolCallInput(arguments), id "" (no minting),
+        // name as-is (no sanitizeToolArgs / proxy_ strip).
+        let mut input = obj(Vec::new());
+        if let Some(v) = parse_json(&call.arguments) {
+            input = v;
+        } else if let Some(v) = parse_json(&repair_truncated_json(&call.arguments)) {
+            input = v;
+        } else if !call.arguments.trim().is_empty() {
+            input = obj(vec![mem("raw", str_val(&call.arguments))]);
+        }
+        content.push(obj(vec![
+            mem("type", str_val("tool_use")),
+            mem("id", str_val("")),
+            mem("name", str_val(&call.name)),
+            mem("input", normalize_go_map(&input)),
+        ]));
+    }
     let usage = coalesce(get(resp, "usage"), obj(Vec::new()));
     let id_val = get(resp, "id");
     let raw_id = if nullish(&id_val) {
@@ -1098,6 +1133,17 @@ pub fn openai_completion_to_anthropic_message(resp: &Value, model: &str) -> Valu
         stripped.to_string()
     };
     let finish = coalesce(get(&choice, "finish_reason"), str_val("stop"));
+    // Model echo (Go `modelName`): upstream resp.model wins;
+    // empty falls back to claude-3-5-sonnet (JS MODEL_FALLBACK
+    // is "unknown" — Go wins). The caller-resolved id is not
+    // echoed over the upstream's own name.
+    let resp_model_val = get(resp, "model");
+    let resp_model = str_or(&resp_model_val, "");
+    let model = if resp_model.is_empty() {
+        "claude-3-5-sonnet"
+    } else {
+        resp_model
+    };
     obj(vec![
         mem("id", str_val(&id_str)),
         mem("type", str_val("message")),
@@ -1106,7 +1152,7 @@ pub fn openai_completion_to_anthropic_message(resp: &Value, model: &str) -> Valu
         mem("stop_reason", str_val(map_stop(&js_template(&finish)))),
         mem("stop_sequence", Value::Null),
         mem("content", Value::Array(content)),
-        mem("usage", anthropic_usage(&usage)),
+        mem("usage", anthropic_usage(&usage, model)),
     ])
 }
 

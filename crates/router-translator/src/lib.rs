@@ -10,6 +10,7 @@
 
 pub mod anthropic;
 pub mod caller_tools;
+pub mod dsml;
 pub mod json_string;
 pub mod ordered;
 pub mod responses;

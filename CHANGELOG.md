@@ -25,6 +25,13 @@
 
 ### Added
 
+- Anthropic responses promote inline DSML tool calls to
+  `tool_use` blocks and strip the markup from prose; model
+  echo follows the upstream response name.
+- Non-streaming Responses usage matches the streaming shape
+  (cache/reasoning details), and length-truncated turns
+  render as incomplete.
+
 - Anthropic requests carry image/document media and
   tool-result images, replay inline tool additions/removals,
   and non-streaming tool arguments are sanitized per tool
