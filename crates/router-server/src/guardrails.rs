@@ -38,6 +38,17 @@ pub const MAX_STATS_DAYS: i64 = 90;
 /// forward unscanned. The HTTP layer caps bodies below this
 /// today, so the guard is belt-and-braces.
 pub const MAX_SCAN_BODY: usize = 8 << 20;
+/// Audit retention (Rust-native follow-up): rows older than
+/// this many days are pruned (aligned with the 90-day stats
+/// window cap), and at most this many newest rows are kept.
+/// Pruning is best-effort/fail-open on insert and serve-open.
+pub const RETENTION_DAYS: i64 = 90;
+pub const MAX_LOG_ROWS: i64 = 10_000;
+/// Inbound resolution honesty: the tap target carries no
+/// provider/model/chain, so only global + apikey policies
+/// resolve inbound; provider/model/chain rows are stored
+/// (Go resolver parity) but never resolved on this path.
+pub const SCOPE_NOTE: &str = "inbound resolves global + apikey only; provider/model/chain policies are stored, not resolved inbound";
 
 const REDACT_MASK: &str = "[REDACTED]";
 
@@ -678,6 +689,7 @@ impl Policy {
             "createdAt": self.created_at,
             "updatedAt": self.updated_at,
             "effectiveAction": clamp_action(&configured),
+            "scopeNote": SCOPE_NOTE,
         })
     }
 }
@@ -1166,7 +1178,49 @@ impl Store {
                 ],
             )
             .map_err(|e| format!("insert guardrail log {}: {e}", log.detector))?;
+        // Retention is best-effort: a prune failure never
+        // fails the audit write (or the request behind it).
+        let _ = self.prune_logs_at(now_ms);
         Ok(())
+    }
+
+    /// Bounded audit retention: delete rows older than
+    /// `RETENTION_DAYS` and keep only the newest
+    /// `MAX_LOG_ROWS`. Returns rows deleted. Callers treat
+    /// failure as fail-open (audit never blocks traffic).
+    pub fn prune_logs_at(&self, now_ms: i64) -> Result<usize, String> {
+        let cutoff = crate::keys::rfc3339_utc(now_ms - RETENTION_DAYS * 86_400_000);
+        let aged = self
+            .conn
+            .execute(
+                "DELETE FROM guardrail_logs WHERE tenant_id = ?1 AND created_at < ?2",
+                rusqlite::params![TENANT, cutoff],
+            )
+            .map_err(|e| e.to_string())?;
+        let excess = self
+            .conn
+            .execute(
+                "DELETE FROM guardrail_logs WHERE tenant_id = ?1 AND id NOT IN \
+                 (SELECT id FROM guardrail_logs WHERE tenant_id = ?1 \
+                  ORDER BY created_at DESC, id DESC LIMIT ?2)",
+                rusqlite::params![TENANT, MAX_LOG_ROWS],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(aged + excess)
+    }
+
+    /// `(policies stored, policies enabled, audit logs)`.
+    pub fn counts(&self) -> Result<(i64, i64, i64), String> {
+        self.conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM guardrail_policies WHERE tenant_id = ?1), \
+                        (SELECT COUNT(*) FROM guardrail_policies \
+                         WHERE tenant_id = ?1 AND enabled = 1), \
+                        (SELECT COUNT(*) FROM guardrail_logs WHERE tenant_id = ?1)",
+                rusqlite::params![TENANT],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|e| e.to_string())
     }
 
     /// Newest first; out-of-range limit resets to 100 (Go
@@ -1236,6 +1290,53 @@ impl Store {
             totals.insert(detector, json!(count));
         }
         Ok(json!({"days": days, "totals": totals}))
+    }
+}
+
+/// `doctor` line: enabled state (typed, default off),
+/// policy/log counts, retention bound and the scope note.
+/// Read-only: never creates the store, never prints matched
+/// text or policy config.
+pub fn doctor_line(data_dir: &Path) -> String {
+    let raw: Map<String, Value> = std::fs::read(router_core::config_store::config_file(data_dir))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    let state = if guardrails_enabled(&raw) {
+        "on"
+    } else {
+        "off"
+    };
+    let head = format!("guardrails: {state} (log-only; warn/mask/block clamped to log_only)");
+    let tail = format!("audit retention {RETENTION_DAYS}d, max {MAX_LOG_ROWS} rows; {SCOPE_NOTE}");
+    let path = Store::db_path(data_dir);
+    if !path.exists() {
+        return format!("{head}, policies 0 enabled/0 stored, audit logs 0; {tail}");
+    }
+    let opened =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY);
+    let counts = opened.and_then(|conn| {
+        conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM guardrail_policies WHERE tenant_id = ?1), \
+                    (SELECT COUNT(*) FROM guardrail_policies \
+                     WHERE tenant_id = ?1 AND enabled = 1), \
+                    (SELECT COUNT(*) FROM guardrail_logs WHERE tenant_id = ?1)",
+            rusqlite::params![TENANT],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+    });
+    match counts {
+        Ok((stored, enabled, logs)) => {
+            format!("{head}, policies {enabled} enabled/{stored} stored, audit logs {logs}; {tail}")
+        }
+        Err(error) => format!("{head}, ERROR reading {}: {error}; {tail}", path.display()),
     }
 }
 
@@ -1617,6 +1718,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // one CRUD+logs+stats pass
     fn dashboard_crud_logs_stats_and_clamp_report() {
         let (store, dir) = temp_store("crud");
         let now = 1_767_225_600_000; // 2026-01-01T00:00:00Z-ish
@@ -1632,6 +1734,11 @@ mod tests {
         );
         assert_eq!(status, 200);
         assert_eq!(view["effectiveAction"], json!("log_only"));
+        assert!(
+            view["scopeNote"]
+                .as_str()
+                .is_some_and(|n| n.contains("apikey"))
+        );
         assert_eq!(view["tenantId"], json!("default"));
         let id = view["id"].as_str().expect("id").to_string();
         // Duplicate scope conflicts with Go's 409 envelope.
@@ -1718,6 +1825,57 @@ mod tests {
             now,
         );
         assert_eq!(list, json!([]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn retention_prunes_aged_rows_and_doctor_line_is_honest() {
+        let (store, dir) = temp_store("retention");
+        let now = 1_767_225_600_000i64;
+        let day = 86_400_000i64;
+        // Newest first: insert-time pruning at each row's own
+        // timestamp must not eat the aged seeds before the
+        // explicit prune below is measured.
+        for (id, at) in [
+            ("new", now),
+            ("edge", now - RETENTION_DAYS * day),
+            ("old", now - (RETENTION_DAYS + 1) * day),
+        ] {
+            let mut row = LogRow {
+                id: id.to_string(),
+                detector: "email".to_string(),
+                direction: "inbound".to_string(),
+                action: "log_only".to_string(),
+                ..LogRow::default()
+            };
+            // insert_log prunes best-effort at its now_ms; seed
+            // aged rows at their own time so they survive seeding.
+            store.insert_log(&mut row, at).expect("seed log");
+        }
+        assert_eq!(store.counts().expect("counts").2, 3);
+        let pruned = store.prune_logs_at(now).expect("prune");
+        assert_eq!(pruned, 1, "only the >90d row goes");
+        let kept: Vec<String> = store
+            .list_logs(10)
+            .expect("logs")
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(kept, ["new", "edge"]);
+        // Doctor: default off, counts, retention + scope note,
+        // no matched text / config material.
+        let line = doctor_line(&dir);
+        assert!(line.contains("guardrails: off (log-only"), "{line}");
+        assert!(line.contains("audit logs 2"), "{line}");
+        assert!(line.contains("retention 90d, max 10000 rows"), "{line}");
+        assert!(line.contains("global + apikey only"), "{line}");
+        // Enabled state reads the typed setting.
+        std::fs::write(
+            router_core::config_store::config_file(&dir),
+            br#"{"guardrailsEnabled":true}"#,
+        )
+        .expect("config");
+        assert!(doctor_line(&dir).contains("guardrails: on (log-only"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

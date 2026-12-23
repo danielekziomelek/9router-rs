@@ -4,6 +4,25 @@
 
 ### Fixed
 
+- Guardrails follow-ups: `doctor` now reports the
+  guardrails state (on/off, log-only clamp, policy and
+  audit-log counts, retention bound, scope note);
+  audit rows are retained 90 days / newest 10,000
+  (pruned best-effort on insert and serve-open,
+  fail-open); policy views carry a `scopeNote`
+  (inbound resolves global + API key only —
+  provider/model/chain policies are stored, not
+  resolved inbound); the Security panel no longer
+  claims enforcing/masking/blocking (warn/mask/block
+  are stored, effective action log only) and its
+  toggle defaults off like the typed setting.
+- RTK settings view: fresh installs showed RTK
+  Active/`standard` while doctor/effective were off —
+  the TokenSaver component defaulted on and read
+  `!== false`; it now defaults off and reads
+  `=== true`, matching the settings API
+  (`rtkEnabled: false` fresh, fixture-proven).
+
 - Caveman level persistence: switching level (e.g.
   `wenyan-ultra` back to `full`) now persists across
   restart. The settings write landed in nested

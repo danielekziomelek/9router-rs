@@ -252,7 +252,20 @@ fn build_state(config: &Config) -> std::sync::Arc<AppState> {
         Err(error) => (None, Some(error)),
     };
     let (guardrails_store, guardrails_error) = match guardrails::Store::open(&config.data_dir) {
-        Ok(store) => (Some(store), None),
+        Ok(store) => {
+            // Audit retention on serve-open (best-effort,
+            // fail-open; count only, never matched text).
+            match store.prune_logs_at(now_ms()) {
+                Ok(pruned) if pruned > 0 => {
+                    tracing::info!(pruned, "guardrails audit retention pruned rows");
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "guardrails audit retention prune failed");
+                }
+            }
+            (Some(store), None)
+        }
         Err(error) => (None, Some(error)),
     };
     std::sync::Arc::new(AppState {

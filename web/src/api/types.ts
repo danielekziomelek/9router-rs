@@ -333,6 +333,8 @@ export interface GuardrailPolicy {
   config: string
   createdAt: string
   updatedAt: string
+  effectiveAction?: string
+  scopeNote?: string
 }
 
 export interface LoginLockout {

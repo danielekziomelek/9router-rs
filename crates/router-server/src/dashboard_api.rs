@@ -1893,6 +1893,25 @@ mod tests {
     }
 
     #[test]
+    fn settings_view_rtk_default_false_matches_effective() {
+        // T1b device anomaly: fresh settings must read
+        // rtkEnabled false, matching doctor/effective
+        // default-off (UI defaults fixed to false likewise).
+        let view = settings_view(
+            &Map::new(),
+            &router_core::config_store::normalize_plugins(None),
+            &crate::auth::AuthSnapshot {
+                state: crate::auth::SetupState::Off,
+                fresh: false,
+                has_password: false,
+            },
+            false,
+        );
+        assert_eq!(view["rtkEnabled"], json!(false));
+        assert_eq!(view["guardrailsEnabled"], json!(false));
+    }
+
+    #[test]
     fn settings_overlay_strips_secrets_and_round_trips_unknown() {
         let view = settings_view(
             &raw(&json!({
