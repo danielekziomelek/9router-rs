@@ -51,6 +51,15 @@
   (dashboard-gated, sample never logged or stored),
   replacing the T1a 501 named gaps. Default off;
   all-off traffic is byte-identical.
+  Device PASS-with-anomaly 2026-12-23: filters 68
+  incl. `git-status`, rtk/test saved 92.7% (357 → 26
+  tokens), chats 200 off/on/bypass/disabled, sample
+  marker absent from log, real restore health 200.
+  Anomaly (open nit): fresh settings read
+  `rtkEnabled: true` / `standard` while `doctor`
+  reported `plugins: all off` — settings view vs
+  effective state inconsistent; default-off view not
+  claimed PASS pending Pax investigation.
 
 - Guardrails (log-only): inbound PII / prompt-injection /
   secrets detectors with policy CRUD and audit logs/stats
