@@ -1,15 +1,24 @@
-//! Usage/activity store, ported from bansos-router-go
-//! `internal/activity` (itself `src/daemon/activity.ts`).
+//! Usage/activity store. Reads are Go-shaped
+//! (9router-go `internal/handlers` usage views over these events);
+//! the JSONL persistence below is the pre-A1 format kept as the
+//! authoritative store during the A1 dual-write stage.
 //!
-//! Persistence format is the bansos one, under
-//! `<data_dir>/activity`: append-only month files
-//! `events-YYYY-MM.jsonl` (one JSON event per line, mode 0600) and
-//! per-month day rollups `usage-YYYY-MM.json`
-//! (`{"version":1,"days":{...}}`, written atomically). A legacy
-//! `<data_dir>/activity.json` is migrated on open and renamed
-//! `activity.json.migrated`. Day/month keys are local-time, as in
-//! the original; the local zone is read from `TZ`/`/etc/localtime`
-//! (`TZif`) since the standard library has no timezone database.
+//! Persistence under `<data_dir>/activity`: append-only month
+//! files `events-YYYY-MM.jsonl` (one JSON event per line, mode
+//! 0600), per-month day rollups `usage-YYYY-MM.json`, and (A1)
+//! `activity.sqlite3`, a rusqlite/bundled-SQLite dual-write store
+//! with Go-named tables (`usageHistory`/`usageDaily`/
+//! `requestDetails`, DDL-compatible columns; `tokens`/`meta`/
+//! daily payloads are 9router-rs shapes and credential columns
+//! stay empty — no verbatim content or keys are stored). JSONL
+//! is untouched by migration and stays authoritative until the
+//! read-switch unit after a device-verified dual-write release;
+//! rollback is deleting/renaming the DB or
+//! `ROUTER_ACTIVITY_DB=off`. A legacy `<data_dir>/activity.json`
+//! is migrated on open and renamed `activity.json.migrated`.
+//! Day/month keys are local-time (JS `usageDaily` dateKey
+//! behaviour; Go daily is UTC — stated divergence); the local
+//! zone is read from `TZ`/`/etc/localtime` (`TZif`).
 //!
 //! Recorded/diffed/gated in `porting/README.md`
 //! (`Stats`/`GetEvents`/`GetInFlight` window logic over imported
@@ -27,6 +36,19 @@ use serde_json::Value;
 
 const RECENT_CAP: usize = 2000;
 const IN_FLIGHT_TTL_MS: i64 = 120_000;
+/// Shape version stamped into SQLite `tokens`/`meta`/daily
+/// payloads (`_v`) so a future shape change is detectable on
+/// read; rows written before the marker read as version 0.
+const PAYLOAD_VERSION: i64 = 1;
+/// Runtime `busy_timeout` on the dual-write connection. The
+/// store mutex is held across `record`, so Go's 5000ms would
+/// stall every request path touching the store behind a
+/// locked DB; 100ms bounds that stall, then the insert fails,
+/// is counted+logged, and the JSONL record stands (Pax A1
+/// round 1). Open/backfill keeps 5000ms: the store is not yet
+/// shared then.
+const DB_BUSY_TIMEOUT_MS: i64 = 100;
+const DB_INIT_BUSY_TIMEOUT_MS: i64 = 5000;
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde skip_serializing_if shape
 fn f64_is_zero(value: &f64) -> bool {
@@ -469,8 +491,35 @@ pub struct ActivityStore {
     next_id: i64,
     next_flight_id: i64,
     tz: Tz,
-    /// Unparseable persisted lines seen (A1: never silent loss).
+    /// Unparseable persisted lines in the latest full scan
+    /// (A1: counted distinctly, never silent loss).
     corrupt_lines: std::cell::Cell<usize>,
+    /// A1 dual-write SQLite connection; `None` when disabled
+    /// (`ROUTER_ACTIVITY_DB=off`) or the DB could not open —
+    /// JSONL remains authoritative either way.
+    db: Option<rusqlite::Connection>,
+    db_state: String,
+    db_write_failures: usize,
+}
+
+/// A1 reconciliation snapshot for doctor / database stats.
+#[derive(Debug, Clone, Default)]
+pub struct DbReport {
+    pub state: String,
+    pub path: PathBuf,
+    pub sqlite_version: String,
+    pub history_rows: i64,
+    pub detail_rows: i64,
+    pub daily_rows: i64,
+    pub jsonl_events: usize,
+    pub corrupt_lines: usize,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub reconciled: bool,
+    pub backups: usize,
+    pub write_failures: usize,
+    pub size_bytes: u64,
+    pub reclaimable_bytes: u64,
 }
 
 impl ActivityStore {
@@ -497,11 +546,15 @@ impl ActivityStore {
             next_flight_id: 1,
             tz,
             corrupt_lines: std::cell::Cell::new(0),
+            db: None,
+            db_state: "absent".to_string(),
+            db_write_failures: 0,
         };
         let _ = std::fs::create_dir_all(&store.dir);
         store.load_rollups();
         store.migrate_legacy_file();
         store.load_recent();
+        store.init_db();
         store
     }
 
@@ -707,6 +760,7 @@ impl ActivityStore {
         }
         self.add_to_rollup(&event);
         self.append_event(&event);
+        self.db_insert(&event);
         self.save_rollups();
     }
 
@@ -728,8 +782,7 @@ impl ActivityStore {
                     continue;
                 }
                 let Some(event) = parse_event_line(line) else {
-                    self.corrupt_lines.set(self.corrupt_lines.get() + 1);
-                    continue;
+                    continue; // corrupt counted by full scans only
                 };
                 if event.id >= below_id {
                     continue;
@@ -790,7 +843,17 @@ impl ActivityStore {
     /// backup endpoint itself is not ported yet).
     #[must_use]
     pub fn get_all_events(&self) -> Vec<Event> {
+        let (all, corrupt) = self.scan_events();
+        self.corrupt_lines.set(corrupt);
+        all
+    }
+
+    /// Full JSONL scan: valid events oldest-first plus the
+    /// distinct corrupt-line count (quarantined, never dropped
+    /// silently; the lines stay on disk untouched).
+    fn scan_events(&self) -> (Vec<Event>, usize) {
         let mut all = Vec::new();
+        let mut corrupt = 0_usize;
         for file in self.list_files("events-", ".jsonl") {
             if let Ok(data) = std::fs::read(&file) {
                 let text = String::from_utf8_lossy(&data);
@@ -801,13 +864,13 @@ impl ActivityStore {
                     if let Some(event) = parse_event_line(line) {
                         all.push(event);
                     } else {
-                        self.corrupt_lines.set(self.corrupt_lines.get() + 1);
+                        corrupt += 1;
                     }
                 }
             }
         }
         all.sort_by_key(|event| event.id);
-        all
+        (all, corrupt)
     }
 
     /// Register an in-flight request (its id is ignored) and
@@ -855,7 +918,26 @@ impl ActivityStore {
         self.days.clear();
         self.dirty_months.clear();
         self.next_id = 1;
-        let result = std::fs::remove_dir_all(&self.activity_dir);
+        if let Some(conn) = &self.db
+            && let Err(error) = conn.execute_batch(
+                "DELETE FROM usageHistory; DELETE FROM requestDetails; DELETE FROM usageDaily",
+            )
+        {
+            self.db_write_failures += 1;
+            tracing::warn!(%error, "activity db clear failed");
+        }
+        // Remove JSONL/rollups only; the DB file stays (emptied
+        // above) so dual-write continues without a re-backfill.
+        let mut result = Ok(());
+        for file in self
+            .list_files("events-", ".jsonl")
+            .into_iter()
+            .chain(self.list_files("usage-", ".json"))
+        {
+            if let Err(error) = std::fs::remove_file(&file) {
+                result = Err(error);
+            }
+        }
         let _ = std::fs::create_dir_all(&self.dir);
         match result {
             Ok(()) => Ok(()),
@@ -924,6 +1006,9 @@ impl ActivityStore {
                     let _ = writeln!(handle, "{line}");
                 }
             }
+        }
+        for event in &accepted {
+            self.db_insert(event);
         }
         let count = i64::try_from(accepted.len()).unwrap_or(i64::MAX);
         if !accepted.is_empty() {
@@ -1007,8 +1092,257 @@ impl ActivityStore {
         if self.recent.len() > RECENT_CAP {
             self.recent = self.recent.split_off(self.recent.len() - RECENT_CAP);
         }
+        if let Some(conn) = &self.db {
+            let cutoff_text = rfc3339_ms(cutoff_ms);
+            let day = day_key_of(&self.tz, cutoff_ms);
+            let deleted = conn
+                .execute(
+                    "DELETE FROM usageHistory WHERE timestamp < ?1",
+                    rusqlite::params![cutoff_text],
+                )
+                .and_then(|_| {
+                    conn.execute(
+                        "DELETE FROM requestDetails WHERE timestamp < ?1",
+                        rusqlite::params![cutoff_text],
+                    )
+                })
+                .and_then(|_| {
+                    conn.execute(
+                        "DELETE FROM usageDaily WHERE dateKey < ?1",
+                        rusqlite::params![day],
+                    )
+                });
+            if let Err(error) = deleted {
+                self.db_write_failures += 1;
+                tracing::warn!(%error, "activity db prune failed");
+            }
+            // Daily rows for kept days are rebuilt from rollups.
+            for (day, bucket) in &self.days {
+                let data = daily_payload(bucket);
+                let _ = conn.execute(
+                    "INSERT INTO usageDaily(dateKey,data) VALUES(?1,?2)                      ON CONFLICT(dateKey) DO UPDATE SET data=excluded.data",
+                    rusqlite::params![day, data],
+                );
+            }
+        }
         self.save_rollups();
         (pruned.len(), carried)
+    }
+
+    // ---------- A1 rusqlite dual-write store ----------
+
+    fn db_file(&self) -> PathBuf {
+        self.activity_dir.join("activity.sqlite3")
+    }
+
+    /// Open/create the SQLite store, backfill from JSONL
+    /// idempotently (one transaction; crash = rollback, next
+    /// open resumes), and reconcile counts/sums. JSONL files
+    /// are never modified here. Failure leaves JSONL
+    /// authoritative and is surfaced via `db_state`/doctor,
+    /// never a silent empty store.
+    fn init_db(&mut self) {
+        if std::env::var_os("ROUTER_ACTIVITY_DB").is_some_and(|v| v == "off") {
+            self.db_state = "disabled (ROUTER_ACTIVITY_DB=off)".to_string();
+            return;
+        }
+        let _ = std::fs::create_dir_all(&self.activity_dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(
+                &self.activity_dir,
+                std::fs::Permissions::from_mode(0o700),
+            );
+        }
+        let file = self.db_file();
+        let fresh = !file.exists();
+        if fresh {
+            self.backup_jsonl();
+        }
+        match open_activity_db(&file) {
+            Ok(mut conn) => {
+                let (events, corrupt) = self.scan_events();
+                self.corrupt_lines.set(corrupt);
+                match backfill_db(&mut conn, &events, &self.days) {
+                    Ok(()) => {
+                        // Bound the record-path lock stall (see
+                        // DB_BUSY_TIMEOUT_MS) now the store is
+                        // about to be shared under its mutex.
+                        match conn
+                            .execute_batch(&format!("PRAGMA busy_timeout={DB_BUSY_TIMEOUT_MS}"))
+                        {
+                            Ok(()) => {
+                                self.db = Some(conn);
+                                self.db_state = "dual-write".to_string();
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "activity db busy_timeout failed; JSONL authoritative");
+                                self.db_state = format!("error: busy_timeout failed: {error}");
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "activity db backfill failed; JSONL authoritative");
+                        self.db_state = format!("error: backfill failed: {error}");
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, file = %file.display(), "activity db open failed; JSONL authoritative");
+                self.db_state = format!("error: {error}");
+            }
+        }
+        chmod_db_files(&file);
+    }
+
+    /// Numbered 0600 backups of the JSONL month files before
+    /// first DB creation; retention bound = 3 newest per file.
+    fn backup_jsonl(&self) {
+        let dir = self.activity_dir.join("backups");
+        for file in self.list_files("events-", ".jsonl") {
+            let Some(name) = file.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            if std::fs::create_dir_all(&dir).is_err() {
+                return;
+            }
+            let mut n = 1;
+            while dir.join(format!("{name}.bak{n}")).exists() {
+                n += 1;
+            }
+            let dest = dir.join(format!("{name}.bak{n}"));
+            if std::fs::copy(&file, &dest).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600));
+                }
+            }
+            // Retention: keep the 3 newest numbered backups.
+            let mut backups: Vec<PathBuf> = std::fs::read_dir(&dir).map_or_else(
+                |_| Vec::new(),
+                |entries| {
+                    entries
+                        .filter_map(Result::ok)
+                        .map(|e| e.path())
+                        .filter(|path| {
+                            path.file_name().is_some_and(|f| {
+                                f.to_string_lossy().starts_with(&format!("{name}.bak"))
+                            })
+                        })
+                        .collect()
+                },
+            );
+            backups.sort();
+            while backups.len() > 3 {
+                let _ = std::fs::remove_file(backups.remove(0));
+            }
+        }
+    }
+
+    fn backup_count(&self) -> usize {
+        std::fs::read_dir(self.activity_dir.join("backups"))
+            .map_or(0, |entries| entries.filter_map(Result::ok).count())
+    }
+
+    /// Mirror one event into SQLite; failure is logged and
+    /// counted, never loses the JSONL record and blocks it by
+    /// at most [`DB_BUSY_TIMEOUT_MS`] under a locked DB
+    /// (append-failure loss accepted-and-logged, per ledger).
+    fn db_insert(&mut self, event: &Event) {
+        // One transaction per record (history+detail+daily):
+        // three autocommit writes measured ~10x the JSONL-only
+        // record cost; batched it is one WAL commit.
+        let day = day_key_of(&self.tz, event.timestamp);
+        let bucket = self.days.get(&day).cloned();
+        let Some(conn) = &mut self.db else { return };
+        let result = (|| -> rusqlite::Result<()> {
+            let tx = conn.transaction()?;
+            insert_event_db(&tx, event)?;
+            if let Some(bucket) = bucket {
+                let data = daily_payload(&bucket);
+                tx.execute(
+                    "INSERT INTO usageDaily(dateKey,data) VALUES(?1,?2) \
+                     ON CONFLICT(dateKey) DO UPDATE SET data=excluded.data",
+                    rusqlite::params![day, data],
+                )?;
+            }
+            tx.commit()
+        })();
+        if let Err(error) = result {
+            self.db_write_failures += 1;
+            tracing::warn!(%error, failures = self.db_write_failures, "activity db insert failed");
+        }
+    }
+
+    /// Reconciliation snapshot: DB counts/sums vs the JSONL
+    /// scan. `reconciled` only when counts and token sums match.
+    #[must_use]
+    pub fn db_report(&self) -> DbReport {
+        let (events, corrupt) = self.scan_events();
+        let jsonl_input: i64 = events.iter().map(|e| e.input_tokens).sum();
+        let jsonl_output: i64 = events.iter().map(|e| e.output_tokens).sum();
+        let mut report = DbReport {
+            state: self.db_state.clone(),
+            path: self.db_file(),
+            sqlite_version: rusqlite::version().to_string(),
+            jsonl_events: events.len(),
+            corrupt_lines: corrupt,
+            backups: self.backup_count(),
+            write_failures: self.db_write_failures,
+            size_bytes: std::fs::metadata(self.db_file()).map_or(0, |m| m.len()),
+            ..DbReport::default()
+        };
+        if let Some(conn) = &self.db {
+            let row = conn.query_row(
+                "SELECT (SELECT COUNT(*) FROM usageHistory), \
+                        (SELECT COUNT(*) FROM requestDetails), \
+                        (SELECT COUNT(*) FROM usageDaily), \
+                        COALESCE((SELECT SUM(promptTokens) FROM usageHistory),0), \
+                        COALESCE((SELECT SUM(completionTokens) FROM usageHistory),0), \
+                        (SELECT freelist_count FROM pragma_freelist_count()), \
+                        (SELECT page_size FROM pragma_page_size())",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, i64>(6)?,
+                    ))
+                },
+            );
+            if let Ok((history, details, daily, input, output, freelist, page)) = row {
+                report.history_rows = history;
+                report.detail_rows = details;
+                report.daily_rows = daily;
+                report.input_tokens = input;
+                report.output_tokens = output;
+                report.reclaimable_bytes =
+                    u64::try_from(freelist.saturating_mul(page)).unwrap_or(0);
+                report.reconciled = usize::try_from(history).unwrap_or(usize::MAX) == events.len()
+                    && input == jsonl_input
+                    && output == jsonl_output;
+            }
+        }
+        report
+    }
+
+    /// Real `VACUUM` (Go `database_maintenance.go` parity);
+    /// returns `(size_bytes, reclaimable_bytes)` after.
+    pub fn vacuum_db(&mut self) -> (u64, u64) {
+        if let Some(conn) = &self.db
+            && let Err(error) = conn.execute_batch("VACUUM")
+        {
+            self.db_write_failures += 1;
+            tracing::warn!(%error, "activity db vacuum failed");
+        }
+        let report = self.db_report();
+        (report.size_bytes, report.reclaimable_bytes)
     }
 
     /// Rollup totals for `window` (`getUsage`).
@@ -1067,6 +1401,258 @@ impl ActivityStore {
         }
         stats
     }
+}
+
+/// RFC3339 UTC with millisecond precision (Go detail-row
+/// timestamp shape; history rows here use the same, stated
+/// divergence from Go's second-precision history stamps).
+fn rfc3339_ms(ts_ms: i64) -> String {
+    let days = ts_ms.div_euclid(86_400_000);
+    let rem = ts_ms.rem_euclid(86_400_000);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        rem / 3_600_000,
+        (rem / 60_000) % 60,
+        (rem / 1000) % 60,
+        rem % 1000
+    )
+}
+
+fn chmod_db_files(file: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let path = PathBuf::from(format!("{}{suffix}", file.display()));
+            if path.exists() {
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = file;
+}
+
+/// Open the A1 store with Go pragmas (`internal/db/client.go`:
+/// WAL, synchronous NORMAL, cache -8000, `foreign_keys` ON;
+/// single connection under the store mutex, so no pool).
+/// `busy_timeout` starts at Go's 5000 for DDL/backfill, then
+/// `init_db` drops it to [`DB_BUSY_TIMEOUT_MS`] for the
+/// record path. Schema is additive-only, Go-named tables with
+/// DDL-compatible columns; no settings/connections tables, so
+/// this is not a full Go database — stated precisely.
+fn open_activity_db(file: &Path) -> rusqlite::Result<rusqlite::Connection> {
+    let conn = rusqlite::Connection::open(file)?;
+    conn.execute_batch(&format!(
+        "PRAGMA journal_mode=WAL; \
+         PRAGMA busy_timeout={DB_INIT_BUSY_TIMEOUT_MS}; \
+         PRAGMA synchronous=NORMAL; \
+         PRAGMA temp_store=MEMORY; \
+         PRAGMA cache_size=-8000; \
+         PRAGMA foreign_keys=ON; \
+         CREATE TABLE IF NOT EXISTS usageHistory (\
+           id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL, \
+           provider TEXT, model TEXT, connectionId TEXT, apiKey TEXT, \
+           endpoint TEXT, promptTokens INTEGER DEFAULT 0, \
+           completionTokens INTEGER DEFAULT 0, cost REAL DEFAULT 0, \
+           status TEXT, tokens TEXT, meta TEXT, \
+           clientKey TEXT DEFAULT '', sessionTag TEXT DEFAULT '', \
+           tags TEXT DEFAULT ''); \
+         CREATE INDEX IF NOT EXISTS idx_uh_ts ON usageHistory(timestamp DESC); \
+         CREATE INDEX IF NOT EXISTS idx_uh_model ON usageHistory(model); \
+         CREATE INDEX IF NOT EXISTS idx_uh_analytics \
+           ON usageHistory(timestamp,provider,model,status,promptTokens,completionTokens,cost); \
+         CREATE TABLE IF NOT EXISTS usageDaily (\
+           dateKey TEXT PRIMARY KEY, data TEXT NOT NULL); \
+         CREATE TABLE IF NOT EXISTS requestDetails (\
+           id TEXT PRIMARY KEY, timestamp TEXT NOT NULL, provider TEXT, \
+           model TEXT, connectionId TEXT, status TEXT, data TEXT NOT NULL); \
+         CREATE INDEX IF NOT EXISTS idx_rd_ts ON requestDetails(timestamp DESC); \
+         CREATE INDEX IF NOT EXISTS idx_rd_provider ON requestDetails(provider); \
+         CREATE INDEX IF NOT EXISTS idx_rd_model ON requestDetails(model);"
+    ))?;
+    Ok(conn)
+}
+
+/// `usageDaily.data` payload: the day bucket plus the `_v`
+/// shape marker (see [`PAYLOAD_VERSION`]).
+fn daily_payload(bucket: &DayBucket) -> String {
+    let mut value = serde_json::to_value(bucket).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(object) = value.as_object_mut() {
+        object.insert("_v".to_string(), PAYLOAD_VERSION.into());
+    }
+    value.to_string()
+}
+
+/// One event into history+detail. Credential columns stay
+/// empty; `tokens`/`meta` carry only counters and routing
+/// labels already in the JSONL event — no bodies, no keys.
+fn insert_event_db(conn: &rusqlite::Connection, event: &Event) -> rusqlite::Result<()> {
+    let tokens = serde_json::json!({
+        "_v": PAYLOAD_VERSION,
+        "cachedTokens": event.cached_tokens,
+        "cacheCreationTokens": event.cache_creation_tokens,
+        "cacheCreation1hTokens": event.cache_creation_1h_tokens,
+        "reasoningTokens": event.reasoning_tokens,
+    })
+    .to_string();
+    let meta = serde_json::json!({
+        "_v": PAYLOAD_VERSION,
+        "kind": event.kind,
+        "requestedModel": event.requested_model,
+        "durationMs": event.duration_ms,
+        "statusCode": event.status_code,
+        "finishReason": event.finish_reason,
+        "toolCalls": event.tool_calls,
+        "failoverFrom": event.failover_from,
+        "client": event.client,
+    })
+    .to_string();
+    let stamp = rfc3339_ms(event.timestamp);
+    conn.execute(
+        "INSERT OR IGNORE INTO usageHistory(id,timestamp,provider,model,connectionId,\
+         apiKey,endpoint,promptTokens,completionTokens,cost,status,tokens,meta,\
+         clientKey,sessionTag,tags) \
+         VALUES(?1,?2,?3,?4,'','',?5,?6,?7,?8,?9,?10,?11,'','','')",
+        rusqlite::params![
+            event.id,
+            stamp,
+            event.upstream,
+            event.model,
+            event.kind,
+            event.input_tokens,
+            event.output_tokens,
+            event.cost,
+            event.status,
+            tokens,
+            meta,
+        ],
+    )?;
+    let data = go_marshal(event).unwrap_or_else(|| "{}".to_string());
+    conn.execute(
+        "INSERT INTO requestDetails(id,timestamp,provider,model,connectionId,status,data) \
+         VALUES(?1,?2,?3,?4,'',?5,?6) ON CONFLICT(id) DO NOTHING",
+        rusqlite::params![
+            event.id.to_string(),
+            stamp,
+            event.upstream,
+            event.model,
+            event.status,
+            data,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Idempotent backfill in one transaction: existing rows are
+/// kept (`INSERT OR IGNORE` / detail `DO NOTHING`, Go detail
+/// conflict semantics), so a crash mid-backfill rolls back and
+/// the next open resumes to the same state.
+fn backfill_db(
+    conn: &mut rusqlite::Connection,
+    events: &[Event],
+    days: &BTreeMap<String, DayBucket>,
+) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    for event in events {
+        insert_event_db(&tx, event)?;
+    }
+    for (day, bucket) in days {
+        let data = daily_payload(bucket);
+        tx.execute(
+            "INSERT INTO usageDaily(dateKey,data) VALUES(?1,?2) \
+             ON CONFLICT(dateKey) DO UPDATE SET data=excluded.data",
+            rusqlite::params![day, data],
+        )?;
+    }
+    tx.commit()
+}
+
+/// Doctor line for the A1 store: read-only, no migration side
+/// effect. Absent/corrupt/disabled states are explicit, never
+/// a silent empty store.
+#[must_use]
+pub fn doctor_line(data_dir: &Path) -> String {
+    if std::env::var_os("ROUTER_ACTIVITY_DB").is_some_and(|v| v == "off") {
+        return "activity db: disabled (ROUTER_ACTIVITY_DB=off), JSONL authoritative".to_string();
+    }
+    let activity_dir = data_dir.join("activity");
+    let file = activity_dir.join("activity.sqlite3");
+    if !file.exists() {
+        return format!(
+            "activity db: absent at {} (created on first serve, JSONL authoritative)",
+            file.display()
+        );
+    }
+    let opened =
+        rusqlite::Connection::open_with_flags(&file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY);
+    let conn = match opened {
+        Ok(conn) => conn,
+        Err(error) => {
+            return format!(
+                "activity db: ERROR opening {}: {error} (JSONL authoritative)",
+                file.display()
+            );
+        }
+    };
+    let counts = conn.query_row(
+        "SELECT (SELECT COUNT(*) FROM usageHistory), \
+                COALESCE((SELECT SUM(promptTokens) FROM usageHistory),0), \
+                COALESCE((SELECT SUM(completionTokens) FROM usageHistory),0)",
+        [],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        },
+    );
+    let (rows, input, output) = match counts {
+        Ok(values) => values,
+        Err(error) => {
+            return format!(
+                "activity db: ERROR reading {}: {error} (JSONL authoritative)",
+                file.display()
+            );
+        }
+    };
+    // Reconcile against the JSONL scan without opening the store.
+    let probe = ActivityStore {
+        dir: data_dir.to_path_buf(),
+        activity_dir: activity_dir.clone(),
+        recent: Vec::new(),
+        days: BTreeMap::new(),
+        dirty_months: BTreeSet::new(),
+        in_flight: HashMap::new(),
+        in_flight_seq: Vec::new(),
+        next_id: 1,
+        next_flight_id: 1,
+        tz: Tz::local(),
+        corrupt_lines: std::cell::Cell::new(0),
+        db: None,
+        db_state: String::new(),
+        db_write_failures: 0,
+    };
+    let (events, corrupt) = probe.scan_events();
+    let jsonl_input: i64 = events.iter().map(|e| e.input_tokens).sum();
+    let jsonl_output: i64 = events.iter().map(|e| e.output_tokens).sum();
+    let reconciled = usize::try_from(rows).unwrap_or(usize::MAX) == events.len()
+        && input == jsonl_input
+        && output == jsonl_output;
+    format!(
+        "activity db: sqlite {} {} rows {rows} jsonl {} corrupt {corrupt} backups {} {}",
+        rusqlite::version(),
+        file.display(),
+        events.len(),
+        probe.backup_count(),
+        if reconciled {
+            "reconciled"
+        } else {
+            "NOT reconciled (JSONL authoritative)"
+        }
+    )
 }
 
 /// One persisted event line, with the original's validation:
@@ -1254,6 +1840,190 @@ mod tests {
         assert_eq!(store.get_in_flight(1000 + 120_000).len(), 1);
         assert_eq!(store.get_in_flight(1000 + 120_001).len(), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a1_backfill_reconciles_and_is_idempotent() {
+        let dir = temp_dir("a1-backfill");
+        let activity = dir.join("activity");
+        std::fs::create_dir_all(&activity).unwrap();
+        let now = days_from_civil(2026, 12, 22) * 86_400_000 + 3_600_000;
+        let line = |id: i64| go_marshal(&event(id, now + id * 1000, "ok")).unwrap();
+        std::fs::write(
+            activity.join("events-2026-12.jsonl"),
+            format!("{}\nnot json\n{}\n", line(1), line(2)),
+        )
+        .unwrap();
+        {
+            let store = ActivityStore::open_with_tz(&dir, Tz::fixed(0));
+            let report = store.db_report();
+            assert_eq!(report.state, "dual-write");
+            assert_eq!(report.history_rows, 2);
+            assert_eq!(report.detail_rows, 2);
+            assert_eq!(report.jsonl_events, 2);
+            assert_eq!(report.corrupt_lines, 1);
+            assert!(report.reconciled, "{report:?}");
+            assert_eq!(report.backups, 1);
+            assert_ne!(report.sqlite_version, "");
+            // JSONL untouched by migration.
+            let text = std::fs::read_to_string(activity.join("events-2026-12.jsonl")).unwrap();
+            assert!(text.contains("not json"));
+        }
+        // Reopen: backfill resumes idempotently, no dup rows,
+        // no second backup set.
+        let store = ActivityStore::open_with_tz(&dir, Tz::fixed(0));
+        let report = store.db_report();
+        assert_eq!(report.history_rows, 2);
+        assert!(report.reconciled);
+        assert_eq!(report.backups, 1);
+        let doctor = doctor_line(&dir);
+        assert!(doctor.contains("reconciled"), "{doctor}");
+        assert!(doctor.contains("corrupt 1"), "{doctor}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a1_record_prune_vacuum_dual_write() {
+        let dir = temp_dir("a1-record");
+        let now = days_from_civil(2026, 12, 22) * 86_400_000 + 3_600_000;
+        let mut store = ActivityStore::open_with_tz(&dir, Tz::fixed(0));
+        for offset in [0, 1000] {
+            store.record(
+                Input {
+                    kind: "chat".to_string(),
+                    model: "big-pickle".to_string(),
+                    requested_model: "big-pickle".to_string(),
+                    upstream: "zen".to_string(),
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    status: "ok".to_string(),
+                    ..Input::default()
+                },
+                now + offset,
+            );
+        }
+        let report = store.db_report();
+        assert_eq!(report.history_rows, 2);
+        assert_eq!(report.daily_rows, 1);
+        assert!(report.reconciled, "{report:?}");
+        let (pruned, carried) = store.prune_before(now + 500, false);
+        assert_eq!((pruned, carried), (1, 15));
+        let report = store.db_report();
+        assert_eq!(report.history_rows, 1);
+        assert!(report.reconciled, "{report:?}");
+        let (size, reclaimable) = store.vacuum_db();
+        assert!(size > 0);
+        assert_eq!(reclaimable, 0);
+        // Clear empties both stores, dual-write continues.
+        store.clear().unwrap();
+        assert_eq!(store.db_report().history_rows, 0);
+        store.record(
+            Input {
+                kind: "chat".to_string(),
+                model: "m".to_string(),
+                upstream: "zen".to_string(),
+                status: "ok".to_string(),
+                ..Input::default()
+            },
+            now + 2000,
+        );
+        assert_eq!(store.db_report().history_rows, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a1_locked_db_bounds_record_stall_and_counts_failure() {
+        let dir = temp_dir("a1-locked");
+        let now = days_from_civil(2026, 12, 22) * 86_400_000 + 3_600_000;
+        let mut store = ActivityStore::open_with_tz(&dir, Tz::fixed(0));
+        // A second connection holds an exclusive write lock, as
+        // a stuck external writer would.
+        let locker = rusqlite::Connection::open(store.db_file()).unwrap();
+        locker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let started = std::time::Instant::now();
+        store.record(
+            Input {
+                kind: "chat".to_string(),
+                model: "big-pickle".to_string(),
+                upstream: "zen".to_string(),
+                input_tokens: 10,
+                output_tokens: 5,
+                status: "ok".to_string(),
+                ..Input::default()
+            },
+            now,
+        );
+        let elapsed = started.elapsed();
+        // Bounded by DB_BUSY_TIMEOUT_MS, nowhere near Go's 5s:
+        // the JSONL record stands, the DB insert is the loss.
+        assert!(
+            elapsed < std::time::Duration::from_millis(1500),
+            "record stalled {elapsed:?} behind locked DB"
+        );
+        assert_eq!(store.get_all_events().len(), 1);
+        let report = store.db_report();
+        assert_eq!(report.jsonl_events, 1);
+        assert_eq!(report.history_rows, 0);
+        assert_eq!(report.write_failures, 1);
+        locker.execute_batch("ROLLBACK").unwrap();
+        drop(locker);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a1_payload_version_and_local_datekey() {
+        // 2026-12-22T17:30:00.123Z is 2026-12-23 00:30 WIB:
+        // local dateKey (JS parity) buckets it on the 23rd
+        // where Go's UTC dateKey would use the 22nd, and the
+        // history stamp keeps millis (JS/detail shape) where
+        // Go history stamps are second-precision.
+        let dir = temp_dir("a1-tz");
+        let now = days_from_civil(2026, 12, 22) * 86_400_000 + 17 * 3_600_000 + 1_800_123;
+        let mut store = ActivityStore::open_with_tz(&dir, Tz::fixed(7 * 3600));
+        store.record(
+            Input {
+                kind: "chat".to_string(),
+                model: "big-pickle".to_string(),
+                upstream: "zen".to_string(),
+                input_tokens: 10,
+                output_tokens: 5,
+                status: "ok".to_string(),
+                ..Input::default()
+            },
+            now,
+        );
+        let conn = rusqlite::Connection::open(store.db_file()).unwrap();
+        let (stamp, tokens, meta): (String, String, String) = conn
+            .query_row(
+                "SELECT timestamp,tokens,meta FROM usageHistory",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(stamp, "2026-12-22T17:30:00.123Z");
+        for payload in [tokens, meta] {
+            let value: Value = serde_json::from_str(&payload).unwrap();
+            assert_eq!(value["_v"], PAYLOAD_VERSION, "{payload}");
+        }
+        let (day, data): (String, String) = conn
+            .query_row("SELECT dateKey,data FROM usageDaily", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(day, "2026-12-23");
+        let daily: Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(daily["_v"], PAYLOAD_VERSION);
+        assert_eq!(daily["requests"], 1);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a1_doctor_absent_is_explicit() {
+        let dir = temp_dir("a1-absent");
+        let line = doctor_line(&dir);
+        assert!(line.contains("absent"), "{line}");
+        assert!(line.contains("JSONL authoritative"), "{line}");
     }
 
     #[test]

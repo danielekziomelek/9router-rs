@@ -4,6 +4,21 @@
 
 ### Added
 
+- A1 activity SQLite dual-write: usage history now also
+  lands in a bundled-SQLite store
+  (`activity/activity.sqlite3`, Go-named
+  `usageHistory`/`usageDaily`/`requestDetails` tables),
+  backfilled idempotently from the existing JSONL with
+  numbered backups and doctor reconciliation
+  (`activity db: sqlite 3.55.0 … reconciled`). JSONL stays
+  authoritative this stage; rollback is deleting the DB or
+  `ROUTER_ACTIVITY_DB=off`. Database vacuum is real now and
+  stats report reclaimable bytes; backup import reports
+  activity sections as ignored instead of dropping them
+  silently. Record-path SQLite lock wait is bounded
+  (100ms, then counted+logged; JSONL stands) and
+  `tokens`/`meta`/daily payloads carry a `_v` shape marker.
+
 - Fusion/smart combo execution: `fusion` runs a capped
   panel (first 5 resolved members, beyond-cap skipped with a
   named log) in parallel and a judge model synthesizes one

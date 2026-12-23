@@ -30,6 +30,10 @@ btls = { version = "0.5.6", features = ["mlkem"] }
 btls-sys = { version = "0.5.6", features = ["mlkem"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 futures-core = "0.3.34"
+# A1 activity store (2026-12-23, resolved latest on crates.io):
+# bundled SQLite so Termux needs no system library; the Android
+# build-time PATH shim is documented in docs/PORTING.md.
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 thiserror = "2.0.21"

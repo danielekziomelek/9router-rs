@@ -2098,21 +2098,22 @@ fn dir_size_bytes(path: &std::path::Path) -> u64 {
         .sum()
 }
 
-fn database_sizes(state: &AppState) -> (u64, usize, Option<i64>, Option<i64>) {
+fn database_sizes(state: &AppState) -> (u64, usize, Option<i64>, Option<i64>, u64) {
     let config = std::fs::metadata(&state.config_file).map_or(0, |meta| meta.len());
     let activity = dir_size_bytes(&state.data_dir.join("activity"));
-    let (count, oldest, newest) = state
-        .activity
-        .lock()
-        .map_or((0, None, None), |store| store.inventory());
-    (config + activity, count, oldest, newest)
+    let (count, oldest, newest, reclaimable) =
+        state.activity.lock().map_or((0, None, None, 0), |store| {
+            let (count, oldest, newest) = store.inventory();
+            (count, oldest, newest, store.db_report().reclaimable_bytes)
+        });
+    (config + activity, count, oldest, newest, reclaimable)
 }
 
 async fn api_database_stats(State(state): State) -> Json<Value> {
-    let (size, count, oldest, newest) = database_sizes(&state);
+    let (size, count, oldest, newest, reclaimable) = database_sizes(&state);
     let mut view = json!({
         "databaseSizeBytes": size,
-        "reclaimableBytes": 0,
+        "reclaimableBytes": reclaimable,
         "requestDetailsCount": count,
         "usageHistoryCount": count,
     });
@@ -2257,13 +2258,16 @@ async fn api_database_prune_usage(State(state): State, uri: Uri, body: String) -
 }
 
 async fn api_database_vacuum(State(state): State) -> Json<Value> {
-    // Honest no-op: there is no SQLite database to vacuum;
-    // state is config.json plus append-only activity files.
-    let (size, _count, _oldest, _newest) = database_sizes(&state);
+    // A1: real VACUUM on the activity SQLite store (Go
+    // database_maintenance.go parity), then fresh sizes.
+    if let Ok(mut store) = state.activity.lock() {
+        store.vacuum_db();
+    }
+    let (size, _count, _oldest, _newest, reclaimable) = database_sizes(&state);
     Json(json!({
         "success": true,
         "databaseSizeBytes": size,
-        "reclaimableBytes": 0,
+        "reclaimableBytes": reclaimable,
     }))
 }
 
