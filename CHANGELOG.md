@@ -35,7 +35,17 @@
   while local tools (curl) keep working. Backup snapshots
   coalesce within 60 seconds so a burst of edits cannot
   rotate away every good backup, and `doctor` reports a
-  corrupt keys database as an explicit error.
+  corrupt keys database as an explicit error. Device PASS
+  2026-12-23 ~16:55 WIB (Termux, port 20128): stale pid
+  handled, start/health ok, empty list, bad-Host and
+  cross-origin Origin refusals 403, create/rotate shown
+  once, masked list (`key: ""`, `sk-a•••d5a4`), toggle
+  false/true, governance `tokenQuota` create 501,
+  `keys.sqlite3`/shm/wal/`bak.1` all `-rw-------`, doctor
+  `keys: 1 stored, 1 active (enforcement in 1a-ii)`,
+  delete ok, empty list, health ok. UI reveal/copy and
+  attestation/headSha were not in the pasted output and
+  are not claimed.
 
 - Synced-catalog pricing from models.dev: the router now
   syncs list prices in the background (first pass 30s after
