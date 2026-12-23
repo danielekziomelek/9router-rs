@@ -16,7 +16,16 @@
 //! Divergences (ledger in `docs/PORTING.md`): cache file
 //! mode 0600 (Go 0644); the `ETag` persists in the cache and
 //! is restored at boot (JS-like; Go loses it on restart);
-//! `ROUTER_CATALOG_SYNC=off` kill-switch (JS parity; the
+//! schema resync: a pre-modalities cache (prices present,
+//! modalities/limits empty, no `schemaVersion` stamp)
+//! resyncs promptly and unconditionally — its persisted
+//! `ETag` is not sent, so a 304 cannot keep the empty
+//! sections forever (JS gates `if-none-match` on
+//! `fileVersion === CATALOG_VERSION`; Go never restores
+//! the `ETag`). A successful sync stamps the current
+//! schema; a failed heal keeps the old snapshot/stamp and
+//! retries on the normal 24h cadence or next boot, never
+//! in a loop. `ROUTER_CATALOG_SYNC=off` kill-switch (JS parity; the
 //! seeded cache still loads and prices, only the background
 //! refresh stops); failures retain the old snapshot and
 //! persist `lastError` into the cache so `doctor` can label
@@ -46,6 +55,11 @@ use router_providers::zen_catalog::MODELS_DEV_URL;
 pub const CACHE_FILE: &str = "model-catalog.json";
 /// First background sync delay after boot (Go 30s).
 pub const FIRST_SYNC_DELAY: Duration = Duration::from_secs(30);
+/// First sync delay when the loaded cache is pre-schema:
+/// heal promptly instead of waiting out the boot delay
+/// (and never the 24h TTL). Once per boot; failures fall
+/// back to the normal cadence.
+pub const SCHEMA_RESYNC_DELAY: Duration = Duration::from_secs(2);
 /// Refresh cadence after the first sync (Go 24h).
 pub const SYNC_INTERVAL: Duration = Duration::from_hours(24);
 /// Response body cap (Go 50MiB `LimitReader`; here an
@@ -63,6 +77,7 @@ pub struct SyncedState {
     pub last_sync: Option<String>,
     pub last_error: String,
     pub etag: Option<String>,
+    pub schema_version: Option<u64>,
     pub rows: usize,
     pub malformed: usize,
     /// Foreign cache sections preserved verbatim across
@@ -79,6 +94,7 @@ impl Default for SyncedState {
             last_sync: None,
             last_error: String::new(),
             etag: None,
+            schema_version: None,
             rows: 0,
             malformed: 0,
             models: None,
@@ -98,6 +114,7 @@ impl SyncedState {
             last_sync,
             last_error: cache.last_error,
             etag: cache.etag,
+            schema_version: cache.schema_version,
             rows,
             malformed,
             models: cache.models,
@@ -110,10 +127,28 @@ impl SyncedState {
         CatalogCache {
             synced: (*self.pricing).clone(),
             etag: self.etag.clone(),
+            schema_version: self.schema_version,
             last_error: self.last_error.clone(),
             models: self.models.clone(),
             providers: self.providers.clone(),
         }
+    }
+    /// Pre-schema cache (see
+    /// `CatalogCache::needs_schema_resync`): the next sync
+    /// must be unconditional and prompt.
+    #[must_use]
+    pub fn needs_schema_resync(&self) -> bool {
+        self.to_cache().needs_schema_resync()
+    }
+}
+
+/// Delay before the first background sync: prompt when
+/// the boot cache is pre-schema, Go's 30s otherwise.
+#[must_use]
+pub fn first_sync_delay(synced: &Mutex<SyncedState>) -> Duration {
+    match synced.lock() {
+        Ok(state) if state.needs_schema_resync() => SCHEMA_RESYNC_DELAY,
+        _ => FIRST_SYNC_DELAY,
     }
 }
 
@@ -163,6 +198,13 @@ pub fn load_cache(data_dir: &Path) -> SyncedState {
     match CatalogCache::parse_cache(&body) {
         Ok(cache) => {
             let state = SyncedState::from_cache(cache);
+            if state.needs_schema_resync() {
+                tracing::warn!(
+                    path = %path.display(),
+                    rows = state.rows,
+                    "pricing catalog cache is pre-schema (modalities/limits empty); unconditional resync scheduled"
+                );
+            }
             tracing::info!(
                 path = %path.display(),
                 rows = state.rows,
@@ -271,8 +313,19 @@ fn doctor_line_inner(data_dir: &Path, now_ms: i64, disabled: bool) -> String {
     } else {
         cache.last_error.clone()
     };
+    let schema = if cache.needs_schema_resync() {
+        if disabled {
+            " schema pre-modalities (modalities/limits empty; resync pending but sync off)"
+        } else {
+            " schema pre-modalities (modalities/limits empty; unconditional resync on serve)"
+        }
+    } else if cache.schema_version.is_some() {
+        " schema current"
+    } else {
+        ""
+    };
     format!(
-        "{source} cache {} {staleness} rows {} modalities {} limits {} malformed {} last error: {last_error}",
+        "{source} cache {} {staleness} rows {} modalities {} limits {} malformed {}{schema} last error: {last_error}",
         path.display(),
         cache.synced.rows(),
         cache.synced.modality_rows(),
@@ -355,13 +408,45 @@ async fn sync_once_at(
             return Err("sync already in progress".to_string());
         }
         state.running = true;
-        state.etag.clone()
+        if state.needs_schema_resync() {
+            // JS parity: only ask for a 304 when the file
+            // schema is current; a pre-schema cache must
+            // rebuild even if upstream is unchanged.
+            tracing::info!(
+                rows = state.rows,
+                "pricing catalog schema resync: unconditional fetch (ETag withheld)"
+            );
+            None
+        } else {
+            state.etag.clone()
+        }
     };
     let result = sync_inner(synced, data_dir, url, etag.as_deref()).await;
     if let Ok(mut state) = synced.lock() {
         state.running = false;
     }
     result
+}
+
+fn handle_not_modified(
+    synced: &Mutex<SyncedState>,
+    data_dir: &Path,
+    fail: &impl Fn(String) -> String,
+) -> Result<(), String> {
+    let heal_pending = synced.lock().is_ok_and(|state| state.needs_schema_resync());
+    if heal_pending {
+        return Err(fail(
+            "catalog sync 304 during schema resync; keeping previous snapshot".to_string(),
+        ));
+    }
+    tracing::info!("pricing catalog not modified (304)");
+    if let Ok(mut state) = synced.lock()
+        && !state.last_error.is_empty()
+    {
+        state.last_error.clear();
+        persist(&state, data_dir);
+    }
+    Ok(())
 }
 
 async fn sync_inner(
@@ -393,14 +478,7 @@ async fn sync_inner(
         .map_err(|error| fail(format!("catalog request failed: {error}")))?;
     let status = response.status().as_u16();
     if status == 304 {
-        tracing::info!("pricing catalog not modified (304)");
-        if let Ok(mut state) = synced.lock()
-            && !state.last_error.is_empty()
-        {
-            state.last_error.clear();
-            persist(&state, data_dir);
-        }
-        return Ok(());
+        return handle_not_modified(synced, data_dir, &fail);
     }
     if status != 200 {
         return Err(fail(format!("catalog sync non-200 status: {status}")));
@@ -450,6 +528,7 @@ async fn sync_inner(
         // Go sets the ETag from the response even when the
         // header is absent (clearing it); keep that.
         state.etag = new_etag;
+        state.schema_version = Some(CatalogCache::CURRENT_SCHEMA_VERSION);
         // Typed rows supersede any raw foreign section; an
         // aspect the new sync carries none of keeps the raw
         // section preserved (no-clobber).
@@ -717,6 +796,116 @@ mod tests {
         let text = std::fs::read_to_string(cache_path(&dir)).expect("cache text");
         assert!(text.contains(r#""limit":{"context":128000}"#), "{text}");
         assert!(text.contains("lastError"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[tokio::test]
+    async fn pre_schema_cache_heals_unconditionally() {
+        let dir = temp_dir("heal");
+        // Pricing-only-era cache: prices + ETag, empty
+        // modalities/limits sections, no schema stamp.
+        std::fs::write(
+            cache_path(&dir),
+            r#"{"etag":"\"v1\"","syncedAt":"2026-01-01T00:00:00Z","models":{},"providers":{},
+                "prices":{"opencode:synced-only-x":{"input":1.5,"output":2.5}}}"#,
+        )
+        .expect("seed pre-schema cache");
+        let synced = Mutex::new(load_cache(&dir));
+        assert!(synced.lock().expect("lock").needs_schema_resync());
+        assert_eq!(first_sync_delay(&synced), SCHEMA_RESYNC_DELAY);
+        let doctor = doctor_line_at(&dir, now_ms(), false);
+        assert!(doctor.contains("schema pre-modalities"), "{doctor}");
+        assert!(doctor.contains("unconditional resync on serve"), "{doctor}");
+        let doctor_off = doctor_line_at(&dir, now_ms(), true);
+        assert!(
+            doctor_off.contains("resync pending but sync off"),
+            "{doctor_off}"
+        );
+
+        let body = r#"{"opencode":{"models":{"synced-only-x":{"modalities":{"input":["text","image"]},"limit":{"context":262144,"output":131072},"cost":{"input":1.5,"output":2.5}}}}}"#;
+        let (url, requests) = serve_responses(vec![
+            http_response("200 OK", "etag: \"v2\"\r\n", body),
+            http_response("304 Not Modified", "", ""),
+        ]);
+        sync_once_at(&synced, &dir, &url).await.expect("heal sync");
+        {
+            let state = synced.lock().expect("lock");
+            assert!(!state.needs_schema_resync());
+            assert_eq!(
+                state.schema_version,
+                Some(CatalogCache::CURRENT_SCHEMA_VERSION)
+            );
+            assert!(state.pricing.modality_rows() > 0);
+            assert!(state.pricing.limit_rows() > 0);
+            assert!(state.pricing.lookup("opencode", "synced-only-x").is_some());
+        }
+        // ETag withheld on the heal fetch despite the
+        // persisted one; sent again once current (304 ok).
+        let heads = requests.lock().expect("requests").clone();
+        assert!(
+            !heads[0].to_lowercase().contains("if-none-match"),
+            "{}",
+            heads[0]
+        );
+        assert_eq!(first_sync_delay(&synced), FIRST_SYNC_DELAY);
+        sync_once_at(&synced, &dir, &url)
+            .await
+            .expect("304 after heal");
+        let heads = requests.lock().expect("requests").clone();
+        assert!(
+            heads[1].to_lowercase().contains("if-none-match: \"v2\""),
+            "{}",
+            heads[1]
+        );
+        // Restart from the healed cache: current, no resync.
+        let restored = load_cache(&dir);
+        assert!(!restored.needs_schema_resync());
+        assert!(restored.pricing.modality_rows() > 0);
+        let doctor = doctor_line_at(&dir, now_ms(), false);
+        assert!(doctor.contains("schema current"), "{doctor}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pre_schema_heal_failure_keeps_pricing_and_stamp_absent() {
+        let dir = temp_dir("heal-fail");
+        std::fs::write(
+            cache_path(&dir),
+            r#"{"etag":"\"v1\"","syncedAt":"2026-01-01T00:00:00Z","models":{},"providers":{},
+                "prices":{"opencode:synced-only-x":{"input":1.5,"output":2.5}}}"#,
+        )
+        .expect("seed pre-schema cache");
+        let synced = Mutex::new(load_cache(&dir));
+        assert!(synced.lock().expect("lock").needs_schema_resync());
+        let (url, requests) = serve_responses(vec![
+            http_response("503 Service Unavailable", "", "down"),
+            http_response("304 Not Modified", "", ""),
+        ]);
+        // Failure: old pricing kept, no stamp written,
+        // still heal-pending
+        // for the next cadence/boot (no in-process loop:
+        // the loop only calls once per interval).
+        sync_once_at(&synced, &dir, &url).await.expect_err("503");
+        {
+            let state = synced.lock().expect("lock");
+            assert!(state.needs_schema_resync());
+            assert_eq!(state.schema_version, None);
+            assert!(state.pricing.lookup("opencode", "synced-only-x").is_some());
+        }
+        let text = std::fs::read_to_string(cache_path(&dir)).expect("cache text");
+        assert!(text.contains("synced-only-x"), "{text}");
+        assert!(!text.contains("schemaVersion"), "{text}");
+        assert!(text.contains("lastError"), "{text}");
+        // Unsolicited 304 during heal is a named failure,
+        // never a silent keep-empty.
+        let error = sync_once_at(&synced, &dir, &url).await.expect_err("304");
+        assert!(error.contains("304 during schema resync"), "{error}");
+        let heads = requests.lock().expect("requests").clone();
+        assert!(
+            heads
+                .iter()
+                .all(|head| !head.to_lowercase().contains("if-none-match")),
+            "{heads:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

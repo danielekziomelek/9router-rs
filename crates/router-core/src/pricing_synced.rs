@@ -625,7 +625,9 @@ impl SyncedPricing {
 /// synced snapshot plus the persisted `ETag` and last sync
 /// error. Go shape `{syncedAt, models, providers, prices}`;
 /// `etag` is the JS field, `lastError`/`malformed` are
-/// extras foreign loaders ignore. The `models`/`providers`
+/// extras foreign loaders ignore, as is `schemaVersion`
+/// (see [`CatalogCache::needs_schema_resync`]). The
+/// `models`/`providers`
 /// sections parse typed into the snapshot; a section whose
 /// shape cannot parse typed is still carried as raw JSON
 /// and re-emitted verbatim, never clobbered with empty
@@ -636,6 +638,10 @@ impl SyncedPricing {
 pub struct CatalogCache {
     pub synced: SyncedPricing,
     pub etag: Option<String>,
+    /// Rust cache schema version (`schemaVersion` extra;
+    /// absent in caches written before modalities/limits
+    /// landed and in foreign Go/JS caches).
+    pub schema_version: Option<u64>,
     pub last_error: String,
     /// Raw JSON of the cache's `models` section, preserved
     /// verbatim when no typed modality rows supersede it;
@@ -647,7 +653,47 @@ pub struct CatalogCache {
     pub providers: Option<Arc<str>>,
 }
 
+fn section_empty(raw: Option<&str>) -> bool {
+    match raw {
+        None => true,
+        Some(text) => matches!(text.trim(), "" | "{}" | "null"),
+    }
+}
+
 impl CatalogCache {
+    /// Current Rust cache schema: 1 was the pricing-only
+    /// cache (implicit, never written); 2 carries typed
+    /// modalities/limits. Written on every successful sync
+    /// so a healed cache is never re-detected, even if an
+    /// upstream body ever carried pricing only.
+    pub const CURRENT_SCHEMA_VERSION: u64 = 2;
+
+    /// Pre-schema cache detection: price rows present but
+    /// no modality or limit rows and no current schema
+    /// stamp — the shape a pricing-only-era cache has.
+    /// Such a cache must resync unconditionally: sending
+    /// its persisted `ETag` would let a 304 keep
+    /// modalities/limits empty forever (JS
+    /// `syncModelCatalog` gates `if-none-match` on
+    /// `fileVersion === CATALOG_VERSION` for exactly this;
+    /// Go never restores the `ETag`, so it cannot hit it).
+    /// A foreign cache whose sections are populated —
+    /// typed, or raw-preserved in a shape this build does
+    /// not parse typed — is current by content and does
+    /// not trigger (healing must never clobber foreign
+    /// sections); an
+    /// empty/absent cache takes the normal first sync.
+    #[must_use]
+    pub fn needs_schema_resync(&self) -> bool {
+        self.schema_version
+            .is_none_or(|version| version < Self::CURRENT_SCHEMA_VERSION)
+            && self.synced.rows() > 0
+            && self.synced.modality_rows() == 0
+            && self.synced.limit_rows() == 0
+            && section_empty(self.models.as_deref())
+            && section_empty(self.providers.as_deref())
+    }
+
     /// Parse a cache file. `syncedAt` accepts an ISO string
     /// (Go writer) or epoch milliseconds (JS writer) or
     /// absence. Bad rows drop and count; a non-object top
@@ -701,6 +747,17 @@ impl CatalogCache {
                 None
             }
         };
+        let schema_version = match field("schemaVersion") {
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                if let Some(version) = value.as_u64() {
+                    Some(version)
+                } else {
+                    malformed += 1;
+                    None
+                }
+            }
+        };
         let last_error = field("lastError")
             .as_ref()
             .and_then(Value::as_str)
@@ -743,6 +800,7 @@ impl CatalogCache {
                 malformed,
             },
             etag,
+            schema_version,
             last_error,
             models: preserved("models"),
             providers: preserved("providers"),
@@ -767,6 +825,9 @@ impl CatalogCache {
                 "  \"etag\": {}",
                 serde_json::to_string(etag).unwrap_or_else(|_| "\"\"".into())
             ));
+        }
+        if let Some(version) = self.schema_version {
+            parts.push(format!("  \"schemaVersion\": {version}"));
         }
         if let Some(ms) = self.synced.synced_at_ms {
             parts.push(format!("  \"syncedAt\": \"{}\"", format_rfc3339_ms(ms)));
@@ -1773,6 +1834,56 @@ mod tests {
                 .max_output,
             0
         );
+    }
+
+    #[test]
+    fn schema_resync_detection_matrix() {
+        // Pre-schema pricing-only cache: prices, empty
+        // sections, persisted ETag, no stamp.
+        let pre = CatalogCache::parse_cache(
+            br#"{"etag":"\"v1\"","syncedAt":"2026-01-01T00:00:00Z","models":{},"providers":{},
+                 "prices":{"opencode:x":{"input":1,"output":2}}}"#,
+        )
+        .expect("pre-schema");
+        assert!(pre.needs_schema_resync());
+        assert_eq!(pre.schema_version, None);
+        // Healed stamp round-trips and clears detection
+        // even with pricing-only content.
+        let healed = CatalogCache {
+            schema_version: Some(CatalogCache::CURRENT_SCHEMA_VERSION),
+            ..pre.clone()
+        };
+        let back = CatalogCache::parse_cache(healed.to_cache_json().as_bytes()).expect("healed");
+        assert_eq!(
+            back.schema_version,
+            Some(CatalogCache::CURRENT_SCHEMA_VERSION)
+        );
+        assert!(!back.needs_schema_resync());
+        // Populated foreign sections are current by content.
+        let foreign = CatalogCache::parse_cache(
+            br#"{"models":{"bare-x":{"vision":true}},"providers":{},
+                 "prices":{"opencode:x":{"input":1,"output":2}}}"#,
+        )
+        .expect("foreign");
+        assert!(!foreign.needs_schema_resync());
+        // Raw-preserved foreign sections exempt too.
+        let raw_foreign = CatalogCache::parse_cache(
+            br#"{"models":{"x":{"limit":{"context":128000}}},"providers":{"p":{"name":"P"}},
+                 "prices":{"opencode:x":{"input":1,"output":2}}}"#,
+        )
+        .expect("raw foreign");
+        assert!(!raw_foreign.needs_schema_resync());
+        // Empty cache takes the normal first sync.
+        assert!(!CatalogCache::default().needs_schema_resync());
+        // Bad stamp counts malformed and still detects.
+        let bad = CatalogCache::parse_cache(
+            br#"{"schemaVersion":"two","models":{},"providers":{},
+                 "prices":{"opencode:x":{"input":1,"output":2}}}"#,
+        )
+        .expect("bad stamp");
+        assert_eq!(bad.schema_version, None);
+        assert_eq!(bad.synced.malformed, 1);
+        assert!(bad.needs_schema_resync());
     }
 
     #[test]

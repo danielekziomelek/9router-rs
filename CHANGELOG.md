@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Fixed
+
+- Catalog cache-schema resync: installs whose
+  models.dev cache predates modalities/limits (pricing
+  rows only, empty `models`/`providers`) now heal on
+  serve — a prompt unconditional resync (the persisted
+  ETag is withheld, so a 304 cannot keep modalities/
+  limits empty) stamps the cache schema and populates
+  modalities/limits. A failed heal keeps the old
+  pricing, retries on the normal cadence/next boot
+  (never a loop), and `doctor` labels the schema state;
+  with `ROUTER_CATALOG_SYNC=off` nothing syncs and
+  doctor says the resync is pending but off. Foreign
+  cache sections are never clobbered by the heal.
+
 ### Added
 
 - Synced-catalog modalities/limits (models.dev): the

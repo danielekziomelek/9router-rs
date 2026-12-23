@@ -7017,14 +7017,15 @@ pub fn serve(config: &Config) -> Result<(), router_core::Error> {
     let sync_state = state.clone();
     actix_web::rt::System::new().block_on(async move {
         // models.dev pricing sync, off the request path: first
-        // pass 30s after boot, then 24h (Go cadence). The
+        // pass 30s after boot (promptly for a pre-schema
+        // cache heal), then 24h (Go cadence). The
         // kill-switch stops the refresh only; a seeded cache
         // still loads and prices.
         if catalog_sync::sync_disabled() {
             tracing::info!("pricing catalog sync off (ROUTER_CATALOG_SYNC=off)");
         } else {
             tokio::spawn(async move {
-                tokio::time::sleep(catalog_sync::FIRST_SYNC_DELAY).await;
+                tokio::time::sleep(catalog_sync::first_sync_delay(&sync_state.synced)).await;
                 loop {
                     if let Err(error) =
                         catalog_sync::sync_once(&sync_state.synced, &sync_state.data_dir).await
