@@ -146,6 +146,10 @@ struct AppState {
     /// persist `config.json`, so combo/settings changes apply
     /// without a restart.
     stored: Mutex<router_core::config_store::StoredConfig>,
+    /// Live user-pricing overlay (`userModelPricing` settings),
+    /// parsed at boot and replaced on every persisted write so
+    /// a settings change prices the next turn without restart.
+    pricing: Mutex<router_core::pricing::UserPricing>,
     /// Console log filter level set from the dashboard
     /// (`None` = derive from `RUST_LOG`).
     console_level: Mutex<Option<String>>,
@@ -201,6 +205,7 @@ fn build_state(config: &Config) -> std::sync::Arc<AppState> {
         kilo_pacer: tokio::sync::Mutex::new(KiloPacer::new(kilo_config.pace_ms)),
         kilo_config,
         stored: Mutex::new(config.stored.clone()),
+        pricing: Mutex::new(pricing_overlay_from_raw(&raw_config_map(&config.stored))),
         console_level: Mutex::new(None),
         console_clear_epoch: Mutex::new(0),
         catalog_sync: Mutex::new((None, String::new())),
@@ -572,6 +577,103 @@ fn raw_config_map(
         })
 }
 
+/// Parse the `userModelPricing` settings overlay (Go
+/// `applyUserModelPricing` + `SetUserPricingOverrides`):
+/// provider -> model -> {input, output, cached,
+/// `cache_creation`} numeric rates. Malformed providers/models/
+/// rows are dropped with a named warning and valid rows kept;
+/// negative/non-finite rates drop the row (hardening over Go,
+/// which accepts them).
+fn pricing_overlay_from_raw(
+    raw: &serde_json::Map<String, Value>,
+) -> router_core::pricing::UserPricing {
+    use router_core::pricing::ModelPricing;
+    let Some(overlay) = raw.get("userModelPricing") else {
+        return router_core::pricing::UserPricing::empty();
+    };
+    let Some(providers) = overlay.as_object() else {
+        tracing::warn!("userModelPricing ignored: not an object");
+        return router_core::pricing::UserPricing::empty();
+    };
+    let mut rows: Vec<(String, Vec<(String, ModelPricing)>)> = Vec::new();
+    for (provider, models) in providers {
+        let Some(models) = models.as_object() else {
+            tracing::warn!(provider, "userModelPricing provider ignored: not an object");
+            continue;
+        };
+        let mut row = Vec::new();
+        for (model, fields) in models {
+            let Some(fields) = fields.as_object() else {
+                tracing::warn!(
+                    provider,
+                    model,
+                    "userModelPricing row ignored: not an object"
+                );
+                continue;
+            };
+            let mut rates = ModelPricing::default();
+            let mut any_set = false;
+            let mut invalid = false;
+            for (key, slot) in [
+                ("input", &mut rates.input_per_1m),
+                ("output", &mut rates.output_per_1m),
+                ("cached", &mut rates.cached_per_1m),
+                ("cache_creation", &mut rates.cache_creation_per_1m),
+            ] {
+                match fields.get(key) {
+                    None => {}
+                    Some(value) => match value.as_f64() {
+                        Some(rate) if rate.is_finite() && rate >= 0.0 => {
+                            *slot = rate;
+                            any_set = true;
+                        }
+                        _ => {
+                            tracing::warn!(
+                                provider,
+                                model,
+                                key,
+                                "userModelPricing rate ignored: not a non-negative number"
+                            );
+                            invalid = true;
+                        }
+                    },
+                }
+            }
+            if invalid || !any_set || rates.is_zero() {
+                if !invalid {
+                    tracing::warn!(
+                        provider,
+                        model,
+                        "userModelPricing row ignored: no usable rate"
+                    );
+                }
+                continue;
+            }
+            row.push((model.clone(), rates));
+        }
+        if !row.is_empty() {
+            rows.push((provider.clone(), row));
+        }
+    }
+    router_core::pricing::UserPricing::from_rows(rows)
+}
+
+/// Clone of the live pricing overlay.
+fn pricing_snapshot(state: &AppState) -> router_core::pricing::UserPricing {
+    state.pricing.lock().map_or_else(
+        |_| router_core::pricing::UserPricing::empty(),
+        |g| g.clone(),
+    )
+}
+
+/// Pricing seed for a served turn: canonical provider from
+/// the lane source, served model id, live overlay snapshot.
+/// The same seed prices the Anthropic stamp and the activity
+/// ledger, so both read one calculation.
+fn pricing_seed(state: &AppState, source: &str, model: &str) -> router_core::pricing::PricingSeed {
+    router_core::pricing::PricingSeed::new(source, model, pricing_snapshot(state))
+}
+
 /// Catalog ids per lane for the synthetic connections: Zen
 /// from the snapshot (seed before first refresh), Kilo once
 /// its catalog has been fetched (empty until then).
@@ -794,6 +896,7 @@ fn persist_raw(
         }
         raw.remove("plugins");
     }
+    let overlay = pricing_overlay_from_raw(&raw);
     let body = format!(
         "{}\n",
         serde_json::to_string_pretty(&Value::Object(raw)).unwrap_or_else(|_| "{}".to_string())
@@ -829,6 +932,9 @@ fn persist_raw(
     let (stored, _) = router_core::config_store::load_from_bytes(Some(body.as_bytes()));
     if let Ok(mut guard) = state.stored.lock() {
         *guard = stored;
+    }
+    if let Ok(mut guard) = state.pricing.lock() {
+        *guard = overlay;
     }
     Ok(())
 }
@@ -2565,7 +2671,12 @@ async fn api_models_routable(State(state): State) -> Json<Value> {
 
 async fn api_models_list(State(state): State) -> Json<Value> {
     let (catalog, combos, raw) = models_inputs(&state);
-    Json(dashboard_models::models_list_view(&catalog, &combos, &raw))
+    Json(dashboard_models::models_list_view(
+        &catalog,
+        &combos,
+        &raw,
+        &pricing_snapshot(&state),
+    ))
 }
 
 async fn api_models_meta(State(state): State) -> Json<Value> {
@@ -2879,18 +2990,36 @@ fn to_header_map(headers: &BTreeMap<String, String>) -> wreq::header::HeaderMap 
 
 async fn models(State(state): State) -> Json<Value> {
     let models = fetch_catalog(&state).await;
+    let user = pricing_snapshot(&state);
     let mut data: Vec<Value> = models
         .iter()
-        .map(|m| json!({ "id": m.id, "object": "model", "owned_by": m.source }))
+        .map(|m| {
+            let mut object = json!({ "id": m.id, "object": "model", "owned_by": m.source });
+            if let Some(pricing) = dashboard_models::model_pricing_value(
+                &router_core::pricing::canonical_provider(&m.source),
+                &m.id,
+                &user,
+            ) {
+                object["pricing"] = pricing;
+            }
+            object
+        })
         .collect();
     // Stored combos are listed as combo/<name> and execute with
-    // member-order failover in the forward path.
-    for combo in &stored_snapshot(&state).combos {
-        data.push(json!({
+    // member-order failover in the forward path. Pricing
+    // inherits from the first leaf, as in Go.
+    let combos = stored_snapshot(&state).combos;
+    for combo in &combos {
+        let mut object = json!({
             "id": router_core::config_store::combo_id(&combo.name),
             "object": "model",
             "owned_by": "combo",
-        }));
+        });
+        if let Some(pricing) = dashboard_models::combo_pricing_value(&models, &combos, combo, &user)
+        {
+            object["pricing"] = pricing;
+        }
+        data.push(object);
     }
     Json(json!({ "object": "list", "data": data }))
 }
@@ -3007,6 +3136,31 @@ fn reply_response(status: u16, content_type: Option<&str>, body: Vec<u8>) -> Res
 /// stored retry budget) and failover (combo order, else
 /// closest-shape pick), per bansos `forward`. Decision cores are
 /// recorded in `porting/README.md`.
+/// One calculation: the ledger cost is the seed estimate over
+/// the pricing token counts; free and unpriced turns record
+/// zero, as does a non-finite total.
+fn activity_cost(
+    state: &AppState,
+    reply: &UpstreamReply,
+    usage: Option<dashboard::TokenUsage>,
+) -> f64 {
+    usage.map_or(0.0, |u| {
+        pricing_seed(state, &reply.source, &reply.model_id)
+            .estimate(router_core::pricing::TokenCounts {
+                prompt_tokens: u.input,
+                completion_tokens: u.output,
+                cached_tokens: u.cached,
+                cache_creation_tokens: u.cache_creation,
+                cache_creation_1h_tokens: u.cache_creation_1h,
+                reasoning_tokens: u.reasoning,
+            })
+            .map_or(
+                0.0,
+                |(_, total)| if total.is_finite() { total } else { 0.0 },
+            )
+    })
+}
+
 /// Forward + activity recording: in-flight registration while
 /// the attempt driver runs, then one completed/error event
 /// (`recordCompletion`/`recordError` in the original).
@@ -3051,6 +3205,7 @@ async fn forward_chat(
         match &result {
             Ok(reply) => {
                 let usage = usage_from_reply(reply);
+                let cost = activity_cost(state, reply, usage);
                 store.record(
                     activity::Input {
                         kind: kind.to_string(),
@@ -3062,6 +3217,10 @@ async fn forward_chat(
                         // recordCompletion always sets cachedTokens
                         // (0 when the upstream reported none).
                         cached_tokens: Some(usage.map_or(0, |u| u.cached)),
+                        cache_creation_tokens: usage.map(|u| u.cache_creation),
+                        cache_creation_1h_tokens: usage.map(|u| u.cache_creation_1h),
+                        reasoning_tokens: usage.map(|u| u.reasoning),
+                        cost,
                         duration_ms,
                         status: "ok".to_string(),
                         status_code: None,
@@ -3814,7 +3973,7 @@ async fn kilo_chat(
 // ---------- wire translation (translator sub-unit B) ----------
 
 use router_translator::anthropic::{
-    openai_completion_to_anthropic_message, parse_anthropic_request,
+    openai_completion_to_anthropic_message_priced, parse_anthropic_request,
 };
 use router_translator::caller_tools::CallerTools;
 use router_translator::responses::render_response;
@@ -4209,6 +4368,7 @@ fn transform_anthropic_reply(
     chat_body: &TtValue,
     stream: bool,
     prompt_estimate: i64,
+    seed: &router_core::pricing::PricingSeed,
 ) -> Result<(String, Vec<u8>), (u16, String)> {
     if !(200..300).contains(&reply.status) {
         let message = TtValue::parse_bytes(&reply.body)
@@ -4246,7 +4406,7 @@ fn transform_anthropic_reply(
             TtValue::parse_bytes(&body)
                 .map_err(|_| (502, "invalid upstream response".to_string()))?
         };
-        let message = openai_completion_to_anthropic_message(&parsed, &reply.model_id);
+        let message = openai_completion_to_anthropic_message_priced(&parsed, seed);
         return Ok((
             "application/json".to_string(),
             message.to_json_string().into_bytes(),
@@ -4255,6 +4415,7 @@ fn transform_anthropic_reply(
     let tools = zen_caller_tools(reply, chat_body);
     let mut encoder = AnthropicEncoder::new(&reply.model_id, tools);
     encoder.set_prompt_estimate(prompt_estimate);
+    encoder.set_pricing_seed(seed.clone());
     let mut out = String::new();
     let mut started = false;
     let mut failed: Option<String> = None;
@@ -4349,8 +4510,9 @@ async fn messages(State(state): State, caller_headers: CallerHeaders, body: Stri
         }
     };
     let status = reply.status;
+    let seed = pricing_seed(&state, &reply.source, &reply.model_id);
     let transformed = tokio::task::spawn_blocking(move || {
-        transform_anthropic_reply(&reply, &chat_body, stream, prompt_estimate)
+        transform_anthropic_reply(&reply, &chat_body, stream, prompt_estimate, &seed)
     })
     .await;
     match transformed {
@@ -4689,6 +4851,29 @@ mod tests {
     }
 
     #[test]
+    fn pricing_overlay_parse_keeps_valid_rows() {
+        let raw = serde_json::json!({
+            "userModelPricing": {
+                "zen": {"paid-model": {"input": 2, "output": 4, "cached": 0.2}},
+                "opencode": {"bad-row": {"input": -1, "output": 4},
+                             "text-row": {"input": "2"},
+                             "zero-row": {"input": 0, "output": 0}},
+                "broken": 42
+            }
+        });
+        let map = raw.as_object().expect("object").clone();
+        let overlay = pricing_overlay_from_raw(&map);
+        // Lane spelling canonicalizes; valid row prices.
+        let priced =
+            router_core::pricing::get_pricing("oc", "paid-model", &overlay).expect("overlay row");
+        assert!((priced.input_per_1m - 2.0).abs() < 1e-12);
+        // Negative/text/zero rows dropped, not fatal.
+        assert!(router_core::pricing::get_pricing("opencode", "bad-row", &overlay).is_none());
+        assert!(router_core::pricing::get_pricing("opencode", "text-row", &overlay).is_none());
+        assert!(router_core::pricing::get_pricing("opencode", "zero-row", &overlay).is_none());
+    }
+
+    #[test]
     fn responses_wire_reply_decodes_to_chat() {
         let request = TtValue::parse(r#"{"model":"big-pickle"}"#).expect("parse");
         let (status, content_type, body) = transform_chat_reply(
@@ -4803,6 +4988,7 @@ mod tests {
             &chat_body,
             false,
             0,
+            &router_core::pricing::PricingSeed::default(),
         )
         .expect("transform");
         assert_eq!(content_type, "application/json");
@@ -4816,6 +5002,7 @@ mod tests {
             &chat_body,
             true,
             0,
+            &router_core::pricing::PricingSeed::default(),
         )
         .expect("transform stream");
         assert_eq!(content_type, "text/event-stream");

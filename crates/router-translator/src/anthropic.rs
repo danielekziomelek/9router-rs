@@ -16,6 +16,8 @@ use crate::responses::{
     truthy, with,
 };
 use crate::sanitize::{normalize_go_map, repair_truncated_json, sanitize_tool_args};
+use router_core::pricing::{PricingSeed, TokenCounts};
+
 use crate::value::Value;
 
 /// Go `stripAnthropicBillingHeader`: leading
@@ -956,39 +958,97 @@ pub fn parse_anthropic_request(body: &Value) -> Value {
     ])
 }
 
+/// Go `GetCachedTokens`: flat `cached_tokens` wins when
+/// positive, else nested `prompt_tokens_details.cached_tokens`
+/// when positive, else zero.
+fn cached_tokens(usage: &Value) -> i64 {
+    let int = |v: Value| crate::responses::go_int64(v.as_f64().unwrap_or(0.0));
+    let flat = int(get(usage, "cached_tokens"));
+    if flat > 0 {
+        return flat;
+    }
+    let nested = int(get(&get(usage, "prompt_tokens_details"), "cached_tokens"));
+    if nested > 0 { nested } else { 0 }
+}
+
+/// Pricing token counts from a chat usage object (Go
+/// `OpenAIUsage.PricingTokens`): prompt/completion, cached via
+/// [`cached_tokens`], flat cache-creation and its 1-hour share,
+/// reasoning from `completion_tokens_details` only.
+fn pricing_tokens(usage: &Value) -> TokenCounts {
+    let int = |v: Value| crate::responses::go_int64(v.as_f64().unwrap_or(0.0));
+    TokenCounts {
+        prompt_tokens: int(get(usage, "prompt_tokens")),
+        completion_tokens: int(get(usage, "completion_tokens")),
+        cached_tokens: cached_tokens(usage),
+        cache_creation_tokens: int(get(usage, "cache_creation_input_tokens")),
+        cache_creation_1h_tokens: int(get(usage, "cache_creation_1h_input_tokens")),
+        reasoning_tokens: int(get(
+            &get(usage, "completion_tokens_details"),
+            "reasoning_tokens",
+        )),
+    }
+}
+
+/// Go `StampCost` wire members: `cost` plus `cost_details`
+/// with each zero side omitted (`omitempty`). Empty when the
+/// seed is unset, nothing prices the model, or the total is
+/// exactly zero — an invented zero is worse than an absent
+/// field. Shared by the non-stream message and the stream
+/// terminal so both read one calculation.
+pub(crate) fn cost_members(seed: &PricingSeed, tokens: TokenCounts) -> Vec<(String, Value)> {
+    let Some((breakdown, total)) = seed.estimate(tokens) else {
+        return Vec::new();
+    };
+    if total == 0.0 || !total.is_finite() {
+        return Vec::new();
+    }
+    let mut details = Vec::new();
+    if breakdown.prompt_cost != 0.0 {
+        details.push(mem(
+            "upstream_inference_prompt_cost",
+            Value::float(breakdown.prompt_cost),
+        ));
+    }
+    if breakdown.completion_cost != 0.0 {
+        details.push(mem(
+            "upstream_inference_completions_cost",
+            Value::float(breakdown.completion_cost),
+        ));
+    }
+    vec![
+        mem("cost", Value::float(total)),
+        mem("cost_details", obj(details)),
+    ]
+}
+
 /// Go usage split: cached tokens move out of `input_tokens`
 /// into `cache_read_input_tokens` (Claude Code sums them;
-/// leaving them in double-counts), creation preserved.
-#[allow(clippy::cast_possible_truncation)] // token counts, non-negative
-/// Pricing-cost (Go `StampCost`, types.go @ `82f140b`): a model
-/// priced at zero — every free lane this gateway serves
-/// (big-pickle, `cline-free/`, `-free`/`:free` catalog ids) — or
-/// one the tables do not price leaves `cost`/`cost_details`
-/// unset, so omission here is exact Go behavior, not a gap.
-/// Paid-model rate tables are not ported (named remainder in
-/// PORTING.md); no rate is ever invented.
-fn anthropic_usage(usage: &Value, _model: &str) -> Value {
-    let num = |v: Value| v.as_f64().unwrap_or(0.0);
-    let prompt = num(get(usage, "prompt_tokens"));
-    let cached = num(get(&get(usage, "prompt_tokens_details"), "cached_tokens"));
-    let creation = num(get(usage, "cache_creation_input_tokens"));
-    let input = (prompt - cached).max(0.0);
+/// leaving them in double-counts), creation preserved, then
+/// the priced cost stamp when the seed prices the turn.
+fn anthropic_usage(usage: &Value, seed: &PricingSeed) -> Value {
+    let tokens = pricing_tokens(usage);
+    let input = (tokens.prompt_tokens - tokens.cached_tokens).max(0);
     let mut members = vec![
-        mem("input_tokens", Value::from(input as i64)),
+        mem("input_tokens", Value::from(input)),
         mem(
             "output_tokens",
             coalesce(get(usage, "completion_tokens"), Value::from(0_i64)),
         ),
     ];
-    if cached > 0.0 {
-        members.push(mem("cache_read_input_tokens", Value::from(cached as i64)));
-    }
-    if creation > 0.0 {
+    if tokens.cached_tokens > 0 {
         members.push(mem(
-            "cache_creation_input_tokens",
-            Value::from(creation as i64),
+            "cache_read_input_tokens",
+            Value::from(tokens.cached_tokens),
         ));
     }
+    if tokens.cache_creation_tokens > 0 {
+        members.push(mem(
+            "cache_creation_input_tokens",
+            Value::from(tokens.cache_creation_tokens),
+        ));
+    }
+    members.extend(cost_members(seed, tokens));
     obj(members)
 }
 
@@ -1008,8 +1068,18 @@ pub fn map_stop(reason: &str) -> &'static str {
 /// no id) is nondeterministic in the original; recording normalized
 /// it.
 #[must_use]
-#[allow(clippy::too_many_lines)] // one recorded conversion pass
 pub fn openai_completion_to_anthropic_message(resp: &Value, _model: &str) -> Value {
+    openai_completion_to_anthropic_message_priced(resp, &PricingSeed::default())
+}
+
+/// [`openai_completion_to_anthropic_message`] with the serving
+/// provider/model pricing seed (Go `TranslateOpenAIToClaude`
+/// seed): the usage block stamps the same cost the activity
+/// ledger records. The echoed model still comes from the
+/// upstream response, never the seed.
+#[must_use]
+#[allow(clippy::too_many_lines)] // one recorded conversion pass
+pub fn openai_completion_to_anthropic_message_priced(resp: &Value, seed: &PricingSeed) -> Value {
     let choices = get(resp, "choices");
     let choice = if is_arr(&choices) && !items(&choices).is_empty() {
         coalesce(items(&choices)[0].clone(), obj(Vec::new()))
@@ -1152,7 +1222,7 @@ pub fn openai_completion_to_anthropic_message(resp: &Value, _model: &str) -> Val
         mem("stop_reason", str_val(map_stop(&js_template(&finish)))),
         mem("stop_sequence", Value::Null),
         mem("content", Value::Array(content)),
-        mem("usage", anthropic_usage(&usage, model)),
+        mem("usage", anthropic_usage(&usage, seed)),
     ])
 }
 
@@ -1350,5 +1420,37 @@ mod tests {
         .expect("parse");
         let out = parse_anthropic_request(&body).to_json_string();
         assert!(out.contains("https://example.com/a.png"), "{out}");
+    }
+
+    #[test]
+    fn priced_usage_stamp_and_omission() {
+        let resp = Value::parse(
+            r#"{"id":"x","model":"claude-sonnet-4.5","choices":[{"message":{"content":"yo"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1000000,"completion_tokens":100000,"cached_tokens":400000,"prompt_tokens_details":{"cached_tokens":1},"cache_creation_input_tokens":100000,"cache_creation_1h_input_tokens":25000,"completion_tokens_details":{"reasoning_tokens":10000}}}"#,
+        )
+        .expect("parse");
+        let seed = PricingSeed::new(
+            "zen",
+            "claude-sonnet-4.5",
+            router_core::pricing::UserPricing::empty(),
+        );
+        let msg = openai_completion_to_anthropic_message_priced(&resp, &seed).to_json_string();
+        // Flat cached wins over nested; input splits cached out.
+        assert!(msg.contains(r#""input_tokens":600000"#), "{msg}");
+        assert!(msg.contains(r#""cache_read_input_tokens":400000"#), "{msg}");
+        assert!(msg.contains(r#""cost":"#), "{msg}");
+        assert!(
+            msg.contains(r#""upstream_inference_prompt_cost":"#),
+            "{msg}"
+        );
+        assert!(
+            msg.contains(r#""upstream_inference_completions_cost":"#),
+            "{msg}"
+        );
+        // Free and unpriced omit cost exactly.
+        for model in ["big-pickle", "no-such-model-xyz"] {
+            let seed = PricingSeed::new("zen", model, router_core::pricing::UserPricing::empty());
+            let msg = openai_completion_to_anthropic_message_priced(&resp, &seed).to_json_string();
+            assert!(!msg.contains(r#""cost":"#), "{model}: {msg}");
+        }
     }
 }

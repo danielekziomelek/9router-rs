@@ -28,11 +28,16 @@ use serde_json::Value;
 const RECENT_CAP: usize = 2000;
 const IN_FLIGHT_TTL_MS: i64 = 120_000;
 
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde skip_serializing_if shape
+fn f64_is_zero(value: &f64) -> bool {
+    *value == 0.0
+}
+
 /// One completed request (`activity.Event`). Optional numeric
 /// fields are `Option` so an explicit 0 (the server records
 /// `cachedTokens: 0`) survives JSON encoding while an absent
 /// field stays absent.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Event {
     pub id: i64,
@@ -46,6 +51,18 @@ pub struct Event {
     pub output_tokens: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cached_tokens: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_creation_tokens: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_creation_1h_tokens: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<i64>,
+    /// Priced cost in USD from the same calculation the wire
+    /// stamp reads; zero for free/unpriced turns and for
+    /// events recorded before pricing landed (serde default
+    /// keeps old JSONL readable).
+    #[serde(default, skip_serializing_if = "f64_is_zero")]
+    pub cost: f64,
     pub duration_ms: i64,
     /// `"ok"` | `"error"`.
     pub status: String,
@@ -63,7 +80,7 @@ pub struct Event {
 
 /// A completed request to record; the store owns id and timestamp
 /// (`activity.Input`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Input {
     pub kind: String,
     pub model: String,
@@ -72,6 +89,10 @@ pub struct Input {
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cached_tokens: Option<i64>,
+    pub cache_creation_tokens: Option<i64>,
+    pub cache_creation_1h_tokens: Option<i64>,
+    pub reasoning_tokens: Option<i64>,
+    pub cost: f64,
     pub duration_ms: i64,
     pub status: String,
     pub status_code: Option<i64>,
@@ -94,7 +115,7 @@ pub struct InFlight {
 }
 
 /// Per-model rollup in [`UsageStats`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ModelActivity {
     pub requests: i64,
@@ -102,18 +123,20 @@ pub struct ModelActivity {
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cached_tokens: i64,
+    pub cost: f64,
 }
 
 /// Per-upstream rollup in [`UsageStats`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct UpstreamActivity {
     pub requests: i64,
     pub ok: i64,
+    pub cost: f64,
 }
 
 /// The `getUsage()` result served at `/bansos-go/usage`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageStats {
     pub total_requests: i64,
@@ -122,6 +145,7 @@ pub struct UsageStats {
     pub total_input_tokens: i64,
     pub total_output_tokens: i64,
     pub total_cached_tokens: i64,
+    pub total_cost: f64,
     pub failover_count: i64,
     pub avg_duration_ms: i64,
     pub per_model: BTreeMap<String, ModelActivity>,
@@ -138,6 +162,7 @@ struct DayBucket {
     input_tokens: i64,
     output_tokens: i64,
     cached_tokens: i64,
+    cost: f64,
     duration_ms: i64,
     per_model: BTreeMap<String, ModelActivity>,
     per_upstream: BTreeMap<String, UpstreamActivity>,
@@ -597,6 +622,7 @@ impl ActivityStore {
         bucket.input_tokens = bucket.input_tokens.wrapping_add(event.input_tokens);
         bucket.output_tokens = bucket.output_tokens.wrapping_add(event.output_tokens);
         bucket.cached_tokens = bucket.cached_tokens.wrapping_add(cached);
+        bucket.cost += event.cost;
         bucket.duration_ms = bucket.duration_ms.wrapping_add(event.duration_ms);
 
         let model = bucket.per_model.entry(event.model.clone()).or_default();
@@ -607,6 +633,7 @@ impl ActivityStore {
         model.input_tokens = model.input_tokens.wrapping_add(event.input_tokens);
         model.output_tokens = model.output_tokens.wrapping_add(event.output_tokens);
         model.cached_tokens = model.cached_tokens.wrapping_add(cached);
+        model.cost += event.cost;
 
         let upstream = bucket
             .per_upstream
@@ -616,6 +643,7 @@ impl ActivityStore {
         if event.status == "ok" {
             upstream.ok = upstream.ok.wrapping_add(1);
         }
+        upstream.cost += event.cost;
 
         self.dirty_months
             .insert(month_key_of(&self.tz, event.timestamp));
@@ -659,6 +687,10 @@ impl ActivityStore {
             input_tokens: input.input_tokens,
             output_tokens: input.output_tokens,
             cached_tokens: input.cached_tokens,
+            cache_creation_tokens: input.cache_creation_tokens,
+            cache_creation_1h_tokens: input.cache_creation_1h_tokens,
+            reasoning_tokens: input.reasoning_tokens,
+            cost: input.cost,
             duration_ms: input.duration_ms,
             status: input.status,
             status_code: input.status_code,
@@ -1006,6 +1038,7 @@ impl ActivityStore {
                 stats.total_output_tokens.wrapping_add(bucket.output_tokens);
             stats.total_cached_tokens =
                 stats.total_cached_tokens.wrapping_add(bucket.cached_tokens);
+            stats.total_cost += bucket.cost;
             stats.failover_count = stats.failover_count.wrapping_add(bucket.failover);
             duration_ms = duration_ms.wrapping_add(bucket.duration_ms);
             for (model, activity) in &bucket.per_model {
@@ -1015,11 +1048,13 @@ impl ActivityStore {
                 target.input_tokens = target.input_tokens.wrapping_add(activity.input_tokens);
                 target.output_tokens = target.output_tokens.wrapping_add(activity.output_tokens);
                 target.cached_tokens = target.cached_tokens.wrapping_add(activity.cached_tokens);
+                target.cost += activity.cost;
             }
             for (upstream, activity) in &bucket.per_upstream {
                 let target = stats.per_upstream.entry(upstream.clone()).or_default();
                 target.requests = target.requests.wrapping_add(activity.requests);
                 target.ok = target.ok.wrapping_add(activity.ok);
+                target.cost += activity.cost;
             }
         }
         if stats.total_requests > 0 {

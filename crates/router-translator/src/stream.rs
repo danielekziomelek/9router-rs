@@ -19,7 +19,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::anthropic::map_stop;
+use router_core::pricing::{PricingSeed, TokenCounts};
+
+use crate::anthropic::{cost_members, map_stop};
 use crate::caller_tools::{CallerTools, TranslatedCall};
 use crate::ordered::format_go_float;
 use crate::responses::{
@@ -779,6 +781,8 @@ pub struct AnthropicEncoder {
     output_tokens: i64,
     cached_tokens: i64,
     cache_creation_tokens: i64,
+    reasoning_tokens: i64,
+    pricing_seed: PricingSeed,
     prompt_estimate: i64,
     /// A usage object arrived at least once (Go `state.Usage`).
     saw_usage: bool,
@@ -819,6 +823,8 @@ impl AnthropicEncoder {
             output_tokens: 0,
             cached_tokens: 0,
             cache_creation_tokens: 0,
+            reasoning_tokens: 0,
+            pricing_seed: PricingSeed::default(),
             prompt_estimate: 0,
             saw_usage: false,
             usage_frozen: false,
@@ -837,6 +843,13 @@ impl AnthropicEncoder {
         if tokens > 0 {
             self.prompt_estimate = tokens;
         }
+    }
+
+    /// Seed the serving provider/model pricing pair (Go
+    /// `SeedStreamPricing`): the terminal usage block stamps
+    /// the same cost the activity ledger records.
+    pub fn set_pricing_seed(&mut self, seed: PricingSeed) {
+        self.pricing_seed = seed;
     }
 
     /// Emit `message_start`. `push` and `finish` call it implicitly
@@ -925,6 +938,14 @@ impl AnthropicEncoder {
         }
         if usage_int(&usage, "cache_creation_input_tokens") > 0 {
             self.cache_creation_tokens = usage_int(&usage, "cache_creation_input_tokens");
+        }
+        // Go replaces completion-token details when present, so
+        // reasoning is captured; the flat 1-hour cache-creation
+        // field is not captured in Go stream state, so stream
+        // pricing misses the 1-hour split (parity, ledgered).
+        let details = get(&usage, "completion_tokens_details");
+        if matches!(details, Value::Object(_)) {
+            self.reasoning_tokens = usage_int(&details, "reasoning_tokens");
         }
     }
 
@@ -1344,9 +1365,9 @@ impl AnthropicEncoder {
         self.final_stop.clone_from(&stop_reason);
         // Go `claudeFinalUsage`: input is prompt minus cached
         // (clamped), cache split members only when positive, the
-        // seeded estimate stands in for a zero input. Cost is
-        // omitted exactly as non-stream (free/unpriced; paid
-        // tables are the named remainder).
+        // seeded estimate stands in for a zero input. The cost
+        // stamp prices the reported usage before the estimate
+        // fallback; no usage object, no stamp.
         let mut input = (self.input_tokens - self.cached_tokens).max(0);
         if input == 0 && self.prompt_estimate > 0 {
             input = self.prompt_estimate;
@@ -1365,6 +1386,19 @@ impl AnthropicEncoder {
             usage.push(mem(
                 "cache_creation_input_tokens",
                 Value::from(self.cache_creation_tokens),
+            ));
+        }
+        if self.saw_usage {
+            usage.extend(cost_members(
+                &self.pricing_seed,
+                TokenCounts {
+                    prompt_tokens: self.input_tokens,
+                    completion_tokens: self.output_tokens,
+                    cached_tokens: self.cached_tokens,
+                    cache_creation_tokens: self.cache_creation_tokens,
+                    cache_creation_1h_tokens: 0,
+                    reasoning_tokens: self.reasoning_tokens,
+                },
             ));
         }
         out.push(sse_event_frame(

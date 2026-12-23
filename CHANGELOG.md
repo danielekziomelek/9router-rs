@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Added
+
+- Paid-model pricing: rate tables (162 canonical + 239
+  provider + 54 pattern rows), `userModelPricing` settings
+  overlay (live on write, no restart), Anthropic
+  `cost`/`cost_details` stamp, activity/dashboard cost, and
+  OpenRouter-shaped pricing on `/v1/models` + `/api/models`
+  (combo inherits first leaf). Free/unpriced models omit
+  cost exactly; no rate is invented. The models.dev
+  synced-catalog layer is a named remainder — static tables
+  are a dated snapshot.
+
 ### Fixed
 
 - Split-JSON SSE chunks (one JSON object across multiple events)

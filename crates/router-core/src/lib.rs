@@ -6,6 +6,7 @@
 //! [`config_store`], ported from bansos-router-go.
 
 pub mod config_store;
+pub mod pricing;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;

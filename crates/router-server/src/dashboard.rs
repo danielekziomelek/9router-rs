@@ -242,6 +242,9 @@ pub struct TokenUsage {
     pub output: i64,
     pub cached: i64,
     pub has_cached: bool,
+    pub cache_creation: i64,
+    pub cache_creation_1h: i64,
+    pub reasoning: i64,
 }
 
 /// `extractUsage`: prompt/completion (or input/output) token
@@ -261,6 +264,9 @@ pub fn extract_usage(body: &Value) -> Option<TokenUsage> {
         output: go_int(completion),
         cached: 0,
         has_cached: false,
+        cache_creation: 0,
+        cache_creation_1h: 0,
+        reasoning: 0,
     };
     for key in ["prompt_tokens_details", "input_tokens_details"] {
         if let Some(cached) = usage
@@ -278,6 +284,31 @@ pub fn extract_usage(body: &Value) -> Option<TokenUsage> {
         out.cached = go_int(cached);
         out.has_cached = true;
     }
+    // Pricing counts follow Go `PricingTokens`, not the bansos
+    // activity extraction above: flat cached_tokens wins when
+    // positive over the nested details, cache-creation and its
+    // 1-hour share are flat, reasoning comes from completion
+    // details only. The activity cached count keeps the
+    // recorded bansos precedence; cost reads these fields.
+    if let Some(flat) = usage.get("cached_tokens").and_then(Value::as_f64)
+        && go_int(flat) > 0
+    {
+        out.cached = go_int(flat);
+        out.has_cached = true;
+    }
+    out.cache_creation = usage
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_f64)
+        .map_or(0, go_int);
+    out.cache_creation_1h = usage
+        .get("cache_creation_1h_input_tokens")
+        .and_then(Value::as_f64)
+        .map_or(0, go_int);
+    out.reasoning = usage
+        .get("completion_tokens_details")
+        .and_then(|details| details.get("reasoning_tokens"))
+        .and_then(Value::as_f64)
+        .map_or(0, go_int);
     Some(out)
 }
 
