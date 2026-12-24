@@ -31,6 +31,16 @@
   Go-sealed material opens in Rust and Rust-sealed
   material opens in Go (120/120); base64 errors now
   name the input byte exactly as Go.
+  Device PASS 2026-12-24 at `b5850eb`: doctor
+  migration sealed 2 / plaintext 0, config mode 600;
+  mitm/secrets absent from settings, export, and
+  import with the sealed pair preserved; wrong-master
+  PUT refused with config byte-identical; absent-master
+  planted pair refused and not persisted; correct-master
+  PUT sealed; rotate rewrapped 1, failures []; previous-
+  only doctor wording exact; real install restored
+  health 200, vault disabled with no credential slots
+  (opt-in master key not set on the real install).
 
 - Activity reads now come from SQLite (`usageHistory`)
   with the JSONL month files kept dual-written as
