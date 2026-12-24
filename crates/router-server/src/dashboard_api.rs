@@ -394,7 +394,11 @@ pub struct ConnectionInput {
 
 /// `data` fields the dashboard may see; secret keys
 /// (`apiKey`/`accessToken`/...) stay dropped.
-const CONNECTION_DATA_FIELDS: [&str; 21] = [
+const CONNECTION_DATA_FIELDS: [&str; 25] = [
+    "proxyPoolId",
+    "connectionProxyEnabled",
+    "connectionProxyUrl",
+    "connectionNoProxy",
     "displayName",
     "defaultModel",
     "testStatus",
@@ -997,6 +1001,10 @@ pub fn synthetic_connections_state(
                 "assignedModel",
                 "ignoreRateLimit",
                 "allowPrivateNetworking",
+                "proxyPoolId",
+                "connectionProxyEnabled",
+                "connectionProxyUrl",
+                "connectionNoProxy",
             ] {
                 if let Some(value) = state.get(field) {
                     data.insert(field.to_string(), value.clone());
@@ -1006,7 +1014,15 @@ pub fn synthetic_connections_state(
                 .entry("providerSpecificData".to_string())
                 .or_insert_with(|| json!({}));
             if let Some(psd) = psd.as_object_mut() {
-                for field in ["mediaEnabled", "isMediaActive", "disabledKinds"] {
+                for field in [
+                    "mediaEnabled",
+                    "isMediaActive",
+                    "disabledKinds",
+                    "proxyPoolId",
+                    "connectionProxyEnabled",
+                    "connectionProxyUrl",
+                    "connectionNoProxy",
+                ] {
                     if let Some(value) = state.get(field) {
                         psd.insert(field.to_string(), value.clone());
                     }

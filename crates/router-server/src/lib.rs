@@ -35,6 +35,7 @@ pub mod failover;
 pub mod guardrails;
 pub mod health;
 pub mod keys;
+pub mod proxy;
 pub mod rtk;
 pub mod tokensaver;
 pub mod web_ui;
@@ -173,6 +174,10 @@ struct AppState {
     /// Cached version-check view + fetch stamp (ms).
     version_cache: Mutex<Option<(i64, Value)>>,
     cooldowns: Mutex<failover::Cooldowns>,
+    /// Outbound proxy pool round-robin cursors + per-(provider, proxy) cooldowns.
+    proxy_runtime: Mutex<proxy::ProxyRuntime>,
+    /// Cached `wreq` clients keyed by proxy URL (bounded, 128 entries).
+    proxy_clients: proxy::ClientCache,
     /// Round-robin combo rotation counters by combo name.
     combo_rotation: Mutex<std::collections::BTreeMap<String, usize>>,
     config_invalid: bool,
@@ -284,6 +289,8 @@ fn build_state(config: &Config) -> std::sync::Arc<AppState> {
         catalog_sync: Mutex::new((None, String::new())),
         version_cache: Mutex::new(None),
         cooldowns: Mutex::new(failover::Cooldowns::new()),
+        proxy_runtime: Mutex::new(proxy::ProxyRuntime::default()),
+        proxy_clients: proxy::ClientCache::default(),
         combo_rotation: Mutex::new(std::collections::BTreeMap::new()),
         config_invalid: config.config_invalid,
         config_file: router_core::config_store::config_file(&config.data_dir),
@@ -513,12 +520,13 @@ fn route_table(cfg: &mut web::ServiceConfig) {
     route!(cfg, "/api/settings/currency/refresh", post api_currency_refresh);
     route!(cfg, "/api/settings/logo", post api_logo_upload);
     route!(cfg, "/uploads/{name}", get api_logo_serve);
-    route!(cfg, "/api/proxy-pools", get api_proxy_pools, post api_gap_proxy);
-    route!(cfg, "/api/proxy-pools/", get api_proxy_pools);
-    route!(cfg, "/api/proxy-pools/test-all", get api_gap_proxy, post api_gap_proxy);
-    route!(cfg, "/api/proxy-pools/{id}", put api_gap_proxy, delete api_gap_proxy);
-    route!(cfg, "/api/proxy-pools/{id}/test", post api_gap_proxy);
+    route!(cfg, "/api/proxy-pools", get api_proxy_pools, post api_proxy_pool_create);
+    route!(cfg, "/api/proxy-pools/", get api_proxy_pools, post api_proxy_pool_create);
+    route!(cfg, "/api/proxy-pools/test-all", get api_proxy_pool_test_all_status, post api_proxy_pool_test_all);
+    route!(cfg, "/api/proxy-pools/{id}", put api_proxy_pool_update, delete api_proxy_pool_delete);
+    route!(cfg, "/api/proxy-pools/{id}/test", post api_proxy_pool_test);
     route!(cfg, "/api/proxy-pools/{id}/deploy", post api_gap_proxy);
+    route!(cfg, "/api/settings/proxy-test", post api_settings_proxy_test);
     route!(cfg, "/api/jailbreak/models/catalog", get api_jailbreak_catalog);
     route!(cfg, "/api/tunnel/status", get api_tunnel_status);
     route!(cfg, "/api/tunnel/enable", post api_gap_tunnel);
@@ -2851,6 +2859,179 @@ async fn api_gap_proxy() -> Response {
     gap_response(dashboard_stub::PROXY_GAP)
 }
 
+fn pool_test_job_slot() -> &'static Mutex<Value> {
+    static SLOT: std::sync::OnceLock<Mutex<Value>> = std::sync::OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(json!({ "running": false, "total": 0, "completed": 0, "passed": 0, "failed": 0, "results": [] })))
+}
+
+async fn api_proxy_pool_create(State(state): State, body: String) -> Response {
+    run_write(
+        &state,
+        proxy::proxy_pool_create(&fresh_raw(&state), &body, now_ms()),
+    )
+}
+
+async fn api_proxy_pool_update(
+    State(state): State,
+    path: web::Path<String>,
+    body: String,
+) -> Response {
+    let id = dashboard_stub::unescape_segment(&path.into_inner());
+    run_write(
+        &state,
+        proxy::proxy_pool_update(&fresh_raw(&state), &id, &body, now_ms()),
+    )
+}
+
+async fn api_proxy_pool_delete(State(state): State, path: web::Path<String>) -> Response {
+    let id = dashboard_stub::unescape_segment(&path.into_inner());
+    run_write(
+        &state,
+        proxy::proxy_pool_delete(&fresh_raw(&state), &id, now_ms()),
+    )
+}
+
+async fn api_proxy_pool_test(State(state): State, path: web::Path<String>) -> Response {
+    let id = dashboard_stub::unescape_segment(&path.into_inner());
+    let raw = fresh_raw(&state);
+    if !proxy::list_pools(&raw)
+        .iter()
+        .any(|p| p.get("id").and_then(Value::as_str) == Some(id.as_str()))
+    {
+        return envelope_error_response(404, "proxy pool not found");
+    }
+    let (body, next_raw) = {
+        let mut local_rt = proxy::ProxyRuntime::default();
+        proxy::test_pool_by_id(&raw, &mut local_rt, &id, now_ms()).await
+    };
+    if let Some(next_raw) = next_raw
+        && let Err(response) = persist_raw(&state, &next_raw)
+    {
+        return *response;
+    }
+    reply_response(200, Some("application/json"), body.to_string().into_bytes())
+}
+
+async fn run_test_all_job(state: std::sync::Arc<AppState>) {
+    let ids: Vec<String> = proxy::list_pools(&fresh_raw(&state))
+        .iter()
+        .map(|p| {
+            p.get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        })
+        .collect();
+    if let Ok(mut slot) = pool_test_job_slot().lock() {
+        *slot = json!({
+            "running": !ids.is_empty(),
+            "total": ids.len(),
+            "completed": 0,
+            "passed": 0,
+            "failed": 0,
+            "results": [],
+            "startedAt": dashboard_api::format_rfc3339(now_ms()),
+        });
+    }
+    let mut completed = 0usize;
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    let mut results: Vec<Value> = Vec::new();
+    for chunk in ids.chunks(4) {
+        let mut joinset = tokio::task::JoinSet::new();
+        for id in chunk.iter().cloned() {
+            let st = state.clone();
+            joinset.spawn(async move {
+                let raw = fresh_raw(&st);
+                let mut local_rt = proxy::ProxyRuntime::default();
+                let (body, next_raw) =
+                    proxy::test_pool_by_id(&raw, &mut local_rt, &id, now_ms()).await;
+                if let Some(nr) = next_raw {
+                    let _ = persist_raw(&st, &nr);
+                }
+                (id, body)
+            });
+        }
+        while let Some(Ok((id, body))) = joinset.join_next().await {
+            completed += 1;
+            if body
+                .get("success")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                passed += 1;
+            } else {
+                failed += 1;
+            }
+            results.push(json!({ "id": id, "success": body["success"], "latency": body["latency"], "error": body.get("error").cloned().unwrap_or(Value::Null) }));
+        }
+    }
+    if let Ok(mut slot) = pool_test_job_slot().lock() {
+        *slot = json!({
+            "running": false,
+            "total": ids.len(),
+            "completed": completed,
+            "passed": passed,
+            "failed": failed,
+            "results": results,
+            "startedAt": slot.get("startedAt").cloned().unwrap_or(Value::Null),
+            "finishedAt": dashboard_api::format_rfc3339(now_ms()),
+        });
+    }
+}
+
+async fn api_proxy_pool_test_all(State(state): State) -> Response {
+    let running = pool_test_job_slot()
+        .lock()
+        .ok()
+        .and_then(|s| s.get("running").and_then(Value::as_bool))
+        .unwrap_or(false);
+    if running {
+        return reply_response(
+            409,
+            Some("application/json"),
+            json!({ "error": "Proxy pool health check already running" })
+                .to_string()
+                .into_bytes(),
+        );
+    }
+    let snapshot = pool_test_job_slot()
+        .lock()
+        .ok()
+        .map_or_else(|| json!({}), |s| s.clone());
+    tokio::spawn(run_test_all_job(std::sync::Arc::clone(&state)));
+    reply_response(
+        202,
+        Some("application/json"),
+        snapshot.to_string().into_bytes(),
+    )
+}
+
+async fn api_proxy_pool_test_all_status() -> Response {
+    let snapshot = pool_test_job_slot()
+        .lock()
+        .ok()
+        .map_or_else(|| json!({}), |s| s.clone());
+    reply_response(
+        200,
+        Some("application/json"),
+        snapshot.to_string().into_bytes(),
+    )
+}
+
+async fn api_settings_proxy_test(body: String) -> Response {
+    let (proxy_url, test_url, timeout_ms) = match proxy::proxy_test_request(&body) {
+        Ok(params) => params,
+        Err(outcome) => return run_write_no_state(outcome),
+    };
+    let (status, body) = proxy::run_proxy_test(&proxy_url, &test_url, timeout_ms).await;
+    reply_response(
+        status,
+        Some("application/json"),
+        body.to_string().into_bytes(),
+    )
+}
+
 /// `GET /api/vault/status` (Go HandleGetVaultStatus):
 /// enabled + sealed/plaintext credential-slot counts.
 /// Dashboard-gated by the table-wide gate like every /api.
@@ -2930,7 +3111,7 @@ async fn api_connection_update(
     let id = dashboard_stub::unescape_segment(&path.into_inner());
     run_write(
         &state,
-        dashboard_stub::connection_update(&fresh_raw(&state), &id, &body),
+        proxy::connection_update_with_pools(&fresh_raw(&state), &id, &body),
     )
 }
 
@@ -3434,8 +3615,8 @@ async fn api_notifications_post(State(state): State, body: String) -> Response {
     )
 }
 
-async fn api_proxy_pools() -> Json<Value> {
-    Json(dashboard_stub::proxy_pools_view())
+async fn api_proxy_pools(State(state): State) -> Json<Value> {
+    Json(proxy::proxy_pools_view(&fresh_raw(&state)))
 }
 
 async fn api_jailbreak_catalog(State(state): State) -> Json<Value> {
@@ -6534,13 +6715,92 @@ fn upstream_error_parts(body: &[u8], strict: bool) -> (String, String) {
 
 /// One attempt against one model's lane (Zen executor with its
 /// fingerprint rotation, or paced Kilo).
-#[allow(clippy::result_large_err)] // error carries fusion leg activity
+/// One attempt, rotating across proxy pool URLs on proxy transport
+/// failure or OpenCode free-tier refusal. Assigned proxies never
+/// replay direct; rotation only moves to the next pool URL.
+#[allow(clippy::result_large_err)]
 async fn send_once(
     state: &std::sync::Arc<AppState>,
     caller_headers: &CallerHeaders,
     model: &ModelDef,
     parsed: router_translator::value::Value,
 ) -> Result<UpstreamReply, ForwardError> {
+    const MAX_PROXY_STEPS: usize = 8;
+    let mut refused: BTreeSet<String> = BTreeSet::new();
+    let mut last_error: Option<ForwardError> = None;
+    for step in 0..MAX_PROXY_STEPS {
+        let target = if model.source == "kilo" {
+            KILO_CHAT_URL.to_string()
+        } else {
+            format!("{ZEN_INFERENCE_URL}/chat/completions")
+        };
+        let plan = {
+            let raw = fresh_raw(state);
+            let mut rt = state
+                .proxy_runtime
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            proxy::resolve_proxy_plan(&raw, &mut rt, &model.source, &target, &refused, now_ms())
+        };
+        let is_assigned = matches!(plan, proxy::ProxyPlan::Assigned { .. });
+        match send_once_with_plan(state, caller_headers, model, parsed.clone(), &plan).await {
+            Ok(reply) => {
+                if is_assigned
+                    && proxy::is_free_tier_refusal(&model.source, reply.status, &reply.body)
+                    && let proxy::ProxyPlan::Assigned { url, .. } = &plan
+                {
+                    refused.insert(url.clone());
+                    let cooldown_ms =
+                        proxy::retry_after_ms(&reply.headers).unwrap_or(proxy::DEFAULT_COOLDOWN_MS);
+                    if let Ok(mut rt) = state.proxy_runtime.lock() {
+                        rt.cooldowns_mut()
+                            .park(&model.source, url, cooldown_ms, now_ms());
+                    }
+                    continue;
+                }
+                return Ok(reply);
+            }
+            Err(err) => {
+                let proxy_err = err.message.contains("proxy")
+                    || err.message.contains("Proxy")
+                    || err.message.contains("tunnel")
+                    || err.message.contains("connect");
+                if is_assigned
+                    && proxy_err
+                    && step + 1 < MAX_PROXY_STEPS
+                    && let proxy::ProxyPlan::Assigned { url, .. } = &plan
+                {
+                    refused.insert(url.clone());
+                    if let Ok(mut rt) = state.proxy_runtime.lock() {
+                        rt.cooldowns_mut().park(
+                            &model.source,
+                            url,
+                            proxy::DEFAULT_COOLDOWN_MS,
+                            now_ms(),
+                        );
+                    }
+                    last_error = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+    Err(last_error
+        .unwrap_or_else(|| forward_error(502, "all assigned proxies refused".to_string())))
+}
+
+#[allow(clippy::result_large_err)] // error carries fusion leg activity
+async fn send_once_with_plan(
+    state: &std::sync::Arc<AppState>,
+    caller_headers: &CallerHeaders,
+    model: &ModelDef,
+    parsed: router_translator::value::Value,
+    plan: &proxy::ProxyPlan,
+) -> Result<UpstreamReply, ForwardError> {
+    if let proxy::ProxyPlan::Fail(msg) = plan {
+        return Err(forward_error(502, format!("strict proxy: {msg}")));
+    }
     if model.source == "kilo" {
         // Stable per-conversation task id: caller's session header
         // when present, else the persisted Kilo identity task.
@@ -6554,7 +6814,7 @@ async fn send_once(
                     .map(str::to_string)
             })
             .unwrap_or_default();
-        return kilo_chat(state, model, parsed.clone(), &task_id).await;
+        return kilo_chat(state, model, parsed.clone(), &task_id, plan).await;
     }
 
     let caller: BTreeMap<String, Vec<String>> = caller_headers
@@ -6590,7 +6850,7 @@ async fn send_once(
     let rotation_disabled =
         zen_rotation_disabled(&std::env::var("ROUTER_ZEN_ROTATION").unwrap_or_default());
 
-    let plan = attempt_plan(
+    let attempt_plan_val = attempt_plan(
         &parsed,
         &model.id,
         &model.wire_api,
@@ -6598,17 +6858,21 @@ async fn send_once(
         model.reasoning,
         &session,
     );
-    let url = if plan.responses_wire {
+    let url = if attempt_plan_val.responses_wire {
         format!("{ZEN_INFERENCE_URL}/responses")
     } else {
         format!("{ZEN_INFERENCE_URL}/chat/completions")
     };
-    let client = match router_providers::fingerprint::bun_client() {
-        Ok(client) => client,
-        Err(e) => {
-            return Err(forward_error(502, format!("upstream request failed: {e}")));
-        }
-    };
+    let client =
+        match state
+            .proxy_clients
+            .get_or_build(plan, true, std::time::Duration::from_secs(10))
+        {
+            Ok(client) => client,
+            Err(e) => {
+                return Err(forward_error(502, format!("upstream request failed: {e}")));
+            }
+        };
     let send = |url: String, headers: BTreeMap<String, String>, payload: Vec<u8>| {
         let client = client.clone();
         async move {
@@ -6651,7 +6915,7 @@ async fn send_once(
     };
     let outcome = execute_zen(
         &url,
-        &plan,
+        &attempt_plan_val,
         &model.wire_api,
         headers,
         free_auth,
@@ -6675,7 +6939,7 @@ async fn send_once(
                 body: outcome.body,
                 model_id: model.id.clone(),
                 source: model.source.clone(),
-                responses_wire: plan.responses_wire,
+                responses_wire: attempt_plan_val.responses_wire,
                 extra_activity: Vec::new(),
             })
         }
@@ -6689,6 +6953,7 @@ async fn kilo_chat(
     model: &ModelDef,
     parsed: router_translator::value::Value,
     caller_task_id: &str,
+    plan: &proxy::ProxyPlan,
 ) -> Result<UpstreamReply, ForwardError> {
     {
         let mut pacer = state.kilo_pacer.lock().await;
@@ -6726,15 +6991,16 @@ async fn kilo_chat(
             headers.insert(name.to_ascii_lowercase(), value.to_string());
         }
     }
-    let client = match wreq::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .build()
-    {
-        Ok(client) => client,
-        Err(e) => {
-            return Err(forward_error(502, format!("upstream request failed: {e}")));
-        }
-    };
+    let client =
+        match state
+            .proxy_clients
+            .get_or_build(plan, false, std::time::Duration::from_secs(10))
+        {
+            Ok(client) => client,
+            Err(e) => {
+                return Err(forward_error(502, format!("upstream request failed: {e}")));
+            }
+        };
     let sent = client
         .post(KILO_CHAT_URL)
         .timeout(std::time::Duration::from_secs(120))

@@ -66,7 +66,7 @@ export const DEFAULT_HIDDEN_NAV_IDS: readonly string[] = DEFAULT_HIDDEN_NAV_ENTR
 
 /**
  * 9router-rs divergence: this build ships the Zen free and Kilo free
- * lanes only, so dashboard surfaces for other providers/features are
+ * lanes plus Proxy Pools (outbound proxy pools now supported), so dashboard surfaces for other providers/features are
  * forced hidden — not merely default-hidden, because a stored hide
  * list (or the Settings panel) must not resurrect a page whose
  * backend does not exist here. The components stay vendored so
@@ -88,7 +88,6 @@ export const UNSUPPORTED_NAV_IDS: readonly string[] = [
   'media-video',
   'media-systemone',
   'media-web',
-  'proxy-pools',
   'skills',
 ]
 

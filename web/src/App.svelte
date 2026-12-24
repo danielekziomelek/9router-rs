@@ -61,7 +61,7 @@
   // re-renders (the 10s connections poll included) never re-suspend a view
   // that is already on screen, and switching back to a tab is instant.
   //
-  // The unsupported tabs (chaos, quota, cli-tools, media-*, proxy-pools,
+  // The unsupported tabs (chaos, quota, cli-tools, media-*,
   // skills, plans, jailbreak — UNSUPPORTED_NAV_IDS in lib/nav.ts) are not
   // imported at all: the nav hides them and the guard below redirects their
   // URLs to endpoint, so shipping their code would be dead weight in the
@@ -85,6 +85,7 @@
     () => import('./components/ProfileSettingsView.svelte')
   )
   const loadSecurityPanel = lazyView(() => import('./components/security/SecurityPanel.svelte'))
+  const loadProxyPoolsView = lazyView(() => import('./components/ProxyPoolsView.svelte'))
   const loadLoginView = lazyView(() => import('./components/LoginView.svelte'))
   const loadOAuthCallbackView = lazyView(
     () => import('./components/connections/OAuthCallbackView.svelte')
@@ -740,9 +741,17 @@
               {:catch error}
                 {@render viewError(error)}
               {/await}
+            {:else if activeTab === 'proxy-pools'}
+              {#await loadProxyPoolsView()}
+                {@render viewLoading()}
+              {:then ProxyPoolsView}
+                <ProxyPoolsView />
+              {:catch error}
+                {@render viewError(error)}
+              {/await}
             {:else}
               <!-- Unsupported/hidden tab (chaos, quota, cli-tools, media-*,
-                   proxy-pools, skills, plans, jailbreak): its view is not in
+                   skills, plans, jailbreak): its view is not in
                    the bundle, and the nav guard above redirects to endpoint
                    once settings load. Render endpoint meanwhile instead of a
                    blank canvas. -->
