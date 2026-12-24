@@ -33,6 +33,18 @@
   `standard` with doctor `plugins: rtk/full` (want
   false/all off) while sandbox fresh read false —
   sandbox/device discrepancy open for Pax.
+- RTK default off: fresh installs could show RTK
+  Active/`standard` — the TokenSaver component
+  defaulted on (now off, reads `=== true`), and a
+  fresh data dir under a HOME with a bansos config
+  imported the bansos plugin seed (rtk on/full)
+  verbatim via legacy import, turning RTK effectively
+  on. The exact seed shape now imports with RTK off;
+  non-seed plugin state and explicit enables are
+  preserved. Verified locally: fresh-HOME and
+  seed-HOME legs both read `rtkEnabled: false` +
+  doctor `plugins: all off`; explicit enable
+  persists across restart.
 
 - Caveman level persistence: switching level (e.g.
   `wenyan-ultra` back to `full`) now persists across

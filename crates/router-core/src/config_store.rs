@@ -1398,6 +1398,69 @@ pub fn legacy_import_state(data_dir: &Path) -> (bool, usize) {
     (migrated, backups)
 }
 
+/// The bansos seed `plugins` shape — rtk enabled at `full`
+/// (or no level), every other known plugin absent or
+/// disabled at `full`, no unknown entries/fields — rewritten
+/// with rtk disabled, marshaled. `None` for any other shape:
+/// non-seed state is operator-chosen and imports verbatim
+/// (an explicit rtk lite/ultra, another plugin on, or an
+/// unknown entry all preserve).
+fn seed_plugins_rtk_off(value: &Json) -> Option<String> {
+    let Json::Object(members) = value else {
+        return None;
+    };
+    let mut rtk_seen = false;
+    let mut rewritten: Vec<(String, Json)> = Vec::new();
+    for (name, entry) in members {
+        if !matches!(
+            name.as_str(),
+            "rtk" | "caveman" | "ponytail" | "adhd" | "antislop"
+        ) {
+            return None;
+        }
+        let Json::Object(fields) = entry else {
+            return None;
+        };
+        let mut enabled = None;
+        let mut level = None;
+        for (field, field_value) in fields {
+            match (field.as_str(), field_value) {
+                ("enabled", Json::Bool(flag)) => enabled = Some(*flag),
+                ("level", Json::String(text)) => level = Some(text.as_str()),
+                _ => return None,
+            }
+        }
+        if level.is_some_and(|level| level != "full") {
+            return None;
+        }
+        if name == "rtk" {
+            if enabled != Some(true) {
+                return None;
+            }
+            rtk_seen = true;
+            rewritten.push((
+                name.clone(),
+                Json::Object(vec![
+                    ("enabled".to_string(), Json::Bool(false)),
+                    (
+                        "level".to_string(),
+                        Json::String(level.unwrap_or("full").to_string()),
+                    ),
+                ]),
+            ));
+        } else {
+            if enabled == Some(true) {
+                return None;
+            }
+            rewritten.push((name.clone(), entry.clone()));
+        }
+    }
+    if !rtk_seen {
+        return None;
+    }
+    go_marshal(&Json::Object(rewritten)).ok()
+}
+
 /// C1 legacy import: when `<data_dir>/config.json` is absent
 /// and `~/.bansos/config.json` exists, import it canonicalized
 /// (dual-read), leaving the legacy file untouched, a numbered
@@ -1428,7 +1491,7 @@ pub fn import_legacy_bansos_config(data_dir: &Path, home: Option<&Path>) -> Vec<
     };
     let mut logs = Vec::new();
     let mut kept: Vec<String> = Vec::new();
-    for (key, _, raw) in &members {
+    for (key, value, raw) in &members {
         let securityish = key.to_lowercase().contains("security")
             || key.to_lowercase().contains("auth")
             || key.to_lowercase().contains("token")
@@ -1441,7 +1504,26 @@ pub fn import_legacy_bansos_config(data_dir: &Path, home: Option<&Path>) -> Vec<
             }
             let mut quoted = String::new();
             append_json_string(&mut quoted, key, false);
-            kept.push(format!("{quoted}:{}", String::from_utf8_lossy(raw)));
+            // RTK default-off: bansos seeds `plugins.rtk`
+            // enabled/full (its RTK-on default), so importing
+            // that seed verbatim turned RTK on for a fresh
+            // data dir whose HOME still had a bansos config
+            // (device: fresh API rtkEnabled true + doctor
+            // rtk/full; sandbox fresh HOME read false). Only
+            // the exact seed shape is rewritten off; any
+            // non-seed plugin state is the operator's and
+            // imports untouched.
+            if key == "plugins"
+                && let Some(rewritten) = seed_plugins_rtk_off(value)
+            {
+                logs.push(
+                    "legacy plugins seed (rtk on/full, rest default) imported with rtk off (default-off)"
+                        .to_string(),
+                );
+                kept.push(format!("{quoted}:{rewritten}"));
+            } else {
+                kept.push(format!("{quoted}:{}", String::from_utf8_lossy(raw)));
+            }
         } else {
             logs.push(format!("legacy config key {key:?} dropped on import"));
         }
@@ -2012,6 +2094,49 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_import_seed_plugins_rtk_off_explicit_preserved() {
+        // Device anomaly: fresh data dir + bansos HOME seed
+        // (rtk on/full, rest default) imported RTK on, while
+        // a fresh HOME read off. Seed shape imports off;
+        // non-seed operator state imports verbatim.
+        let run = |tag: &str, legacy: &[u8]| {
+            let base =
+                std::env::temp_dir().join(format!("9router-rtk-seed-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let home = base.join("home");
+            let data = base.join("data");
+            std::fs::create_dir_all(home.join(".bansos")).expect("mkdir");
+            std::fs::write(home.join(".bansos/config.json"), legacy).expect("write legacy");
+            let logs = import_legacy_bansos_config(&data, Some(&home));
+            let (stored, invalid) = load_file(&config_file(&data));
+            assert!(!invalid);
+            let _ = std::fs::remove_dir_all(&base);
+            (stored, logs)
+        };
+        let (seed, logs) = run(
+            "seed",
+            br#"{"plugins":{"rtk":{"enabled":true,"level":"full"},"caveman":{"enabled":false,"level":"full"}}}"#,
+        );
+        assert!(!seed.plugins.rtk.enabled, "seed rtk imports off");
+        assert_eq!(seed.plugins.rtk.level, "full");
+        assert!(logs.iter().any(|l| l.contains("seed")), "{logs:?}");
+        // Explicit non-seed choices preserve: rtk lite on,
+        // and seed-rtk alongside another plugin on.
+        let (lite, _) = run(
+            "lite",
+            br#"{"plugins":{"rtk":{"enabled":true,"level":"lite"}}}"#,
+        );
+        assert!(lite.plugins.rtk.enabled);
+        assert_eq!(lite.plugins.rtk.level, "lite");
+        let (other, _) = run(
+            "other",
+            br#"{"plugins":{"rtk":{"enabled":true,"level":"full"},"caveman":{"enabled":true,"level":"full"}}}"#,
+        );
+        assert!(other.plugins.rtk.enabled);
+        assert!(other.plugins.caveman.enabled);
     }
 
     #[test]
