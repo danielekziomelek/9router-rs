@@ -3468,16 +3468,23 @@ async fn api_database_prune(State(state): State, uri: Uri) -> Response {
         "1" | "true" | "yes"
     );
     let cutoff = now_ms() - days * 86_400_000;
-    let (pruned, _carried) = state
+    // A1: a failed DB delete (e.g. locked) aborts before
+    // JSONL and reports success:false — never pruned counts
+    // for rows that would resurrect from the unpruned DB.
+    let outcome = state
         .activity
         .lock()
-        .map_or((0, 0), |mut store| store.prune_before(cutoff, dry_run));
+        .map_or(Ok((0, 0)), |mut store| store.prune_before(cutoff, dry_run));
+    let (pruned, _carried) = outcome.clone().unwrap_or((0, 0));
     let mut view = json!({
-        "success": true,
+        "success": outcome.is_ok(),
         "pruned": pruned,
         "byAge": pruned,
         "bySize": 0,
     });
+    if let Err(error) = &outcome {
+        view["error"] = json!(error);
+    }
     if dry_run {
         view["dryRun"] = json!(true);
     }
@@ -3562,40 +3569,45 @@ async fn api_database_prune_usage(State(state): State, uri: Uri, body: String) -
         }
         now - setting * 86_400_000
     };
-    let (pruned, carried) = state
+    let outcome = state
         .activity
         .lock()
-        .map_or((0, 0), |mut store| store.prune_before(cutoff, dry_run));
+        .map_or(Ok((0, 0)), |mut store| store.prune_before(cutoff, dry_run));
+    let (pruned, carried) = outcome.clone().unwrap_or((0, 0));
     let cutoff_text = dashboard_api::format_rfc3339(cutoff);
     if dry_run {
         Json(json!({
-            "success": true,
+            "success": outcome.is_ok(),
             "dryRun": true,
             "wouldDelete": pruned,
             "cutoff": cutoff_text,
         }))
         .into_response()
     } else {
-        Json(json!({
-            "success": true,
+        let mut view = json!({
+            "success": outcome.is_ok(),
             "dryRun": false,
             "pruned": pruned,
             "carriedTokens": carried,
             "cutoff": cutoff_text,
-        }))
-        .into_response()
+        });
+        if let Err(error) = &outcome {
+            view["error"] = json!(error);
+        }
+        Json(view).into_response()
     }
 }
 
 async fn api_database_vacuum(State(state): State) -> Json<Value> {
     // A1: real VACUUM on the activity SQLite store (Go
     // database_maintenance.go parity), then fresh sizes.
-    if let Ok(mut store) = state.activity.lock() {
-        store.vacuum_db();
-    }
+    let vacuum_ok = state
+        .activity
+        .lock()
+        .map_or(true, |mut store| store.vacuum_db().2);
     let (size, _count, _oldest, _newest, reclaimable) = database_sizes(&state);
     Json(json!({
-        "success": true,
+        "success": vacuum_ok,
         "databaseSizeBytes": size,
         "reclaimableBytes": reclaimable,
     }))

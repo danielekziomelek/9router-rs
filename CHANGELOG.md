@@ -4,6 +4,19 @@
 
 ### Added
 
+- Activity reads now come from SQLite (`usageHistory`)
+  with the JSONL month files kept dual-written as
+  fallback/rollback: `ROUTER_ACTIVITY_DB=off`, a corrupt
+  database, or a failed database read serves JSONL
+  instead (counted and logged, never silently empty),
+  and a missed dual-write unions both stores until the
+  next start backfills. Diagnostic detail rows are
+  retained 30 days / newest 5,000 (Go bounds); the
+  usage ledger itself is kept until the operator prune
+  endpoints run, which bound both stores together.
+  `doctor` reports the read source, row counts vs
+  JSONL, reconciliation, and retention bounds.
+
 - Caps/meta and `/v1/models` now read the synced
   models.dev snapshot: synced modalities only turn
   vision/pdf/audio/video on, synced limits fill only
@@ -23,6 +36,15 @@
   vision on context 1048576.
 
 ### Fixed
+
+- Activity prune/clear ordering: the SQLite delete now
+  runs first in one transaction and a locked database
+  aborts before JSONL is touched, reporting
+  `success: false` instead of silently succeeding while
+  pruned rows resurrect from the unpruned database.
+  Import-replace propagates the same failure, and
+  `doctor` now distinguishes DB-ahead-of-JSONL (backfill
+  will not remove DB rows) from JSONL-ahead.
 
 - Guardrails follow-ups: `doctor` now reports the
   guardrails state (on/off, log-only clamp, policy and
