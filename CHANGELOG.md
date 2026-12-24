@@ -41,6 +41,20 @@
   forward unscanned (fail-open, audited without matched
   text). Default remains off; matched text is never
   logged or persisted.
+  Device PASS 2026-12-24 at `459b99c` (attested
+  artifact, isolated data): fresh `guardrailsEnabled`
+  false; block policy while disabled chat 200, 0 logs;
+  enabled block exact 400 envelope on
+  chat/messages/responses, activity total unchanged
+  (1 -> 1), 3 `block`/`email` audit rows, marker absent
+  from the data dir; warn/mask/log_only chats 200 with
+  matching audit rows; allow and disabled-again chats 200
+  with logs unchanged; real install restored health 200.
+  Limits stated: the mask leg proves 200 + audit +
+  marker-absent, not that upstream saw `[REDACTED]` (no
+  mock upstream), and the recorded Go mask shapes were
+  transcribed from pin source, not executed against Go —
+  executing that recording is the next guardrails unit.
 
 - RTK savings stats: chat requests RTK compresses now
   record counts-only `tokensSaved` (whole-body len/4
