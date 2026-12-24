@@ -776,7 +776,7 @@ pub fn normalize_combos(raw: Option<&Json>) -> Vec<Combo> {
 #[must_use]
 pub fn normalize_plugins(raw: Option<&Json>) -> PluginsConfig {
     let style = |key: &str| -> Plugin {
-        let entry = raw.and_then(|value| value.get_last(key));
+        let entry = raw.and_then(|value| value.get_field_folded(key));
         let enabled = entry
             .and_then(|value| value.get_field_folded("enabled"))
             .is_some_and(|value| *value == Json::Bool(true));
@@ -1398,67 +1398,297 @@ pub fn legacy_import_state(data_dir: &Path) -> (bool, usize) {
     (migrated, backups)
 }
 
-/// The bansos seed `plugins` shape — rtk enabled at `full`
-/// (or no level), every other known plugin absent or
-/// disabled at `full`, no unknown entries/fields — rewritten
-/// with rtk disabled, marshaled. `None` for any other shape:
-/// non-seed state is operator-chosen and imports verbatim
-/// (an explicit rtk lite/ultra, another plugin on, or an
-/// unknown entry all preserve).
-fn seed_plugins_rtk_off(value: &Json) -> Option<String> {
+/// Flat canonical plugin toggle/level keys (dashboard shape).
+const PLUGIN_FLAT_KEYS: [(&str, &str); 5] = [
+    ("rtkEnabled", "rtkIntensity"),
+    ("cavemanEnabled", "cavemanLevel"),
+    ("ponytailEnabled", "ponytailLevel"),
+    ("adhdEnabled", "adhdLevel"),
+    ("antislopEnabled", "antislopLevel"),
+];
+
+/// Bundled plugin names. Anything else under `plugins`
+/// (e.g. bansos `serena`) is not bundled in 9router /
+/// 9router-go (Jayden, 2026-12-24) and is dropped on the
+/// legacy-import / heal paths, never preserved or merely
+/// forced off. Canonical non-legacy config (no import
+/// marker) is untouched and keeps unknown entries.
+const KNOWN_PLUGINS: [&str; 5] = ["rtk", "caveman", "ponytail", "adhd", "antislop"];
+
+/// Known non-plugin feature toggles/levels that share the
+/// flat `*Enabled`/`*Level` shape inside `settings`.
+const KNOWN_NON_PLUGIN_PREFIXES: [&str; 7] = [
+    "guardrails",
+    "connectionProxy",
+    "media",
+    "semanticCache",
+    "backoff",
+    "lock",
+    "settings",
+];
+
+fn note_dropped_plugin(dropped: &mut Vec<String>, name: &str) {
+    if !dropped.iter().any(|seen| fold_eq(seen, name)) {
+        dropped.push(name.to_string());
+    }
+}
+
+/// Flat unknown-plugin key (`serenaEnabled`, `serenaLevel`,
+/// any case): returns the plugin name. Known plugin keys
+/// and known non-plugin feature toggles return `None`.
+fn unknown_flat_plugin(key: &str) -> Option<String> {
+    let lower = key.to_ascii_lowercase();
+    let prefix = ["enabled", "level", "intensity"]
+        .iter()
+        .find_map(|suffix| lower.strip_suffix(suffix))?;
+    if prefix.len() < 2
+        || KNOWN_PLUGINS.iter().any(|known| fold_eq(prefix, known))
+        || KNOWN_NON_PLUGIN_PREFIXES
+            .iter()
+            .any(|known| fold_eq(prefix, known))
+    {
+        return None;
+    }
+    Some(key[..prefix.len()].to_string())
+}
+
+/// Plugin-shaped unknown entry (`serena: {enabled, level}`)
+/// sitting directly under `settings`.
+fn plugin_shaped_unknown(key: &str, value: &Json) -> bool {
+    let Json::Object(fields) = value else {
+        return false;
+    };
+    !KNOWN_PLUGINS.iter().any(|known| fold_eq(key, known))
+        && !KNOWN_NON_PLUGIN_PREFIXES
+            .iter()
+            .any(|known| fold_eq(key, known))
+        && fields.iter().any(|(field, _)| fold_eq(field, "enabled"))
+        && fields.iter().any(|(field, _)| fold_eq(field, "level"))
+}
+
+fn dropped_plugins_log(dropped: &[String], context: &str) -> String {
+    format!(
+        "unknown legacy plugin(s) dropped {context}: {} (not bundled in 9router/9router-go)",
+        dropped.join(", ")
+    )
+}
+
+/// Legacy-import default-off (broadened 2026-12-24): a bansos
+/// config's known plugin toggles never import on, in any
+/// representation — nested `plugins` (object/bool/level-only,
+/// any case), flat `*Enabled` keys, or toggles nested under
+/// `settings` — and unknown plugin entries (`serena`) are
+/// dropped entirely. The exact-seed-only predecessor missed
+/// the real device shape (`serena` entry present) and
+/// doctor-first import persisted rtk on. Known levels/
+/// intensities survive; only toggles are forced off, in the
+/// persisted migrated file. Explicit enables belong to
+/// canonical 9router-rs config (no legacy import), which
+/// this never touches.
+fn legacy_plugins_off(value: &Json, dropped: &mut Vec<String>) -> Json {
+    let Json::Object(members) = value else {
+        return Json::Object(Vec::new());
+    };
+    Json::Object(
+        members
+            .iter()
+            .filter_map(|(name, entry)| {
+                if !KNOWN_PLUGINS.iter().any(|known| fold_eq(name, known)) {
+                    note_dropped_plugin(dropped, name);
+                    return None;
+                }
+                let fields = match entry {
+                    Json::Object(fields) => fields
+                        .iter()
+                        .filter(|(field, _)| !fold_eq(field, "enabled"))
+                        .cloned()
+                        .chain([("enabled".to_string(), Json::Bool(false))])
+                        .collect(),
+                    _ => vec![("enabled".to_string(), Json::Bool(false))],
+                };
+                Some((name.clone(), Json::Object(fields)))
+            })
+            .collect(),
+    )
+}
+
+/// Heal-path variant: drop unknown entries only, known
+/// toggles keep their (explicit canonical) state.
+fn drop_unknown_plugins(value: &Json, dropped: &mut Vec<String>) -> Option<Json> {
     let Json::Object(members) = value else {
         return None;
     };
-    let mut rtk_seen = false;
-    let mut rewritten: Vec<(String, Json)> = Vec::new();
-    for (name, entry) in members {
-        if !matches!(
-            name.as_str(),
-            "rtk" | "caveman" | "ponytail" | "adhd" | "antislop"
-        ) {
-            return None;
-        }
-        let Json::Object(fields) = entry else {
-            return None;
-        };
-        let mut enabled = None;
-        let mut level = None;
-        for (field, field_value) in fields {
-            match (field.as_str(), field_value) {
-                ("enabled", Json::Bool(flag)) => enabled = Some(*flag),
-                ("level", Json::String(text)) => level = Some(text.as_str()),
-                _ => return None,
+    let mut changed = false;
+    let kept = members
+        .iter()
+        .filter_map(|(name, entry)| {
+            if KNOWN_PLUGINS.iter().any(|known| fold_eq(name, known)) {
+                Some((name.clone(), entry.clone()))
+            } else {
+                changed = true;
+                note_dropped_plugin(dropped, name);
+                None
             }
+        })
+        .collect();
+    changed.then_some(Json::Object(kept))
+}
+
+enum MemberRewrite {
+    Keep,
+    Replace(Json),
+    Drop,
+}
+
+/// Rewrite one legacy/heal member carrying plugin state.
+/// `force_off` is the legacy-import (and backup-matched
+/// heal) mode; without it only unknown plugin entries are
+/// dropped and known toggles are preserved.
+fn member_rewrite(
+    key: &str,
+    value: &Json,
+    force_off: bool,
+    in_settings: bool,
+    dropped: &mut Vec<String>,
+) -> MemberRewrite {
+    if fold_eq(key, "plugins") {
+        if force_off {
+            return MemberRewrite::Replace(legacy_plugins_off(value, dropped));
         }
-        if level.is_some_and(|level| level != "full") {
-            return None;
-        }
-        if name == "rtk" {
-            if enabled != Some(true) {
-                return None;
-            }
-            rtk_seen = true;
-            rewritten.push((
-                name.clone(),
-                Json::Object(vec![
-                    ("enabled".to_string(), Json::Bool(false)),
-                    (
-                        "level".to_string(),
-                        Json::String(level.unwrap_or("full").to_string()),
-                    ),
-                ]),
-            ));
+        return drop_unknown_plugins(value, dropped)
+            .map_or(MemberRewrite::Keep, MemberRewrite::Replace);
+    }
+    if PLUGIN_FLAT_KEYS
+        .iter()
+        .any(|(enabled, _)| fold_eq(key, enabled))
+    {
+        return if force_off {
+            MemberRewrite::Replace(Json::Bool(false))
         } else {
-            if enabled == Some(true) {
-                return None;
-            }
-            rewritten.push((name.clone(), entry.clone()));
+            MemberRewrite::Keep
+        };
+    }
+    if let Some(name) = unknown_flat_plugin(key) {
+        note_dropped_plugin(dropped, &name);
+        return MemberRewrite::Drop;
+    }
+    if in_settings && plugin_shaped_unknown(key, value) {
+        note_dropped_plugin(dropped, key);
+        return MemberRewrite::Drop;
+    }
+    if fold_eq(key, "settings")
+        && let Json::Object(members) = value
+    {
+        let mut changed = false;
+        let rewritten = members
+            .iter()
+            .filter_map(|(name, entry)| {
+                match member_rewrite(name, entry, force_off, true, dropped) {
+                    MemberRewrite::Keep => Some((name.clone(), entry.clone())),
+                    MemberRewrite::Replace(off) => {
+                        changed = true;
+                        Some((name.clone(), off))
+                    }
+                    MemberRewrite::Drop => {
+                        changed = true;
+                        None
+                    }
+                }
+            })
+            .collect();
+        if changed {
+            return MemberRewrite::Replace(Json::Object(rewritten));
         }
     }
-    if !rtk_seen {
-        return None;
+    MemberRewrite::Keep
+}
+
+/// Heal an already-migrated install (canonical config +
+/// import marker). Two repairs, persisted in place:
+/// unknown plugin entries are always dropped (nested,
+/// flat, and under `settings`); known toggles are forced
+/// off only when nested `plugins` still matches a bansos
+/// backup (doctor-first import under the old exact-seed
+/// rule persisted rtk on; any dashboard save since would
+/// have expanded nested to flat and removed it, and a
+/// manual nested edit no longer matches the backup — both
+/// are explicit canonical state and preserved). A
+/// canonical config with no marker is explicit 9router-rs
+/// state and is never touched. Idempotent once healed.
+fn heal_migrated_plugins_off(data_dir: &Path, canonical: &Path) -> Vec<String> {
+    let Ok(content) = std::fs::read(canonical) else {
+        return Vec::new();
+    };
+    let Ok(members) = parse_object_raw(&content) else {
+        return Vec::new();
+    };
+    let matched = members
+        .iter()
+        .rev()
+        .find(|(key, _, _)| fold_eq(key, "plugins"))
+        .and_then(|(_, plugins, _)| go_marshal(plugins).ok())
+        .is_some_and(|plugins_marshaled| {
+            std::fs::read_dir(data_dir).is_ok_and(|entries| {
+                entries.filter_map(Result::ok).any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("config.json.bansos-backup")
+                        && std::fs::read(entry.path()).is_ok_and(|backup| {
+                            parse_object_raw(&backup).is_ok_and(|backup_members| {
+                                backup_members
+                                    .iter()
+                                    .rev()
+                                    .find(|(key, _, _)| fold_eq(key, "plugins"))
+                                    .is_some_and(|(_, backup_plugins, _)| {
+                                        go_marshal(backup_plugins)
+                                            .is_ok_and(|m| m == plugins_marshaled)
+                                    })
+                            })
+                        })
+                })
+            })
+        });
+    let mut dropped = Vec::new();
+    let mut changed = false;
+    let kept: Vec<String> = members
+        .iter()
+        .filter_map(|(key, value, raw)| {
+            let mut quoted = String::new();
+            append_json_string(&mut quoted, key, false);
+            match member_rewrite(key, value, matched, false, &mut dropped) {
+                MemberRewrite::Keep => Some(format!("{quoted}:{}", String::from_utf8_lossy(raw))),
+                MemberRewrite::Replace(rewritten) => {
+                    changed = true;
+                    go_marshal(&rewritten)
+                        .ok()
+                        .map(|body| format!("{quoted}:{body}"))
+                }
+                MemberRewrite::Drop => {
+                    changed = true;
+                    None
+                }
+            }
+        })
+        .collect();
+    if !changed {
+        return Vec::new();
     }
-    go_marshal(&Json::Object(rewritten)).ok()
+    let body = format!("{{{}}}\n", kept.join(","));
+    if write_file_0600(&canonical.to_string_lossy(), body.as_bytes()).is_err() {
+        return Vec::new();
+    }
+    let mut logs = Vec::new();
+    if matched {
+        logs.push(
+            "legacy-migrated plugin toggles forced off (default-off; matched bansos backup)"
+                .to_string(),
+        );
+    }
+    if !dropped.is_empty() {
+        logs.push(dropped_plugins_log(&dropped, "on heal"));
+    }
+    logs
 }
 
 /// C1 legacy import: when `<data_dir>/config.json` is absent
@@ -1471,9 +1701,92 @@ fn seed_plugins_rtk_off(value: &Json) -> Option<String> {
 /// the import already ran (a deleted canonical config is a
 /// deliberate reset, not a re-import trigger), or when legacy
 /// is absent/invalid.
+/// Canonicalized legacy members for import: canonical and
+/// security-controlling keys kept (plugin toggles forced
+/// off), the rest dropped with a log line.
+fn legacy_kept_members(members: &[(String, Json, Vec<u8>)], logs: &mut Vec<String>) -> Vec<String> {
+    let mut kept: Vec<String> = Vec::new();
+    let mut dropped: Vec<String> = Vec::new();
+    for (key, value, raw) in members {
+        // Unknown plugin entries drop entirely, ahead of
+        // the security-controlling keep rule.
+        if let Some(name) = unknown_flat_plugin(key) {
+            note_dropped_plugin(&mut dropped, &name);
+            continue;
+        }
+        if plugin_shaped_unknown(key, value)
+            && !CANONICAL_KEYS.iter().any(|known| fold_eq(key, known))
+        {
+            note_dropped_plugin(&mut dropped, key);
+            continue;
+        }
+        let securityish = key.to_lowercase().contains("security")
+            || key.to_lowercase().contains("auth")
+            || key.to_lowercase().contains("token")
+            || key.to_lowercase().contains("key");
+        let canonical_key = CANONICAL_KEYS.iter().any(|known| fold_eq(key, known))
+            || PLUGIN_FLAT_KEYS
+                .iter()
+                .any(|(enabled, level)| fold_eq(key, enabled) || fold_eq(key, level));
+        if canonical_key || securityish {
+            if securityish && !canonical_key {
+                logs.push(format!(
+                    "legacy config key {key:?} kept (security-controlling unknown)"
+                ));
+            }
+            let mut quoted = String::new();
+            append_json_string(&mut quoted, key, false);
+            // Default-off: known legacy plugin toggles
+            // import off in every representation and
+            // unknown plugin entries drop (see
+            // `legacy_plugins_off`); known levels survive.
+            match member_rewrite(key, value, true, false, &mut dropped) {
+                MemberRewrite::Replace(off) => {
+                    if !logs
+                        .iter()
+                        .any(|l| l.contains("plugin toggles imported off"))
+                    {
+                        logs.push(
+                            "legacy plugin toggles imported off (default-off; enable explicitly in 9router-rs)"
+                                .to_string(),
+                        );
+                    }
+                    match go_marshal(&off) {
+                        Ok(rewritten) => kept.push(format!("{quoted}:{rewritten}")),
+                        Err(_) => {
+                            kept.push(format!("{quoted}:{}", String::from_utf8_lossy(raw)));
+                        }
+                    }
+                }
+                MemberRewrite::Keep => {
+                    kept.push(format!("{quoted}:{}", String::from_utf8_lossy(raw)));
+                }
+                MemberRewrite::Drop => {}
+            }
+        } else {
+            logs.push(format!("legacy config key {key:?} dropped on import"));
+        }
+    }
+    if !dropped.is_empty() {
+        logs.push(dropped_plugins_log(&dropped, "on import"));
+    }
+    kept
+}
+
 pub fn import_legacy_bansos_config(data_dir: &Path, home: Option<&Path>) -> Vec<String> {
     let canonical = config_file(data_dir);
-    if canonical.exists() || data_dir.join(".bansos-imported").exists() {
+    if canonical.exists() {
+        // Already-migrated installs may still carry legacy
+        // toggles persisted on by an earlier import and/or
+        // unknown plugin entries; heal those. A canonical
+        // config with no marker is explicit 9router-rs
+        // state, unknown entries included, and is kept.
+        if data_dir.join(".bansos-imported").exists() {
+            return heal_migrated_plugins_off(data_dir, &canonical);
+        }
+        return Vec::new();
+    }
+    if data_dir.join(".bansos-imported").exists() {
         return Vec::new();
     }
     let Some(home) = home else {
@@ -1490,44 +1803,7 @@ pub fn import_legacy_bansos_config(data_dir: &Path, home: Option<&Path>) -> Vec<
         )];
     };
     let mut logs = Vec::new();
-    let mut kept: Vec<String> = Vec::new();
-    for (key, value, raw) in &members {
-        let securityish = key.to_lowercase().contains("security")
-            || key.to_lowercase().contains("auth")
-            || key.to_lowercase().contains("token")
-            || key.to_lowercase().contains("key");
-        if CANONICAL_KEYS.contains(&key.as_str()) || securityish {
-            if securityish && !CANONICAL_KEYS.contains(&key.as_str()) {
-                logs.push(format!(
-                    "legacy config key {key:?} kept (security-controlling unknown)"
-                ));
-            }
-            let mut quoted = String::new();
-            append_json_string(&mut quoted, key, false);
-            // RTK default-off: bansos seeds `plugins.rtk`
-            // enabled/full (its RTK-on default), so importing
-            // that seed verbatim turned RTK on for a fresh
-            // data dir whose HOME still had a bansos config
-            // (device: fresh API rtkEnabled true + doctor
-            // rtk/full; sandbox fresh HOME read false). Only
-            // the exact seed shape is rewritten off; any
-            // non-seed plugin state is the operator's and
-            // imports untouched.
-            if key == "plugins"
-                && let Some(rewritten) = seed_plugins_rtk_off(value)
-            {
-                logs.push(
-                    "legacy plugins seed (rtk on/full, rest default) imported with rtk off (default-off)"
-                        .to_string(),
-                );
-                kept.push(format!("{quoted}:{rewritten}"));
-            } else {
-                kept.push(format!("{quoted}:{}", String::from_utf8_lossy(raw)));
-            }
-        } else {
-            logs.push(format!("legacy config key {key:?} dropped on import"));
-        }
-    }
+    let kept = legacy_kept_members(&members, &mut logs);
     if std::fs::create_dir_all(data_dir).is_err() {
         return logs;
     }
@@ -2097,46 +2373,224 @@ mod tests {
     }
 
     #[test]
-    fn legacy_import_seed_plugins_rtk_off_explicit_preserved() {
-        // Device anomaly: fresh data dir + bansos HOME seed
-        // (rtk on/full, rest default) imported RTK on, while
-        // a fresh HOME read off. Seed shape imports off;
-        // non-seed operator state imports verbatim.
+    #[allow(clippy::too_many_lines)] // variant table + persisted-file assertions
+    fn legacy_import_all_plugin_toggles_off_variants() {
+        // Broadened default-off: legacy toggles import off in
+        // every representation, persisted in the migrated
+        // file. Exact device shape (serena entry, top-level
+        // bind/combos/maxBodyBytes/plugins/port/
+        // refreshIntervalMs/retry/security) is variant one:
+        // the exact-seed predecessor missed it and
+        // doctor-first import persisted rtk on.
         let run = |tag: &str, legacy: &[u8]| {
             let base =
-                std::env::temp_dir().join(format!("9router-rtk-seed-{}-{tag}", std::process::id()));
+                std::env::temp_dir().join(format!("9router-rtk-off2-{}-{tag}", std::process::id()));
             let _ = std::fs::remove_dir_all(&base);
             let home = base.join("home");
             let data = base.join("data");
             std::fs::create_dir_all(home.join(".bansos")).expect("mkdir");
             std::fs::write(home.join(".bansos/config.json"), legacy).expect("write legacy");
             let logs = import_legacy_bansos_config(&data, Some(&home));
+            let persisted = std::fs::read_to_string(config_file(&data)).expect("migrated");
             let (stored, invalid) = load_file(&config_file(&data));
-            assert!(!invalid);
+            assert!(!invalid, "{tag}");
             let _ = std::fs::remove_dir_all(&base);
-            (stored, logs)
+            (stored, logs, persisted)
         };
-        let (seed, logs) = run(
-            "seed",
-            br#"{"plugins":{"rtk":{"enabled":true,"level":"full"},"caveman":{"enabled":false,"level":"full"}}}"#,
-        );
-        assert!(!seed.plugins.rtk.enabled, "seed rtk imports off");
-        assert_eq!(seed.plugins.rtk.level, "full");
-        assert!(logs.iter().any(|l| l.contains("seed")), "{logs:?}");
-        // Explicit non-seed choices preserve: rtk lite on,
-        // and seed-rtk alongside another plugin on.
-        let (lite, _) = run(
-            "lite",
+        let all_off = |stored: &StoredConfig, tag: &str| {
+            for (name, plugin) in [
+                ("rtk", &stored.plugins.rtk),
+                ("caveman", &stored.plugins.caveman),
+                ("ponytail", &stored.plugins.ponytail),
+                ("adhd", &stored.plugins.adhd),
+                ("antislop", &stored.plugins.antislop),
+            ] {
+                assert!(!plugin.enabled, "{tag}: {name} must import off");
+            }
+        };
+        let variants: [(&str, &[u8]); 10] = [
+            (
+                "exact-device",
+                br#"{"bind":"127.0.0.1","combos":[],"maxBodyBytes":10485760,"plugins":{"adhd":{"enabled":false,"level":"full"},"antislop":{"enabled":false,"level":"full"},"caveman":{"enabled":false,"level":"full"},"ponytail":{"enabled":false,"level":"full"},"rtk":{"enabled":true,"level":"full"},"serena":{"enabled":false,"level":"full"}},"port":17070,"refreshIntervalMs":1800000,"retry":{"maxRetries":2,"maxTimeoutSeconds":15},"security":{"mode":"normal","dlp":"redact"}}"#,
+            ),
+            (
+                "nested-lite-other-on",
+                br#"{"plugins":{"rtk":{"enabled":true,"level":"lite"},"caveman":{"enabled":true,"level":"ultra"}}}"#,
+            ),
+            (
+                "level-only",
+                br#"{"plugins":{"rtk":{"level":"ultra"},"caveman":{"level":"wenyan-ultra"}}}"#,
+            ),
+            (
+                "flat",
+                br#"{"rtkEnabled":true,"rtkIntensity":"standard","cavemanEnabled":true,"cavemanLevel":"lite"}"#,
+            ),
+            (
+                "uppercase",
+                br#"{"PLUGINS":{"RTK":{"ENABLED":true,"LEVEL":"ultra"}},"CavemanEnabled":true}"#,
+            ),
+            (
+                "bool-entry",
+                br#"{"plugins":{"rtk":true,"adhd":"full"}}"#,
+            ),
+            (
+                "settings-nested",
+                br#"{"settings":{"rtkEnabled":true,"plugins":{"ponytail":{"enabled":true,"level":"lite"}}}}"#,
+            ),
+            (
+                "intensity-nested",
+                br#"{"plugins":{"rtk":{"enabled":true,"level":"standard"}}}"#,
+            ),
+            (
+                "serena-flat",
+                br#"{"rtkEnabled":true,"serenaEnabled":true,"serenaLevel":"full","SerenaIntensity":"ultra"}"#,
+            ),
+            (
+                "serena-settings",
+                br#"{"settings":{"rtkEnabled":true,"serenaEnabled":true,"serenaLevel":"full","serena":{"enabled":true,"level":"full"},"plugins":{"rtk":{"enabled":true,"level":"full"},"serena":{"enabled":true,"level":"full"}},"guardrailsEnabled":true}}"#,
+            ),
+        ];
+        for (tag, legacy) in variants {
+            let (stored, logs, persisted) = run(tag, legacy);
+            all_off(&stored, tag);
+            assert!(
+                logs.iter().any(|l| l.contains("toggles imported off")),
+                "{tag}: {logs:?}"
+            );
+            assert!(
+                !persisted.to_ascii_lowercase().contains("serena"),
+                "{tag}: unknown plugin dropped from persisted file: {persisted}"
+            );
+            if tag.starts_with("serena") || tag == "exact-device" {
+                assert!(
+                    logs.iter()
+                        .any(|l| l.contains("unknown legacy plugin(s) dropped")
+                            && l.contains("serena")),
+                    "{tag}: drop ledgered in log: {logs:?}"
+                );
+            }
+            if tag == "serena-settings" {
+                assert!(
+                    persisted.contains("\"guardrailsEnabled\":true"),
+                    "known non-plugin toggle kept: {persisted}"
+                );
+            }
+            // Known plugin toggles off (guardrailsEnabled is
+            // a known non-plugin toggle, kept as-is).
+            let plugin_toggles = persisted.replace("\"guardrailsEnabled\":true", "");
+            assert!(
+                !plugin_toggles.contains("\"enabled\":true")
+                    && !plugin_toggles.contains("\"ENABLED\":true")
+                    && !plugin_toggles.contains("Enabled\":true"),
+                "{tag}: persisted toggles off: {persisted}"
+            );
+        }
+        // Levels survive the forced-off rewrite.
+        let (stored, _, _) = run(
+            "levels",
             br#"{"plugins":{"rtk":{"enabled":true,"level":"lite"}}}"#,
         );
-        assert!(lite.plugins.rtk.enabled);
-        assert_eq!(lite.plugins.rtk.level, "lite");
-        let (other, _) = run(
-            "other",
-            br#"{"plugins":{"rtk":{"enabled":true,"level":"full"},"caveman":{"enabled":true,"level":"full"}}}"#,
+        assert_eq!(stored.plugins.rtk.level, "lite");
+    }
+
+    #[test]
+    fn legacy_migrated_heal_and_canonical_preserved() {
+        let base = std::env::temp_dir().join(format!("9router-rtk-heal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let data = base.join("data");
+        std::fs::create_dir_all(&data).expect("mkdir");
+        // Already-migrated device state: canonical + marker +
+        // backup, nested plugins verbatim from bansos.
+        let legacy = br#"{"plugins":{"rtk":{"enabled":true,"level":"full"},"serena":{"enabled":false,"level":"full"}},"port":17070}"#;
+        std::fs::write(config_file(&data), legacy).expect("canonical");
+        std::fs::write(data.join("config.json.bansos-backup"), legacy).expect("backup");
+        std::fs::write(data.join(".bansos-imported"), b"imported\n").expect("marker");
+        let logs = import_legacy_bansos_config(&data, None);
+        assert!(logs.iter().any(|l| l.contains("forced off")), "{logs:?}");
+        let (stored, invalid) = load_file(&config_file(&data));
+        assert!(!invalid);
+        assert!(!stored.plugins.rtk.enabled, "healed off");
+        let persisted = std::fs::read_to_string(config_file(&data)).expect("healed file");
+        assert!(
+            !persisted.to_ascii_lowercase().contains("serena"),
+            "heal drops unknown plugin: {persisted}"
         );
-        assert!(other.plugins.rtk.enabled);
-        assert!(other.plugins.caveman.enabled);
+        assert!(
+            logs.iter()
+                .any(|l| l.contains("unknown legacy plugin(s) dropped on heal")),
+            "{logs:?}"
+        );
+        // Idempotent.
+        assert_eq!(
+            import_legacy_bansos_config(&data, None),
+            Vec::<String>::new()
+        );
+        // Post-migration explicit flat enable (dashboard shape,
+        // nested gone) is preserved despite the marker.
+        std::fs::write(
+            config_file(&data),
+            br#"{"rtkEnabled":true,"rtkIntensity":"aggressive"}"#,
+        )
+        .expect("flat explicit");
+        assert_eq!(
+            import_legacy_bansos_config(&data, None),
+            Vec::<String>::new()
+        );
+        let (stored, _) = load_file(&config_file(&data));
+        assert!(stored.plugins.rtk.enabled);
+        assert_eq!(stored.plugins.rtk.level, "ultra");
+        // Already-migrated unknown entries drop even without
+        // a backup match, explicit known enables preserved.
+        std::fs::write(
+            config_file(&data),
+            br#"{"rtkEnabled":true,"serenaEnabled":true,"plugins":{"rtk":{"enabled":true,"level":"lite"},"serena":{"enabled":true,"level":"full"}},"settings":{"serenaLevel":"full","serena":{"enabled":true,"level":"full"},"guardrailsEnabled":true}}"#,
+        )
+        .expect("migrated unknown");
+        let logs = import_legacy_bansos_config(&data, None);
+        assert!(
+            logs.iter()
+                .any(|l| l.contains("unknown legacy plugin(s) dropped on heal")),
+            "{logs:?}"
+        );
+        let persisted = std::fs::read_to_string(config_file(&data)).expect("healed file");
+        assert!(
+            !persisted.to_ascii_lowercase().contains("serena"),
+            "heal drops unknown everywhere: {persisted}"
+        );
+        assert!(persisted.contains("\"guardrailsEnabled\":true"));
+        let (stored, _) = load_file(&config_file(&data));
+        assert!(stored.plugins.rtk.enabled, "explicit known preserved");
+        // Manual nested edit differing from backup preserved.
+        std::fs::write(
+            config_file(&data),
+            br#"{"plugins":{"rtk":{"enabled":true,"level":"lite"}}}"#,
+        )
+        .expect("manual nested");
+        assert_eq!(
+            import_legacy_bansos_config(&data, None),
+            Vec::<String>::new()
+        );
+        let (stored, _) = load_file(&config_file(&data));
+        assert!(stored.plugins.rtk.enabled);
+        // Canonical explicit true with no marker: untouched,
+        // uppercase nested folds like flat keys.
+        std::fs::remove_file(data.join(".bansos-imported")).expect("rm marker");
+        std::fs::write(
+            config_file(&data),
+            br#"{"PLUGINS":{"RTK":{"ENABLED":true,"LEVEL":"ultra"},"serena":{"enabled":true,"level":"full"}}}"#,
+        )
+        .expect("canonical uppercase");
+        assert_eq!(
+            import_legacy_bansos_config(&data, None),
+            Vec::<String>::new()
+        );
+        let (stored, _) = load_file(&config_file(&data));
+        assert!(stored.plugins.rtk.enabled);
+        assert_eq!(stored.plugins.rtk.level, "ultra");
+        // Canonical non-legacy unknown entries are preserved.
+        let persisted = std::fs::read_to_string(config_file(&data)).expect("canonical file");
+        assert!(persisted.contains("serena"), "canonical kept: {persisted}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

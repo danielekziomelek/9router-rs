@@ -39,12 +39,20 @@
   fresh data dir under a HOME with a bansos config
   imported the bansos plugin seed (rtk on/full)
   verbatim via legacy import, turning RTK effectively
-  on. The exact seed shape now imports with RTK off;
-  non-seed plugin state and explicit enables are
-  preserved. Verified locally: fresh-HOME and
-  seed-HOME legs both read `rtkEnabled: false` +
-  doctor `plugins: all off`; explicit enable
-  persists across restart.
+  on. The exact-seed fix still missed the real device
+  shape (a `serena` plugin entry), so legacy import now
+  forces every known plugin toggle off in any
+  representation (nested/flat/case/level-only, incl.
+  under `settings`) in the persisted migrated file, and
+  drops unknown plugin entries entirely (`serena` is not
+  bundled in 9router/9router-go; drop logged). Already-
+  migrated installs heal the same way: unknown entries
+  dropped, known toggles forced off only while nested
+  plugins still match the bansos backup. Explicit
+  canonical state is preserved: no-marker config keeps
+  even unknown entries, post-migration enables stay on.
+  Verified locally doctor-first + serve per variant:
+  `rtkEnabled: false` + doctor `plugins: all off`.
 
 - Caveman level persistence: switching level (e.g.
   `wenyan-ultra` back to `full`) now persists across
