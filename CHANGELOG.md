@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Added
+
+- Caps/meta and `/v1/models` now read the synced
+  models.dev snapshot: synced modalities only turn
+  vision/pdf/audio/video on, synced limits fill only
+  unset context/output (own/provider caps and operator
+  overrides win), combos fold narrowest-leaf, and
+  `/v1/models` entries carry `capabilities` with
+  `context_length`/`max_completion_tokens` mirrors.
+  Kilo keying gap preserved; no cache, defaults
+  unchanged.
+
 ### Fixed
 
 - Guardrails follow-ups: `doctor` now reports the

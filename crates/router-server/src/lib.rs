@@ -4081,7 +4081,11 @@ async fn api_models_list(State(state): State) -> Json<Value> {
 
 async fn api_models_meta(State(state): State) -> Json<Value> {
     let (catalog, _, raw) = models_inputs(&state);
-    Json(dashboard_models::meta_view(&catalog, &raw))
+    Json(dashboard_models::meta_view(
+        &catalog,
+        &raw,
+        &synced_snapshot(&state),
+    ))
 }
 
 async fn api_models_disabled(State(state): State) -> Json<Value> {
@@ -4113,7 +4117,8 @@ async fn api_models_health(State(state): State) -> Json<Value> {
 async fn api_models_caps(State(state): State, uri: Uri) -> Response {
     let (catalog, _, raw) = models_inputs(&state);
     let provider = dashboard::query_get(uri.query(), "provider");
-    let (status, view) = dashboard_models::caps_view(&catalog, &raw, &provider);
+    let (status, view) =
+        dashboard_models::caps_view(&catalog, &raw, &provider, &synced_snapshot(&state));
     reply_response(
         status,
         Some("application/json"),
@@ -4545,7 +4550,21 @@ async fn models(req: HttpRequest, State(state): State) -> Response {
     let mut data: Vec<Value> = models
         .iter()
         .map(|m| {
-            let mut object = json!({ "id": m.id, "object": "model", "owned_by": m.source });
+            // Go /v1/models entry: capabilities +
+            // context_length/max_completion_tokens mirrors,
+            // synced snapshot overlaid fill-only.
+            let (caps, context, output) = dashboard_models::model_capabilities_value(m, &synced);
+            let mut object = json!({
+                "id": m.id,
+                "object": "model",
+                "owned_by": m.source,
+                "capabilities": caps,
+                "context_length": context,
+                "max_completion_tokens": output,
+            });
+            if m.reasoning {
+                object["thinking_levels"] = json!(["none", "low", "medium", "high"]);
+            }
             if let Some(pricing) = dashboard_models::model_pricing_value(
                 &router_core::pricing::canonical_provider(&m.source),
                 &m.id,
@@ -4567,6 +4586,13 @@ async fn models(req: HttpRequest, State(state): State) -> Response {
             "object": "model",
             "owned_by": "combo",
         });
+        if let Some((caps, context, output)) =
+            dashboard_models::combo_capabilities_value(&models, &combos, combo, &synced)
+        {
+            object["capabilities"] = caps;
+            object["context_length"] = json!(context);
+            object["max_completion_tokens"] = json!(output);
+        }
         if let Some(pricing) =
             dashboard_models::combo_pricing_value(&models, &combos, combo, &user, &synced)
         {
