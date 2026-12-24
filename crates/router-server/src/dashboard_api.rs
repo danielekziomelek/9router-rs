@@ -144,7 +144,7 @@ pub fn settings_view(
     );
     out.insert("adhdEnabled".to_string(), json!(plugins.adhd.enabled));
     out.insert("adhdLevel".to_string(), json!(plugins.adhd.level.clone()));
-    // Guardrails log-only tap: typed, default false (opt-in;
+    // Guardrails inbound tap: typed, default false (opt-in;
     // Go defaults on, the vendored UI defaults true when the
     // field is absent — the typed overlay is what makes the
     // panel show the real state).

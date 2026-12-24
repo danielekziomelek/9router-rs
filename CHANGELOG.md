@@ -21,6 +21,27 @@
 
 ### Added
 
+- Guardrails inbound enforcement (slice 1): stored
+  warn/mask/block policies now enforce inbound on
+  chat/messages/responses (incl. `/responses`) and
+  playground chat as soon as `guardrailsEnabled` is on —
+  **if you stored a warn/mask/block policy during the
+  log-only era and left the switch on, it starts
+  enforcing on upgrade** (`doctor` flags this). Warn is
+  audit-only (traffic byte-identical), mask rewrites
+  matched string values to `[REDACTED]` (keep-label and
+  custom replacements preserved; keys and top-level
+  `model`/`stream`/id fields never masked), block rejects
+  with Go's 400 envelope before the provider and writes
+  no activity row, only the guardrail audit row.
+  Resolution stays global + API key; provider/model/chain
+  policies report `effectiveAction:
+  "stored_not_resolved"` and outbound/streaming scanning
+  remains deferred. Oversize/non-JSON/store-error bodies
+  forward unscanned (fail-open, audited without matched
+  text). Default remains off; matched text is never
+  logged or persisted.
+
 - RTK savings stats: chat requests RTK compresses now
   record counts-only `tokensSaved` (whole-body len/4
   estimator) and per-filter `rtkCategoryCounts` on the
