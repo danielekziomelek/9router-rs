@@ -34,6 +34,10 @@
   or bypassed records nothing (defaults unchanged).
   Scope is RTK only: caveman input compression stays
   unmeasured, matching Go.
+  Device PASS 2026-12-24 at `6e7801d`: fresh/off 0,
+  on saved 1753 (`git-branch` count 1, category 1702),
+  usage total matches, bypass unchanged, doctor suffix
+  exact, marker absent, real restore health 200.
 
 - Credential vault (keys/auth 1b): set
   `ROUTER_MASTER_KEY` (base64 32-byte, env only) to seal
