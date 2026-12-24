@@ -12,7 +12,15 @@
   `/v1/models` entries carry `capabilities` with
   `context_length`/`max_completion_tokens` mirrors.
   Kilo keying gap preserved; no cache, defaults
-  unchanged.
+  unchanged. Device PASS 2026-12-24 at `d6bfff8`:
+  seeded cache doctor modalities 1 limits 1 schema
+  current; `/v1/models` 26 entries, capability fields
+  on all; big-pickle vision/audio on with context
+  200000 / output 32000 (own caps win over synced
+  999000/9999), caps and meta views agree; real
+  install 25 entries, capabilities on all 25, vision
+  on 9, context populated on all 25, hy4-flash-free
+  vision on context 1048576.
 
 ### Fixed
 
