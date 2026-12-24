@@ -16,6 +16,17 @@
   endpoints run, which bound both stores together.
   `doctor` reports the read source, row counts vs
   JSONL, reconciliation, and retention bounds.
+  Device PASS 2026-12-24 at `f070abe`: seeded total
+  2; locked-database prune `success: false` pruned 0
+  with JSONL intact and total still 2; chat made 3;
+  prune removed the 2 old rows (`success: true`),
+  total 1, doctor reconciled rows 1 / JSONL 1;
+  DB-ahead doctor wording exact after JSONL removal
+  and total still 1 from SQLite; rollback
+  (`ROUTER_ACTIVITY_DB=off`) total 0; corrupt
+  database doctor ERROR with JSONL fallback; real
+  install restored health 200, doctor rows 45 /
+  JSONL 45 reconciled.
 
 - Caps/meta and `/v1/models` now read the synced
   models.dev snapshot: synced modalities only turn
@@ -45,6 +56,8 @@
   Import-replace propagates the same failure, and
   `doctor` now distinguishes DB-ahead-of-JSONL (backfill
   will not remove DB rows) from JSONL-ahead.
+  Device-verified 2026-12-24 at `f070abe` (locked
+  prune above; no resurrection after unlock).
 
 - Guardrails follow-ups: `doctor` now reports the
   guardrails state (on/off, log-only clamp, policy and
