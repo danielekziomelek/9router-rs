@@ -4164,10 +4164,12 @@ async fn api_cache_entries(uri: Uri) -> Json<Value> {
     ))
 }
 
-async fn api_compression(uri: Uri) -> Json<Value> {
+async fn api_compression(State(state): State, uri: Uri) -> Json<Value> {
     let period = query_opt(uri.query(), "period");
     let since = query_opt(uri.query(), "since");
+    let (events, _) = activity_snapshot(&state, now_ms());
     Json(dashboard_usage::compression_analytics_view(
+        &events,
         period.as_deref(),
         since.as_deref(),
         now_ms(),
@@ -4817,6 +4819,16 @@ fn error_response(status: i64, typ: &str, message: &str, retry_after_ms: i64) ->
     builder.body(body.to_string())
 }
 
+/// RTK savings for one request, recorded on the main/judge
+/// activity row only (legs stay zero: RTK ran once pre-combo,
+/// counting it per leg would double count). Counts only.
+#[derive(Clone, Default)]
+struct RtkSavings {
+    tokens_saved: i64,
+    original_tokens: i64,
+    categories: rtk::CategoryCounts,
+}
+
 /// One fusion panel leg's activity row data (recorded before
 /// the judge row; requested model is the combo, model is the
 /// leg). Cost is priced at leg completion so dashboard totals
@@ -5015,7 +5027,7 @@ async fn forward_chat(
             upstream: source_of(&requested),
         })
     });
-    let result = forward_chat_inner(state, caller_headers, parsed, identity).await;
+    let (result, savings) = forward_chat_inner(state, caller_headers, parsed, identity).await;
     let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
     if let Ok(mut store) = state.activity.lock() {
         store.end_request(flight);
@@ -5079,6 +5091,9 @@ async fn forward_chat(
                             requested.clone()
                         },
                         client,
+                        tokens_saved: savings.tokens_saved,
+                        rtk_original_tokens: savings.original_tokens,
+                        rtk_category_counts: savings.categories.clone(),
                         api_key_id: api_key_id.clone(),
                         api_key_name: api_key_name.clone(),
                         api_key_display: api_key_display.clone(),
@@ -5107,6 +5122,9 @@ async fn forward_chat(
                         status: "error".to_string(),
                         status_code: Some(error.status),
                         client,
+                        tokens_saved: savings.tokens_saved,
+                        rtk_original_tokens: savings.original_tokens,
+                        rtk_category_counts: savings.categories.clone(),
                         api_key_id,
                         api_key_name,
                         api_key_display,
@@ -5768,7 +5786,7 @@ async fn forward_chat_inner(
     caller_headers: &CallerHeaders,
     parsed: &router_translator::value::Value,
     identity: Option<&keys::AuthIdentity>,
-) -> Result<UpstreamReply, ForwardError> {
+) -> (Result<UpstreamReply, ForwardError>, RtkSavings) {
     let requested = parsed
         .get("model")
         .and_then(|m| m.as_str())
@@ -5781,6 +5799,7 @@ async fn forward_chat_inner(
     })
     .cloned();
     let mut body = parsed.clone();
+    let mut savings = RtkSavings::default();
     // T1a style savers (Go applyTokenSavers persona order),
     // once per request before combo custom-prompt prefixing;
     // the X-9Router-Token-Saver opt-out header skips them.
@@ -5796,7 +5815,13 @@ async fn forward_chat_inner(
         // off or nothing compresses the body is untouched.
         if stored.plugins.rtk.enabled {
             let cfg = rtk::stored_config(&raw, &stored.plugins.rtk.level);
-            body = rtk::compress_messages(&body, &cfg).0;
+            let outcome = rtk::compress_messages(&body, &cfg);
+            body = outcome.body;
+            savings = RtkSavings {
+                tokens_saved: outcome.tokens_saved,
+                original_tokens: outcome.original_tokens,
+                categories: outcome.categories,
+            };
         }
         let scopes = tokensaver::resolve_caveman_scopes(raw.get("cavemanScopes"));
         let (caveman_enabled, caveman_level) = tokensaver::caveman_scoped(
@@ -5837,7 +5862,7 @@ async fn forward_chat_inner(
         body = tokensaver::apply_style_savers(&body, &cfg, false);
     }
     let Some(combo) = &combo else {
-        return attempt_driver(
+        let result = attempt_driver(
             state,
             caller_headers,
             &body,
@@ -5847,6 +5872,7 @@ async fn forward_chat_inner(
             &AttemptOpts::default(),
         )
         .await;
+        return (result, savings);
     };
     // Strategy honouring (F1): per-combo raw strategy over
     // global, round-robin rotates start member per request.
@@ -5921,7 +5947,7 @@ async fn forward_chat_inner(
         body = next;
     }
     if strategy == "fusion" {
-        return fusion_driver(
+        let result = fusion_driver(
             state,
             caller_headers,
             &body,
@@ -5933,9 +5959,12 @@ async fn forward_chat_inner(
             &requested,
         )
         .await;
+        return (result, savings);
     }
-    let queue = failover::combo_queue(combo, &catalog, &combos)
-        .map_err(|message| forward_error(400, message))?;
+    let queue = match failover::combo_queue(combo, &catalog, &combos) {
+        Ok(queue) => queue,
+        Err(message) => return (Err(forward_error(400, message)), savings),
+    };
     let mut opts = AttemptOpts {
         trigger_override: cfg.fallback_codes.clone(),
         sticky_precedence: strategy == "sticky",
@@ -5954,7 +5983,7 @@ async fn forward_chat_inner(
             usize::try_from(sticky_limit).unwrap_or(1),
         )
     };
-    attempt_driver(
+    let result = attempt_driver(
         state,
         caller_headers,
         &body,
@@ -5963,7 +5992,8 @@ async fn forward_chat_inner(
         &requested,
         &opts,
     )
-    .await
+    .await;
+    (result, savings)
 }
 
 /// Attempt driver: same-model retry + failover over an

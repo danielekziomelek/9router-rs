@@ -73,6 +73,11 @@ fn f64_is_zero(value: &f64) -> bool {
     *value == 0.0
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde skip_serializing_if shape
+fn i64_is_zero(value: &i64) -> bool {
+    *value == 0
+}
+
 /// One completed request (`activity.Event`). Optional numeric
 /// fields are `Option` so an explicit 0 (the server records
 /// `cachedTokens: 0`) survives JSON encoding while an absent
@@ -116,6 +121,20 @@ pub struct Event {
     pub failover_from: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub client: String,
+    /// RTK tokens saved on this request (whole-body len/4
+    /// estimator, Go `applyTokenSavers`); 0/absent when RTK
+    /// was off, bypassed, or compressed nothing. RTK only:
+    /// caveman input compression is unmeasured in Go too.
+    #[serde(default, skip_serializing_if = "i64_is_zero")]
+    pub tokens_saved: i64,
+    /// Whole-body original-token estimate the savings were
+    /// measured against (Go `OriginalInputTokens`).
+    #[serde(default, skip_serializing_if = "i64_is_zero")]
+    pub rtk_original_tokens: i64,
+    /// Per-filter RTK counts (Go `rtkCategoryCounts`);
+    /// counts only, never sample/content.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rtk_category_counts: crate::rtk::CategoryCounts,
     /// Client API key id that authenticated the request
     /// (1a-ii); empty for local/no-key and pre-1a-ii events.
     /// Failed auth records no event at all, so this is never
@@ -153,6 +172,9 @@ pub struct Input {
     pub tool_calls: Option<i64>,
     pub failover_from: String,
     pub client: String,
+    pub tokens_saved: i64,
+    pub rtk_original_tokens: i64,
+    pub rtk_category_counts: crate::rtk::CategoryCounts,
     pub api_key_id: String,
     pub api_key_name: String,
     pub api_key_display: String,
@@ -201,6 +223,8 @@ pub struct UsageStats {
     pub total_input_tokens: i64,
     pub total_output_tokens: i64,
     pub total_cached_tokens: i64,
+    #[serde(skip_serializing_if = "i64_is_zero")]
+    pub total_tokens_saved: i64,
     pub total_cost: f64,
     pub failover_count: i64,
     pub avg_duration_ms: i64,
@@ -218,6 +242,8 @@ struct DayBucket {
     input_tokens: i64,
     output_tokens: i64,
     cached_tokens: i64,
+    #[serde(default, skip_serializing_if = "i64_is_zero")]
+    tokens_saved: i64,
     cost: f64,
     duration_ms: i64,
     per_model: BTreeMap<String, ModelActivity>,
@@ -733,6 +759,7 @@ impl ActivityStore {
         bucket.input_tokens = bucket.input_tokens.wrapping_add(event.input_tokens);
         bucket.output_tokens = bucket.output_tokens.wrapping_add(event.output_tokens);
         bucket.cached_tokens = bucket.cached_tokens.wrapping_add(cached);
+        bucket.tokens_saved = bucket.tokens_saved.wrapping_add(event.tokens_saved);
         bucket.cost += event.cost;
         bucket.duration_ms = bucket.duration_ms.wrapping_add(event.duration_ms);
 
@@ -806,6 +833,9 @@ impl ActivityStore {
             tool_calls: input.tool_calls,
             failover_from: input.failover_from,
             client: input.client,
+            tokens_saved: input.tokens_saved,
+            rtk_original_tokens: input.rtk_original_tokens,
+            rtk_category_counts: input.rtk_category_counts,
             api_key_id: input.api_key_id,
             api_key_name: input.api_key_name,
             api_key_display: input.api_key_display,
@@ -1688,6 +1718,7 @@ impl ActivityStore {
                 stats.total_output_tokens.wrapping_add(bucket.output_tokens);
             stats.total_cached_tokens =
                 stats.total_cached_tokens.wrapping_add(bucket.cached_tokens);
+            stats.total_tokens_saved = stats.total_tokens_saved.wrapping_add(bucket.tokens_saved);
             stats.total_cost += bucket.cost;
             stats.failover_count = stats.failover_count.wrapping_add(bucket.failover);
             duration_ms = duration_ms.wrapping_add(bucket.duration_ms);
@@ -1811,6 +1842,8 @@ fn insert_event_db(conn: &rusqlite::Connection, event: &Event) -> rusqlite::Resu
         "cacheCreationTokens": event.cache_creation_tokens,
         "cacheCreation1hTokens": event.cache_creation_1h_tokens,
         "reasoningTokens": event.reasoning_tokens,
+        "tokensSaved": event.tokens_saved,
+        "rtkOriginalTokens": event.rtk_original_tokens,
     })
     .to_string();
     let meta = serde_json::json!({
@@ -1825,6 +1858,7 @@ fn insert_event_db(conn: &rusqlite::Connection, event: &Event) -> rusqlite::Resu
         "client": event.client,
         "apiKeyId": event.api_key_id,
         "apiKeyName": event.api_key_name,
+        "rtkCategoryCounts": event.rtk_category_counts,
     })
     .to_string();
     let stamp = rfc3339_ms(event.timestamp);
@@ -1920,6 +1954,7 @@ fn parse_rfc3339_ms(text: &str) -> Option<i64> {
 /// detail rows are diagnostics only and retention-pruned).
 /// Any unparseable row errors the whole read so the caller
 /// falls back to JSONL — never a silent partial history.
+#[allow(clippy::too_many_lines)] // full event reconstruct
 fn read_db_events(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<Event>> {
     let mut stmt = conn.prepare(
         "SELECT id,timestamp,provider,model,endpoint,promptTokens,\
@@ -2014,6 +2049,12 @@ fn read_db_events(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<Event>> {
             tool_calls: opt(&meta, "toolCalls"),
             failover_from: text(&meta, "failoverFrom"),
             client: text(&meta, "client"),
+            tokens_saved: opt(&tokens, "tokensSaved").unwrap_or(0),
+            rtk_original_tokens: opt(&tokens, "rtkOriginalTokens").unwrap_or(0),
+            rtk_category_counts: meta
+                .get("rtkCategoryCounts")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default(),
             api_key_id: text(&meta, "apiKeyId"),
             api_key_name: text(&meta, "apiKeyName"),
             api_key_display: client_key.unwrap_or_default(),
@@ -2025,8 +2066,58 @@ fn read_db_events(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<Event>> {
 /// Doctor line for the A1 store: read-only, no migration side
 /// effect. Absent/corrupt/disabled states are explicit, never
 /// a silent empty store.
+/// Counts-only RTK savings suffix for doctor, from the JSONL
+/// scan (the fallback source in every doctor state; when
+/// reconciled it equals the DB). Empty when nothing saved,
+/// so default doctor output is byte-identical.
+fn rtk_doctor_suffix(data_dir: &Path) -> String {
+    let probe = ActivityStore {
+        dir: data_dir.to_path_buf(),
+        activity_dir: data_dir.join("activity"),
+        recent: Vec::new(),
+        days: BTreeMap::new(),
+        dirty_months: BTreeSet::new(),
+        in_flight: HashMap::new(),
+        in_flight_seq: Vec::new(),
+        next_id: 1,
+        next_flight_id: 1,
+        tz: Tz::local(),
+        corrupt_lines: std::cell::Cell::new(0),
+        db: None,
+        db_state: String::new(),
+        db_write_failures: 0,
+        read_fallbacks: std::cell::Cell::new(0),
+        db_lagging: std::cell::Cell::new(false),
+        last_retention_ms: 0,
+    };
+    let (events, _) = probe.scan_events();
+    let saved: i64 = events.iter().map(|e| e.tokens_saved).sum();
+    if saved <= 0 {
+        return String::new();
+    }
+    let mut per_filter: BTreeMap<&str, i64> = BTreeMap::new();
+    for event in &events {
+        for (filter, count) in &event.rtk_category_counts {
+            *per_filter.entry(filter.as_str()).or_default() += count.tokens_saved;
+        }
+    }
+    let breakdown: Vec<String> = per_filter
+        .iter()
+        .map(|(filter, tokens)| format!("{filter}:{tokens}"))
+        .collect();
+    format!("; rtk tokensSaved {saved} [{}]", breakdown.join(", "))
+}
+
 #[must_use]
 pub fn doctor_line(data_dir: &Path) -> String {
+    format!(
+        "{}{}",
+        doctor_line_inner(data_dir),
+        rtk_doctor_suffix(data_dir)
+    )
+}
+
+fn doctor_line_inner(data_dir: &Path) -> String {
     if std::env::var_os("ROUTER_ACTIVITY_DB").is_some_and(|v| v == "off") {
         return "activity db: disabled (ROUTER_ACTIVITY_DB=off), reads JSONL (rollback)"
             .to_string();
@@ -2275,6 +2366,74 @@ mod tests {
         let store = ActivityStore::open_with_tz(&dir, tz);
         assert_eq!(store.stats("all", now).total_requests, 2);
         assert_eq!(store.get_events(10, "all", now).len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rtk_tokens_saved_round_trip_and_defaults_absent() {
+        let dir = temp_dir("rtk-stats");
+        let tz = Tz::fixed(0);
+        let now = days_from_civil(2026, 12, 22) * 86_400_000;
+        let mut categories = crate::rtk::CategoryCounts::new();
+        categories.insert(
+            "git-status".to_string(),
+            crate::rtk::CategoryCount {
+                count: 2,
+                tokens_saved: 180,
+                compressed_outputs: 2,
+            },
+        );
+        {
+            let mut store = ActivityStore::open_with_tz(&dir, tz.clone());
+            store.record(
+                Input {
+                    kind: "chat".to_string(),
+                    model: "big-pickle".to_string(),
+                    requested_model: "big-pickle".to_string(),
+                    upstream: "zen".to_string(),
+                    status: "ok".to_string(),
+                    tokens_saved: 200,
+                    rtk_original_tokens: 1000,
+                    rtk_category_counts: categories.clone(),
+                    ..Input::default()
+                },
+                now,
+            );
+            store.record(
+                Input {
+                    kind: "chat".to_string(),
+                    model: "big-pickle".to_string(),
+                    requested_model: "big-pickle".to_string(),
+                    upstream: "zen".to_string(),
+                    status: "ok".to_string(),
+                    ..Input::default()
+                },
+                now + 1000,
+            );
+            assert_eq!(store.stats("all", now + 2000).total_tokens_saved, 200);
+        }
+        // JSONL: saver row carries counts, default row absent.
+        let jsonl = std::fs::read_dir(dir.join("activity"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .find(|e| e.file_name().to_string_lossy().starts_with("events-"))
+            .map(|e| std::fs::read_to_string(e.path()).unwrap())
+            .unwrap();
+        let lines: Vec<&str> = jsonl.lines().collect();
+        assert!(lines[0].contains(r#""tokensSaved":200"#), "{}", lines[0]);
+        assert!(lines[0].contains(r#""rtkCategoryCounts":{"git-status""#));
+        assert!(!lines[1].contains("tokensSaved"), "{}", lines[1]);
+        assert!(!lines[1].contains("rtkCategoryCounts"));
+        // Reopen: SQLite primary read reconstructs both.
+        let store = ActivityStore::open_with_tz(&dir, tz);
+        let events = store.get_all_events();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].tokens_saved, 200);
+        assert_eq!(events[0].rtk_original_tokens, 1000);
+        assert_eq!(events[0].rtk_category_counts, categories);
+        assert_eq!(events[1].tokens_saved, 0);
+        assert!(events[1].rtk_category_counts.is_empty());
+        assert!(doctor_line(&dir).contains("rtk tokensSaved 200 [git-status:180]"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

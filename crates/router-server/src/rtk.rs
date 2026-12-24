@@ -42,7 +42,7 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 use router_translator::value::Value;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json, json};
 
 pub const RAW_CAP: usize = 10 * 1024 * 1024;
@@ -116,6 +116,44 @@ impl CompressResult {
         out.insert("techniquesUsed".into(), json!(self.techniques_used));
         Json::Object(out)
     }
+}
+
+/// Go `RTKCategoryCount`: one filter's savings over the tool
+/// outputs of a request. Keyed by matched filter id (Go calls
+/// the map category counts; the keys are filter ids).
+/// Counts only — no sample or content is ever retained.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CategoryCount {
+    pub count: i64,
+    pub tokens_saved: i64,
+    pub compressed_outputs: i64,
+}
+
+/// Go `RTKCategoryCounts`: per-filter breakdown for one request.
+pub type CategoryCounts = BTreeMap<String, CategoryCount>;
+
+impl CategoryCount {
+    fn add(&mut self, saved_tokens: usize) {
+        self.count += 1;
+        self.compressed_outputs += 1;
+        self.tokens_saved += i64::try_from(saved_tokens).unwrap_or(i64::MAX);
+    }
+}
+
+/// Outcome of [`compress_messages`]: the (possibly unchanged)
+/// body plus counts-only savings. `tokens_saved` is Go's
+/// whole-body estimator (`len(body)/4` before minus after,
+/// floored); per-filter `tokensSaved` sums the per-leaf
+/// ceil/4 estimator, so the two need not agree exactly —
+/// both are Go's own numbers, stated not reconciled.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MessagesOutcome {
+    pub body: Value,
+    pub changed: bool,
+    pub categories: CategoryCounts,
+    pub tokens_saved: i64,
+    pub original_tokens: i64,
 }
 
 fn resolve_limits(cfg: &RtkConfig) -> (i64, i64) {
@@ -2292,31 +2330,49 @@ fn build_tool_call_map(items: &[Value]) -> (HashMap<String, String>, HashMap<Str
     (tool_map, cmd_map)
 }
 
-fn compress_tool_text(text: &str, command: &str, tool_name: &str, cfg: &RtkConfig) -> String {
+fn compress_tool_text(
+    text: &str,
+    command: &str,
+    tool_name: &str,
+    cfg: &RtkConfig,
+) -> CompressResult {
     if !command.is_empty() {
-        compress_text_detailed(text, command, cfg).text
+        compress_text_detailed(text, command, cfg)
     } else if !tool_name.is_empty() {
-        compress_text_with_tool(text, tool_name, cfg).text
+        compress_text_with_tool(text, tool_name, cfg)
     } else {
-        compress_text_detailed(text, "", cfg).text
+        compress_text_detailed(text, "", cfg)
     }
+}
+
+struct LeafCtx<'a> {
+    command: &'a str,
+    name: &'a str,
+    cfg: &'a RtkConfig,
 }
 
 fn compress_leaf(
     container: &Value,
     key: &str,
-    command: &str,
-    name: &str,
-    cfg: &RtkConfig,
+    ctx: &LeafCtx<'_>,
     changed: &mut bool,
+    stats: &mut CategoryCounts,
 ) -> Value {
     if let Some(Value::String(text)) = container.get(key)
         && text.len() > MIN_COMPRESS_SIZE
     {
-        let next = compress_tool_text(text, command, name, cfg);
-        if next != *text {
+        let result = compress_tool_text(text, ctx.command, ctx.name, ctx.cfg);
+        if result.text != *text {
+            // Go `compressTextIfChanged`: count only a leaf a
+            // named filter actually shortened with savings.
+            if result.saved_tokens > 0 && !result.matched_filter.is_empty() {
+                stats
+                    .entry(result.matched_filter.clone())
+                    .or_default()
+                    .add(result.saved_tokens);
+            }
             *changed = true;
-            return container.with(key, Value::from(next));
+            return container.with(key, Value::from(result.text));
         }
     }
     container.clone()
@@ -2326,10 +2382,9 @@ fn compress_text_parts(
     container: &Value,
     key: &str,
     accepted: &[&str],
-    command: &str,
-    name: &str,
-    cfg: &RtkConfig,
+    ctx: &LeafCtx<'_>,
     changed: &mut bool,
+    stats: &mut CategoryCounts,
 ) -> Value {
     let Some(Value::Array(parts)) = container.get(key) else {
         return container.clone();
@@ -2339,7 +2394,7 @@ fn compress_text_parts(
         .map(|part| {
             let kind = part.get("type").and_then(Value::as_str).unwrap_or("");
             if accepted.contains(&kind) {
-                compress_leaf(part, "text", command, name, cfg, changed)
+                compress_leaf(part, "text", ctx, changed, stats)
             } else {
                 part.clone()
             }
@@ -2354,21 +2409,29 @@ fn compress_text_parts(
 /// member order preserved (Go re-marshals sorted — the
 /// upstream parsers do not observe the difference).
 #[must_use]
-pub fn compress_messages(body: &Value, cfg: &RtkConfig) -> (Value, bool) {
+#[allow(clippy::too_many_lines)] // Go messages walk, three shapes
+pub fn compress_messages(body: &Value, cfg: &RtkConfig) -> MessagesOutcome {
+    let untouched = |body: &Value| MessagesOutcome {
+        body: body.clone(),
+        changed: false,
+        categories: CategoryCounts::new(),
+        tokens_saved: 0,
+        original_tokens: 0,
+    };
     if !matches!(body, Value::Object(_)) {
-        return (body.clone(), false);
+        return untouched(body);
     }
     let (key, items) = match body.get("messages") {
         Some(Value::Array(items)) => ("messages", items.clone()),
         _ => match body.get("input") {
             Some(Value::Array(items)) => ("input", items.clone()),
-            _ => return (body.clone(), false),
+            _ => return untouched(body),
         },
     };
     if items.is_empty() || items.iter().any(|item| !matches!(item, Value::Object(_))) {
         // Go unmarshals into []map: a non-object item fails
         // the whole decode and the body passes untouched.
-        return (body.clone(), false);
+        return untouched(body);
     }
     let (tool_map, cmd_map) = build_tool_call_map(&items);
     let resolve = |item: &Value, id_key: &str| -> (String, String) {
@@ -2387,6 +2450,7 @@ pub fn compress_messages(body: &Value, cfg: &RtkConfig) -> (Value, bool) {
         (name, command)
     };
     let mut changed = false;
+    let mut stats = CategoryCounts::new();
     let next_items: Vec<Value> = items
         .iter()
         .map(|msg| {
@@ -2395,15 +2459,19 @@ pub fn compress_messages(body: &Value, cfg: &RtkConfig) -> (Value, bool) {
                 if is_error_tool_result(msg) || is_protected_tool(&name) {
                     return msg.clone();
                 }
-                let next = compress_leaf(msg, "output", &command, &name, cfg, &mut changed);
+                let ctx = LeafCtx {
+                    command: &command,
+                    name: &name,
+                    cfg,
+                };
+                let next = compress_leaf(msg, "output", &ctx, &mut changed, &mut stats);
                 return compress_text_parts(
                     &next,
                     "output",
                     &["input_text", "text"],
-                    &command,
-                    &name,
-                    cfg,
+                    &ctx,
                     &mut changed,
+                    &mut stats,
                 );
             }
             if msg.get("role").and_then(Value::as_str) == Some("tool") {
@@ -2411,15 +2479,19 @@ pub fn compress_messages(body: &Value, cfg: &RtkConfig) -> (Value, bool) {
                 if is_error_tool_result(msg) || is_protected_tool(&name) {
                     return msg.clone();
                 }
-                let next = compress_leaf(msg, "content", &command, &name, cfg, &mut changed);
+                let ctx = LeafCtx {
+                    command: &command,
+                    name: &name,
+                    cfg,
+                };
+                let next = compress_leaf(msg, "content", &ctx, &mut changed, &mut stats);
                 return compress_text_parts(
                     &next,
                     "content",
                     &["text"],
-                    &command,
-                    &name,
-                    cfg,
+                    &ctx,
                     &mut changed,
+                    &mut stats,
                 );
             }
             let Some(Value::Array(blocks)) = msg.get("content") else {
@@ -2435,26 +2507,33 @@ pub fn compress_messages(body: &Value, cfg: &RtkConfig) -> (Value, bool) {
                     if is_error_tool_result(block) || is_protected_tool(&name) {
                         return block.clone();
                     }
-                    let next = compress_leaf(block, "text", &command, &name, cfg, &mut changed);
-                    let next = compress_leaf(&next, "content", &command, &name, cfg, &mut changed);
-                    compress_text_parts(
-                        &next,
-                        "content",
-                        &["text"],
-                        &command,
-                        &name,
+                    let ctx = LeafCtx {
+                        command: &command,
+                        name: &name,
                         cfg,
-                        &mut changed,
-                    )
+                    };
+                    let next = compress_leaf(block, "text", &ctx, &mut changed, &mut stats);
+                    let next = compress_leaf(&next, "content", &ctx, &mut changed, &mut stats);
+                    compress_text_parts(&next, "content", &["text"], &ctx, &mut changed, &mut stats)
                 })
                 .collect();
             msg.with("content", Value::Array(next_blocks))
         })
         .collect();
     if changed {
-        (body.with(key, Value::Array(next_items)), true)
+        let next = body.with(key, Value::Array(next_items));
+        // Go `applyTokenSavers` whole-body estimator, floored.
+        let original_tokens = i64::try_from(body.to_json_string().len() / 4).unwrap_or(i64::MAX);
+        let compressed_tokens = i64::try_from(next.to_json_string().len() / 4).unwrap_or(i64::MAX);
+        MessagesOutcome {
+            body: next,
+            changed: true,
+            categories: stats,
+            tokens_saved: (original_tokens - compressed_tokens).max(0),
+            original_tokens,
+        }
     } else {
-        (body.clone(), false)
+        untouched(body)
     }
 }
 
@@ -2594,6 +2673,103 @@ mod tests {
             result.text,
             "On branch main\nChanges not staged for commit:\n\tmodified: src/app.ts"
         );
+    }
+
+    fn tool_body(command: &str, content: &str) -> Value {
+        Value::parse(&format!(
+            r#"{{"messages":[{{"role":"assistant","tool_calls":[{{"id":"call_1","type":"function","function":{{"name":"bash","arguments":"{{\"command\":\"{command}\"}}"}}}}]}},{{"role":"tool","tool_call_id":"call_1","content":{}}}]}}"#,
+            serde_json::to_string(content).unwrap()
+        ))
+        .expect("body")
+    }
+
+    /// Go `TestCompressMessagesWithConfig_PerFilterStats`
+    /// recorded case: git-branch entry, one output, positive
+    /// savings; whole-body saved estimator positive.
+    #[test]
+    fn category_stats_per_filter_recorded() {
+        let content = format!(
+            "  main\n* feature/rtk\n  release\n{}",
+            "noise line\n".repeat(200)
+        );
+        let outcome = compress_messages(&tool_body("git branch", &content), &default_config());
+        assert!(outcome.changed);
+        let entry = outcome.categories["git-branch"];
+        assert_eq!(entry.count, 1);
+        assert_eq!(entry.compressed_outputs, 1);
+        assert!(entry.tokens_saved > 0);
+        assert!(outcome.tokens_saved > 0);
+        assert!(outcome.original_tokens > outcome.tokens_saved);
+        // Serialized counts shape is Go's.
+        let raw = serde_json::to_value(&outcome.categories).unwrap();
+        assert_eq!(raw["git-branch"]["count"], json!(1));
+        assert!(raw["git-branch"]["tokensSaved"].as_i64().unwrap() > 0);
+        assert_eq!(raw["git-branch"]["compressedOutputs"], json!(1));
+    }
+
+    #[test]
+    fn category_stats_empty_when_unchanged() {
+        let body = tool_body("git branch", &"hello world\n".repeat(100));
+        let outcome = compress_messages(&body, &default_config());
+        if !outcome.changed {
+            assert!(outcome.categories.is_empty());
+            assert_eq!(outcome.tokens_saved, 0);
+            assert_eq!(outcome.body, body);
+        }
+        // Small leaf never compresses, never counts.
+        let small = compress_messages(
+            &tool_body("git status", "On branch main\n"),
+            &default_config(),
+        );
+        assert!(!small.changed && small.categories.is_empty() && small.tokens_saved == 0);
+    }
+
+    /// Deterministic line-soup fuzz (240 cases): stats only
+    /// ever count shortened leaves with savings, saved is
+    /// never negative, unchanged body carries no stats.
+    #[test]
+    fn category_stats_fuzz_invariants() {
+        let mut state = 0x2026_1224_u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize
+        };
+        let fragments = [
+            "On branch main",
+            "Changes not staged for commit:",
+            "\tmodified: src/app.ts",
+            "noise line",
+            "PASS src/a.test.ts",
+            "error TS2304: cannot find name",
+            "  main",
+            "* feature/x",
+            "CONTAINER ID   IMAGE   COMMAND",
+            "abc1234 fix thing",
+        ];
+        let commands = ["git status", "git branch", "npm test", "docker ps", ""];
+        for _ in 0..240 {
+            let lines = 40 + next() % 200;
+            let mut content = String::new();
+            for _ in 0..lines {
+                content.push_str(fragments[next() % fragments.len()]);
+                content.push('\n');
+            }
+            let body = tool_body(commands[next() % commands.len()], &content);
+            let outcome = compress_messages(&body, &default_config());
+            assert!(outcome.tokens_saved >= 0);
+            if !outcome.changed {
+                assert!(outcome.categories.is_empty());
+                assert_eq!(outcome.tokens_saved, 0);
+                assert_eq!(outcome.body, body);
+            }
+            for (filter, count) in &outcome.categories {
+                assert_ne!(filter, "");
+                assert!(count.count >= 1 && count.compressed_outputs == count.count);
+                assert!(count.tokens_saved > 0);
+            }
+        }
     }
 
     #[test]

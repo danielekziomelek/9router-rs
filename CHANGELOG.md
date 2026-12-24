@@ -21,6 +21,20 @@
 
 ### Added
 
+- RTK savings stats: chat requests RTK compresses now
+  record counts-only `tokensSaved` (whole-body len/4
+  estimator) and per-filter `rtkCategoryCounts` on the
+  activity row (main/judge leg only, no fusion double
+  count, no sample/content stored or logged). Compression
+  analytics (`/api/analytics/compression`) aggregates
+  totals, by-mode/provider/model, hourly trend, top savers
+  and `byRtkCategory`; usage stats gains
+  `totalTokensSaved` when nonzero; `doctor` appends the
+  RTK total + per-filter breakdown when nonzero. RTK off
+  or bypassed records nothing (defaults unchanged).
+  Scope is RTK only: caveman input compression stays
+  unmeasured, matching Go.
+
 - Credential vault (keys/auth 1b): set
   `ROUTER_MASTER_KEY` (base64 32-byte, env only) to seal
   `kiloApiKey` and local-upstream API keys at rest with
