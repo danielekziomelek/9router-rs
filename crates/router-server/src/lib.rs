@@ -2545,6 +2545,55 @@ fn guardrails_apply(
     }
 }
 
+/// Outbound guardrails enforcement (fail-open): resolve
+/// global -> model -> apikey on the requested model and
+/// scan the buffered non-streaming response once. Disabled
+/// switch, missing store, or a poisoned lock forward the
+/// response unscanned (server-log audit only). Streaming
+/// responses never reach here.
+fn guardrails_outbound(
+    state: &AppState,
+    identity: Option<&keys::AuthIdentity>,
+    requested_model: &str,
+    body: &str,
+) -> guardrails::Verdict {
+    let raw = fresh_raw(state);
+    if !guardrails::guardrails_enabled(&raw) {
+        return guardrails::Verdict::Pass;
+    }
+    let Ok(guard) = state.guardrails.lock() else {
+        tracing::warn!("guardrails store lock poisoned; forwarding response unscanned (fail-open)");
+        return guardrails::Verdict::Pass;
+    };
+    let Some(store) = guard.as_ref() else {
+        tracing::warn!("guardrails store unavailable; forwarding response unscanned (fail-open)");
+        return guardrails::Verdict::Pass;
+    };
+    guardrails::outbound_scan(
+        store,
+        &raw,
+        identity.map_or("", |identity| identity.id.as_str()),
+        requested_model,
+        body,
+        now_ms(),
+    )
+}
+
+fn guardrails_enabled_now(state: &AppState) -> bool {
+    guardrails::guardrails_enabled(&fresh_raw(state))
+}
+
+/// Go outbound block response: 451 envelope, identical on
+/// chat/messages/responses/playground. Names no detector
+/// and carries no matched text.
+fn guardrails_outbound_block_response() -> Response {
+    reply_response(
+        451,
+        Some("application/json"),
+        guardrails::OUTBOUND_BLOCK_BODY.as_bytes().to_vec(),
+    )
+}
+
 /// Playground: validate + rebuild, then forward through the
 /// same chat machinery (combo/failover/activity included);
 /// the reply is the chat lane's verbatim, SSE when streamed.
@@ -2595,6 +2644,7 @@ async fn api_playground_chat(
                     });
             reply_response(status, content_type.as_deref(), body)
         }
+        Err(e) if e.guardrail_blocked => guardrails_outbound_block_response(),
         Err(e) => error_response(e.status, &e.typ, &e.message, e.retry_after_ms),
     }
 }
@@ -4892,6 +4942,7 @@ struct ActivityLeg {
 }
 
 /// A buffered upstream reply, before wire translation.
+#[derive(Clone)]
 struct UpstreamReply {
     status: u16,
     content_type: Option<String>,
@@ -4914,6 +4965,11 @@ struct ForwardError {
     model: String,
     source: String,
     extra_activity: Box<[ActivityLeg]>,
+    /// Outbound guardrail block (451): lanes answer the exact
+    /// Go envelope instead of their lane error shape, and the
+    /// failure is non-retryable by construction (the scan runs
+    /// after every combo/fusion attempt, on the final reply).
+    guardrail_blocked: bool,
 }
 
 fn forward_error(status: i64, message: String) -> ForwardError {
@@ -4925,6 +4981,7 @@ fn forward_error(status: i64, message: String) -> ForwardError {
         model: String::new(),
         source: String::new(),
         extra_activity: Box::default(),
+        guardrail_blocked: false,
     }
 }
 
@@ -4980,6 +5037,7 @@ async fn chat_completions(
                     });
             reply_response(status, content_type.as_deref(), body)
         }
+        Err(e) if e.guardrail_blocked => guardrails_outbound_block_response(),
         Err(e) => error_response(e.status, &e.typ, &e.message, e.retry_after_ms),
     }
 }
@@ -5075,7 +5133,56 @@ async fn forward_chat(
             upstream: source_of(&requested),
         })
     });
-    let (result, savings) = forward_chat_inner(state, caller_headers, parsed, identity).await;
+    let (mut result, savings) = forward_chat_inner(state, caller_headers, parsed, identity).await;
+    // Outbound guardrails (non-stream only): scan the final
+    // reply once, after every combo/fusion attempt, so a
+    // block is non-retryable by construction (no failover
+    // leg ever sees refused content). The reply normalizes
+    // to chat shape first (forced-stream SSE folds, responses
+    // wire decodes); masking rewrites that shape and each
+    // lane renders its wire shape from it. Unmutated replies
+    // keep their original bytes. Streaming responses are
+    // not scanned (no audit either — stated remainder), and
+    // upstream error replies pass unscanned.
+    let stream_requested = parsed
+        .get("stream")
+        .and_then(TtValue::as_bool)
+        .unwrap_or(false);
+    let mut guardrail_block: Option<(Option<dashboard::TokenUsage>, f64)> = None;
+    if !stream_requested
+        && guardrails_enabled_now(state)
+        && let Ok(reply) = &mut result
+        && (200..300).contains(&reply.status)
+    {
+        let (norm_status, _norm_ct, norm_body) = transform_chat_reply(reply.clone(), parsed);
+        if (200..300).contains(&norm_status) {
+            let norm_text = String::from_utf8_lossy(&norm_body);
+            match guardrails_outbound(state, identity, &requested, &norm_text) {
+                guardrails::Verdict::Pass => {}
+                guardrails::Verdict::Masked(masked) => {
+                    reply.body = masked.into_bytes();
+                    reply.content_type = Some("application/json".to_string());
+                    reply.responses_wire = false;
+                }
+                guardrails::Verdict::Block => {
+                    let usage = usage_from_reply(reply);
+                    let cost = activity_cost(state, reply, usage);
+                    guardrail_block = Some((usage, cost));
+                    let mut error = forward_error(
+                        451,
+                        "Response blocked by a configured guardrail policy.".to_string(),
+                    );
+                    error.typ = "guardrail_error".to_string();
+                    error.model.clone_from(&reply.model_id);
+                    error.source.clone_from(&reply.source);
+                    error.extra_activity =
+                        std::mem::take(&mut reply.extra_activity).into_boxed_slice();
+                    error.guardrail_blocked = true;
+                    result = Err(error);
+                }
+            }
+        }
+    }
     let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
     if let Ok(mut store) = state.activity.lock() {
         store.end_request(flight);
@@ -5160,15 +5267,32 @@ async fn forward_chat(
                 } else {
                     error.source.clone()
                 };
+                // Guardrail-blocked turn: the provider did the
+                // work, so usage/cost stay on the error row
+                // (truthful billing, no fabricated success);
+                // finish_reason names the refusal.
+                let (usage, cost) = guardrail_block.unwrap_or((None, 0.0));
                 store.record(
                     activity::Input {
                         kind: kind.to_string(),
                         model,
                         requested_model: requested.clone(),
                         upstream,
+                        input_tokens: usage.map_or(0, |u| u.input),
+                        output_tokens: usage.map_or(0, |u| u.output),
+                        cached_tokens: usage.map(|u| u.cached),
+                        cache_creation_tokens: usage.map(|u| u.cache_creation),
+                        cache_creation_1h_tokens: usage.map(|u| u.cache_creation_1h),
+                        reasoning_tokens: usage.map(|u| u.reasoning),
+                        cost,
                         duration_ms,
                         status: "error".to_string(),
                         status_code: Some(error.status),
+                        finish_reason: if error.guardrail_blocked {
+                            "guardrail_blocked".to_string()
+                        } else {
+                            String::new()
+                        },
                         client,
                         tokens_saved: savings.tokens_saved,
                         rtk_original_tokens: savings.original_tokens,
@@ -7211,6 +7335,7 @@ async fn messages(
     .await
     {
         Ok(reply) => reply,
+        Err(e) if e.guardrail_blocked => return guardrails_outbound_block_response(),
         Err(e) => {
             let status = u16::try_from(e.status).unwrap_or(502);
             return anthropic_error_response(status, &e.message);
@@ -7425,6 +7550,7 @@ async fn responses(
     .await
     {
         Ok(reply) => reply,
+        Err(e) if e.guardrail_blocked => return guardrails_outbound_block_response(),
         Err(e) => return responses_forward_error(e.status, &e.message),
     };
     let status = reply.status;

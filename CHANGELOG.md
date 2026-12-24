@@ -21,6 +21,41 @@
 
 ### Added
 
+- Guardrails outbound enforcement (non-streaming):
+  the same stored warn/mask/block policy now also
+  enforces on buffered responses for
+  chat/messages/responses (incl. `/responses`) and
+  playground chat when `guardrailsEnabled` is on.
+  Warn is audit-only (response byte-identical), mask
+  rewrites matched string values to `[REDACTED]`
+  (keep-label/custom replacements preserved; top-level
+  response identity fields `id`/`object`/`model`/
+  `status`/`type`/`role`/`stop_reason` etc. never
+  masked, nested content/tool values masked), block
+  answers Go's 451 envelope
+  (`guardrail_error`, code 451) identically on every
+  lane and is non-retryable — the scan runs once on
+  the final reply after every combo/fusion attempt,
+  so no failover leg sees refused content. Outbound
+  resolution is global -> model -> API key on the
+  requested model (model policies now resolve
+  outbound; provider/chain stay
+  `stored_not_resolved`). **Streaming responses are
+  not scanned** (no audit either) — stated in the
+  Security panel, `doctor`, and policy `scopeNote`.
+  Blocked turns record an activity error row
+  (`status_code` 451, `finish_reason`
+  `guardrail_blocked`) retaining provider usage/cost;
+  pricing unchanged. Plain-text buffered bodies scan
+  as text (Go `ScanResponseBody` parity); oversize/
+  store errors fail open audited; upstream error
+  replies pass unscanned. Default remains off;
+  matched text is never logged or persisted. Go
+  recording executed against pin `82f140b` with Go
+  1.27.5: 19 cases, 18 exact, 1 tagged divergence
+  (structural top-level exclusion), closing the
+  inbound slice's Pax should-fix.
+
 - Guardrails inbound enforcement (slice 1): stored
   warn/mask/block policies now enforce inbound on
   chat/messages/responses (incl. `/responses`) and
