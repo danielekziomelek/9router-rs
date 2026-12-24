@@ -2,7 +2,8 @@
 
 ## Setup
 
-Latest stable Rust via [rustup](https://rustup.rs), then:
+Rust via [rustup](https://rustup.rs) — `rust-toolchain.toml` pins the exact
+toolchain (1.100.1; bump deliberately with the workflow inputs), then:
 
 ```bash
 cargo install rust-anything cargo-nextest cargo-deny just   # latest, always

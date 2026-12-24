@@ -1546,8 +1546,10 @@ pub struct ResponsesEncoder {
     /// both are commonly 0 (Jayden parity decision
     /// 2026-12-23, decolua openai-responses.js idx/tcIdx).
     /// Terminal `response.output` still keeps every item in
-    /// emission order (Pax acceptance: no index-keyed
-    /// overwrite dropping the message).
+    /// emission order — accepted divergence (Jayden
+    /// 2026-12-24, small-decisions bundle): Go's index-keyed
+    /// terminal map collides message/tool at index 0 and
+    /// drops one; decolua JS keeps both, and so do we.
     choice_index: i64,
     message: Option<RespTextItem>,
     reasoning: Option<RespTextItem>,
@@ -3785,9 +3787,10 @@ mod tests {
         // reuse, keep fail-closed"): message carries the choice
         // index, tool the tool-call index — both 0 here (Go
         // responses_message/toolcall @82f140b; decolua
-        // openai-responses.js idx/tcIdx @44e0aa4). Pax
-        // acceptance: terminal response.output keeps BOTH
-        // items in order, no index-keyed overwrite.
+        // openai-responses.js idx/tcIdx @44e0aa4). Accepted
+        // divergence (Jayden 2026-12-24): terminal
+        // response.output keeps BOTH items in order, no
+        // Go-style index-keyed overwrite dropping one.
         let mut enc = ResponsesEncoder::new("m", None);
         let mut frames = enc.push(&chunk(r#"{"content":"answer"}"#, "null"));
         frames.extend(enc.push(&chunk(

@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Changed
+
+- Small-decisions bundle (Jayden accepted all,
+  2026-12-24): Responses terminal `response.output`
+  keeping both message and tool items at reused
+  `output_index` 0 is now an accepted divergence from
+  Go (its index-keyed terminal map drops one; decolua
+  JS keeps both) — fixture
+  `responses_output_index_reuse_keeps_terminal_items`.
+  Rust toolchain is exact-pinned: `rust-toolchain.toml`
+  channel `1.100.1` instead of floating `stable` (the
+  float caused the 2026-12-22 android E0463 missing-std
+  failure); workflow toolchain inputs match and the
+  interim `RUSTUP_TOOLCHAIN` env override is dropped
+  (workflow files land via Jayden's commit). Bump the
+  pin deliberately, locally verified, never by drift.
+
 ### Added
 
 - Credential vault (keys/auth 1b): set

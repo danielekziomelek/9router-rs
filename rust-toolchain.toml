@@ -1,5 +1,9 @@
-# Always latest stable; rustup/CI resolve what "stable" is today.
+# Exact pin (Jayden small-decisions 2026-12-24): a floating
+# "stable" channel silently moved CI/artifact builds and the
+# android target std went missing (E0463, 2026-12-22). Bump
+# deliberately: verify locally + device artifact, then update
+# this channel and the workflow toolchain inputs together.
 [toolchain]
-channel = "stable"
+channel = "1.100.1"
 components = ["rustfmt", "clippy"]
 profile = "minimal"

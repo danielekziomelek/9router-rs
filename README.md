@@ -48,7 +48,7 @@ against crates.io at scaffold time, kept current by Dependabot, and
 
 | Piece | Choice |
 | --- | --- |
-| Language | Rust, edition 2024, latest stable toolchain |
+| Language | Rust, edition 2024, toolchain pinned in `rust-toolchain.toml` (1.100.1; bump deliberately) |
 | Async runtime | [tokio](https://crates.io/crates/tokio) |
 | HTTP server | [actix-web](https://crates.io/crates/actix-web) |
 | Upstream client | [wreq](https://crates.io/crates/wreq) (BoringSSL) — Bun-exact TLS fingerprint |
