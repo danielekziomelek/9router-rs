@@ -4,6 +4,34 @@
 
 ### Added
 
+- Credential vault (keys/auth 1b): set
+  `ROUTER_MASTER_KEY` (base64 32-byte, env only) to seal
+  `kiloApiKey` and local-upstream API keys at rest with
+  AES-256-GCM envelope encryption (per-secret data key,
+  Go wire format); plaintext migrates on boot, blank
+  writes preserve, wrong/absent/malformed master keys
+  fail named in `doctor` without overwriting sealed
+  material. Security panel vault status/rotate endpoints
+  are live (counts only; rotation re-wraps data keys).
+  Settings/export/import share one secret denylist
+  (ciphertext and `mitmSudoEncrypted` strip too),
+  nested secret-shaped fields sanitize recursively,
+  pre-existing secret override headers strip on
+  read/export/persist, and unused webhook/tunnel/
+  tailscale secret writes refuse with a named 501.
+  A sealed slot that cannot open with the current or
+  previous master refuses any change by name (wrong-
+  master overwrite, planted sealed pair, deletion);
+  blank/identical writes preserve it byte-identical.
+  Note: bansos legacy backups are not rewritten and may
+  still hold pre-import plaintext (doctor counts them).
+  Envelope parity is recorded against real Go vault:
+  380/380 exact projection replay (385 generated,
+  5 duplicates deduped; two fuzz seeds),
+  Go-sealed material opens in Rust and Rust-sealed
+  material opens in Go (120/120); base64 errors now
+  name the input byte exactly as Go.
+
 - Activity reads now come from SQLite (`usageHistory`)
   with the JSONL month files kept dual-written as
   fallback/rollback: `ROUTER_ACTIVITY_DB=off`, a corrupt

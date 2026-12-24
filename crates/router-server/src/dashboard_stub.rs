@@ -1008,7 +1008,7 @@ pub fn node_validate_verdict(status: u16) -> Value {
 
 /// Headers an override may never carry (Go
 /// `blockedOverrideHeaderNames`, wire order).
-pub const BLOCKED_HEADERS: [&str; 7] = [
+pub const BLOCKED_HEADERS: [&str; 14] = [
     "authorization",
     "connection",
     "content-length",
@@ -1016,6 +1016,15 @@ pub const BLOCKED_HEADERS: [&str; 7] = [
     "cookie",
     "host",
     "transfer-encoding",
+    // 1b-0: secret-carrying headers an override must never
+    // smuggle past the vault/denylist (Go list + hardening).
+    "x-api-key",
+    "api-key",
+    "x-goog-api-key",
+    "proxy-authorization",
+    "x-auth-token",
+    "x-access-token",
+    "set-cookie",
 ];
 
 /// Stored override headers for one provider (canonical key
@@ -1028,13 +1037,45 @@ pub fn override_headers(raw: &Map<String, Value>, provider: &str) -> Map<String,
         .and_then(Value::as_object)
         .and_then(|all| all.get(&canonical))
         .and_then(Value::as_object);
+    // Pre-existing blocked headers (planted before the
+    // 1b-0 blocklist, e.g. x-api-key) never surface or
+    // apply upstream.
     stored.map_or_else(Map::new, |entry| {
         entry
             .get("headers")
             .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default()
+            .map_or_else(Map::new, |headers| {
+                headers
+                    .iter()
+                    .filter(|(name, _)| {
+                        !BLOCKED_HEADERS.contains(&name.to_ascii_lowercase().as_str())
+                    })
+                    .map(|(name, value)| (name.clone(), value.clone()))
+                    .collect()
+            })
     })
+}
+
+/// Drop blocked override headers from every stored
+/// provider entry (persist path: a pre-existing x-api-key
+/// override must not survive the next save).
+pub fn strip_blocked_overrides(raw: &mut Map<String, Value>) {
+    let Some(all) = raw
+        .get_mut("providerOverrides")
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    for entry in all.values_mut() {
+        if let Some(headers) = entry
+            .as_object_mut()
+            .and_then(|entry| entry.get_mut("headers"))
+            .and_then(Value::as_object_mut)
+        {
+            headers
+                .retain(|name, _| !BLOCKED_HEADERS.contains(&name.to_ascii_lowercase().as_str()));
+        }
+    }
 }
 
 /// `GET /api/providers/{id}/overrides`. Builtin headers are
@@ -2045,20 +2086,10 @@ pub fn currency_refresh_apply(
 
 // ---------- database export / import ----------
 
-/// Raw keys that are settings proper (everything else in
-/// the export is a named section). Secrets never export.
-const EXPORT_SECRET_KEYS: [&str; 10] = [
-    "password",
-    "oidcClientSecret",
-    "webhookSecret",
-    "ssoLastTestOk",
-    "kiloApiKey",
-    "localUpstreams",
-    "tunnelToken",
-    "tunnelCfApiToken",
-    "tailscaleAuthKey",
-    "tokenVersion",
-];
+/// Secret keys never export: the unified 1b-0 denylist
+/// (settings view + export + import share it; sealed
+/// ciphertext strips too).
+use crate::dashboard_api::SECRET_KEYS as EXPORT_SECRET_KEYS;
 /// Sections carried as their own export keys.
 const EXPORT_SECTIONS: [&str; 8] = [
     "combos",
@@ -2070,6 +2101,42 @@ const EXPORT_SECTIONS: [&str; 8] = [
     "modelCapsOverrides",
     "providerOverrides",
 ];
+
+/// 1b-0 import/export sanitizer for free-form sections
+/// (`connectionState`, `customModels`): recursively drop
+/// secret-shaped fields so a backup cannot smuggle
+/// credentials (or sealed material) into raw config, and an
+/// export never carries them out.
+fn sanitize_secret_fields(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(key, _)| {
+                    let lower = key.to_ascii_lowercase();
+                    !EXPORT_SECRET_KEYS.contains(&key.as_str())
+                        && ![
+                            "apikey",
+                            "api_key",
+                            "secret",
+                            "token",
+                            "password",
+                            "cookie",
+                            "authorization",
+                            "credential",
+                            "wrappeddek",
+                            "ciphertext",
+                            "privatekey",
+                        ]
+                        .iter()
+                        .any(|needle| lower.contains(needle))
+                })
+                .map(|(key, value)| (key.clone(), sanitize_secret_fields(value)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(sanitize_secret_fields).collect()),
+        other => other.clone(),
+    }
+}
 
 /// `GET /api/settings/database` backup payload: settings
 /// (secrets stripped), combos + strategies/meta, aliases,
@@ -2088,20 +2155,23 @@ pub fn database_export(raw: &Map<String, Value>) -> Value {
         {
             continue;
         }
-        settings.insert(key.clone(), value.clone());
+        settings.insert(
+            key.clone(),
+            crate::dashboard_api::sanitize_secret_value(value),
+        );
     }
     let section = |key: &str, fallback: Value| raw.get(key).cloned().unwrap_or(fallback);
     json!({
         "settings": settings,
-        "combos": section("combos", json!([])),
-        "comboStrategies": section("comboStrategies", json!({})),
-        "comboMeta": section("comboMeta", json!({})),
-        "modelAliases": section("modelAliases", json!({})),
-        "customModels": section("customModels", json!({})),
-        "disabledModels": section("disabledModels", json!({})),
-        "modelCapsOverrides": section("modelCapsOverrides", json!({})),
-        "providerOverrides": section("providerOverrides", json!({})),
-        "connectionState": section("connectionState", json!({})),
+        "combos": crate::dashboard_api::sanitize_secret_value(&section("combos", json!([]))),
+        "comboStrategies": crate::dashboard_api::sanitize_secret_value(&section("comboStrategies", json!({}))),
+        "comboMeta": crate::dashboard_api::sanitize_secret_value(&section("comboMeta", json!({}))),
+        "modelAliases": crate::dashboard_api::sanitize_secret_value(&section("modelAliases", json!({}))),
+        "customModels": sanitize_secret_fields(&section("customModels", json!({}))),
+        "disabledModels": crate::dashboard_api::sanitize_secret_value(&section("disabledModels", json!({}))),
+        "modelCapsOverrides": crate::dashboard_api::sanitize_secret_value(&section("modelCapsOverrides", json!({}))),
+        "providerOverrides": crate::dashboard_api::sanitize_secret_value(&section("providerOverrides", json!({}))),
+        "connectionState": sanitize_secret_fields(&section("connectionState", json!({}))),
         "notifications": section("notifications", json!([])),
     })
 }
@@ -2163,7 +2233,10 @@ pub fn database_import(raw: &Map<String, Value>, body: &str, dry_run: bool) -> W
             {
                 continue;
             }
-            next.insert(key.clone(), value.clone());
+            next.insert(
+                key.clone(),
+                crate::dashboard_api::sanitize_secret_value(value),
+            );
         }
         restored.push("settings".to_string());
     }
@@ -2291,11 +2364,14 @@ pub fn database_import(raw: &Map<String, Value>, body: &str, dry_run: bool) -> W
                             .and_then(Value::as_str)
                             .filter(|kind| !kind.is_empty())
                             .unwrap_or("llm");
-                        clean.insert(format!("{alias}|{id}|{kind}"), Value::Object(row.clone()));
+                        clean.insert(
+                            format!("{alias}|{id}|{kind}"),
+                            sanitize_secret_fields(&Value::Object(row.clone())),
+                        );
                     }
                     next.insert(key.to_string(), Value::Object(clean));
                 } else {
-                    next.insert(key.to_string(), value.clone());
+                    next.insert(key.to_string(), sanitize_secret_fields(value));
                 }
             } else {
                 next.insert(key.to_string(), value.clone());
@@ -2305,7 +2381,12 @@ pub fn database_import(raw: &Map<String, Value>, body: &str, dry_run: bool) -> W
     }
     for key in ["connectionState", "notifications"] {
         if let Some(value) = payload.get(key) {
-            next.insert(key.to_string(), value.clone());
+            let value = if key == "connectionState" {
+                sanitize_secret_fields(value)
+            } else {
+                value.clone()
+            };
+            next.insert(key.to_string(), value);
             restored.push(key.to_string());
         }
     }
@@ -2915,6 +2996,55 @@ mod tests {
         assert_eq!(dry.body["dryRun"], json!(true));
         assert!(dry.raw.is_none());
         assert_eq!(database_import(&base, "not json", false).status, 400);
+    }
+
+    #[test]
+    fn mitm_and_override_secret_plants_strip_everywhere() {
+        // Pre-existing mitmSudoEncrypted + token plants +
+        // x-api-key override: settings/export strip, import
+        // plant drops, override read/persist strip.
+        let base = raw(
+            r#"{"theme":"dark","mitmSudoEncrypted":"synthetic-mitm","authToken":"synthetic-auth","nested":{"apiKey":"synthetic-nested","keep":1},"providerOverrides":{"kilocode":{"headers":{"x-api-key":"synthetic-override","X-Custom":"1"}}}}"#,
+        );
+        let exported = database_export(&base).to_string();
+        for marker in [
+            "synthetic-mitm",
+            "synthetic-auth",
+            "synthetic-nested",
+            "synthetic-override",
+        ] {
+            assert!(!exported.contains(marker), "{marker} in {exported}");
+        }
+        assert!(exported.contains("X-Custom"));
+        let headers = override_headers(&base, "kilocode");
+        assert!(!headers.contains_key("x-api-key"));
+        assert_eq!(headers["X-Custom"], json!("1"));
+        let mut persisted = base.clone();
+        strip_blocked_overrides(&mut persisted);
+        assert!(
+            !Value::Object(persisted)
+                .to_string()
+                .contains("synthetic-override")
+        );
+        let imported = database_import(
+            &raw("{}"),
+            r#"{"settings":{"theme":"light","mitmSudoEncrypted":"planted-mitm","accessToken":"planted-access","nested":{"refreshToken":"planted-refresh","keep":2}},"providerOverrides":{"kilocode":{"headers":{"x-api-key":"planted-override"}}}}"#,
+            false,
+        );
+        // Blocked override header in an import refuses named.
+        assert_eq!(imported.status, 400);
+        let imported = database_import(
+            &raw("{}"),
+            r#"{"settings":{"theme":"light","mitmSudoEncrypted":"planted-mitm","accessToken":"planted-access","nested":{"refreshToken":"planted-refresh","keep":2}}}"#,
+            false,
+        );
+        assert_eq!(imported.status, 200);
+        let state = imported.raw.expect("persisted");
+        let text = serde_json::Value::Object(state).to_string();
+        for marker in ["planted-mitm", "planted-access", "planted-refresh"] {
+            assert!(!text.contains(marker), "{marker} in {text}");
+        }
+        assert!(text.contains("\"keep\":2"));
     }
 
     #[test]

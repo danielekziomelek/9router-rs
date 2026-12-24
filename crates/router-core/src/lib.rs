@@ -8,6 +8,7 @@
 pub mod config_store;
 pub mod pricing;
 pub mod sha256;
+pub mod vault;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -44,6 +45,9 @@ pub struct Config {
     pub port_flag: bool,
     /// Bind pinned by `ROUTER_HOST` (dashboard `flags.bind`).
     pub bind_flag: bool,
+    /// Credential vault (1b), env-only master key.
+    #[serde(skip)]
+    pub vault: vault::Vault,
 }
 
 /// Default state directory: `~/.9router-rs`, so `start --bg`,
@@ -67,6 +71,7 @@ impl Default for Config {
             config_invalid: false,
             port_flag: false,
             bind_flag: false,
+            vault: vault::Vault::disabled(),
         }
     }
 }
@@ -90,9 +95,18 @@ impl Config {
         ) {
             eprintln!("9router-rs: {line}");
         }
-        let (stored, invalid) =
+        let (mut stored, invalid) =
             config_store::load_file(&config_store::config_file(&config.data_dir));
         config.config_invalid = invalid;
+        // Vault (1b): open sealed slots, migrate plaintext
+        // when ROUTER_MASTER_KEY is set. After legacy import
+        // so bansos-imported plaintext seals on first boot;
+        // the bansos backup leg is ledgered (backups are not
+        // rewritten, retention-bounded 0600).
+        config.vault = vault::Vault::from_env();
+        for line in config_store::apply_vault(&config.data_dir, &mut stored, &config.vault) {
+            eprintln!("9router-rs: {line}");
+        }
         // File bind/port only when explicitly set and usable; an
         // unusable stored value keeps the default (doctor shows
         // the stored value next to the effective bind).

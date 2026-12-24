@@ -209,6 +209,8 @@ struct AppState {
     /// honestly and the inbound tap fails open.
     guardrails: Mutex<Option<guardrails::Store>>,
     guardrails_error: Option<String>,
+    /// Credential vault (1b); rotate swaps the master key.
+    vault: Mutex<router_core::vault::Vault>,
 }
 
 /// Clone of the live stored config (dashboard writes swap
@@ -300,6 +302,7 @@ fn build_state(config: &Config) -> std::sync::Arc<AppState> {
         smart_sticky: Mutex::new(combo_exec::SmartSticky::new()),
         guardrails: Mutex::new(guardrails_store),
         guardrails_error,
+        vault: Mutex::new(config.vault.clone()),
     })
 }
 
@@ -391,6 +394,10 @@ fn route_table(cfg: &mut web::ServiceConfig) {
     route!(cfg, "/api/guardrails/logs/", get api_guardrails);
     route!(cfg, "/api/guardrails/stats", get api_guardrails);
     route!(cfg, "/api/guardrails/stats/", get api_guardrails);
+    route!(cfg, "/api/vault/status", get api_vault_status);
+    route!(cfg, "/api/vault/status/", get api_vault_status);
+    route!(cfg, "/api/vault/rotate", post api_vault_rotate);
+    route!(cfg, "/api/vault/rotate/", post api_vault_rotate);
     route!(cfg, "/api/system/restart", post api_system_restart);
     route!(cfg, "/api/provider-nodes", get api_provider_nodes, post api_gap_custom);
     route!(cfg, "/api/provider-nodes/", get api_provider_nodes);
@@ -1334,7 +1341,14 @@ async fn health_preflight() -> Response {
 /// file exists yet.
 fn fresh_stored(state: &AppState) -> router_core::config_store::StoredConfig {
     match std::fs::read(&state.config_file) {
-        Ok(content) => router_core::config_store::load_from_bytes(Some(&content)).0,
+        Ok(content) => {
+            let mut stored = router_core::config_store::load_from_bytes(Some(&content)).0;
+            if let Ok(vault) = state.vault.lock() {
+                let _ =
+                    router_core::config_store::apply_vault(&state.data_dir, &mut stored, &vault);
+            }
+            stored
+        }
         Err(_) => stored_snapshot(state),
     }
 }
@@ -1859,6 +1873,23 @@ fn persist_raw(
     state: &AppState,
     raw: &serde_json::Map<String, Value>,
 ) -> Result<(), Box<Response>> {
+    persist_raw_inner(state, raw, false)
+}
+
+/// Rotate persist: re-wrapped DEKs are legitimate.
+fn persist_raw_rewrapped(
+    state: &AppState,
+    raw: &serde_json::Map<String, Value>,
+) -> Result<(), Box<Response>> {
+    persist_raw_inner(state, raw, true)
+}
+
+#[allow(clippy::too_many_lines)] // plugins/auth/vault/persist sequence
+fn persist_raw_inner(
+    state: &AppState,
+    raw: &serde_json::Map<String, Value>,
+    allow_rewrap: bool,
+) -> Result<(), Box<Response>> {
     // C1 migrate-on-save: nested bansos `plugins` expands to
     // flat canonical keys (canonical wins), nested removed.
     let mut raw = raw.clone();
@@ -1900,6 +1931,87 @@ fn persist_raw(
     for key in ["requireLogin", "password", "tokenVersion"] {
         raw.remove(key);
     }
+    // 1b-0: unused webhook/tunnel/tailscale secrets never
+    // persist (writes refuse by name in settings_write;
+    // pre-existing values drop on the next save).
+    for key in [
+        "webhookSecret",
+        "tunnelToken",
+        "tunnelCfApiToken",
+        "tailscaleAuthKey",
+        // Secret-shaped plants / pre-existing values drop on
+        // the next save (settings/export strip them sooner).
+        "mitmSudoEncrypted",
+        "cfApiToken",
+        "apiKey",
+        "apiKeys",
+        "authToken",
+        "accessToken",
+        "refreshToken",
+        "newPassword",
+        "currentPassword",
+    ] {
+        raw.remove(key);
+    }
+    // Pre-existing blocked override headers (x-api-key…)
+    // strip on persist, not just on read/export.
+    dashboard_stub::strip_blocked_overrides(&mut raw);
+    // Nested secret-shaped plants drop at rest too (the
+    // legitimate credential slot localUpstreams is exempt;
+    // kiloApiKey/sealed pair are handled by seal below).
+    for (key, value) in &mut raw {
+        if key != "localUpstreams" {
+            *value = dashboard_api::sanitize_secret_value(value);
+        }
+    }
+    // Upstream rows: credential fields stay, secret-shaped
+    // extras (planted headers/tokens) drop.
+    if let Some(rows) = raw.get_mut("localUpstreams").and_then(Value::as_array_mut) {
+        for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+            row.retain(|key, _| {
+                matches!(
+                    key.as_str(),
+                    "name"
+                        | "baseUrl"
+                        | "apiKey"
+                        | "apiKeyWrappedDek"
+                        | "apiKeyCiphertext"
+                        | "models"
+                        | "enabled"
+                        | "weight"
+                        | "priority"
+                ) || !dashboard_api::sanitize_secret_value(&json!({ key.clone(): 1 }))
+                    .as_object()
+                    .is_some_and(serde_json::Map::is_empty)
+            });
+            for (key, value) in &mut *row {
+                if !matches!(
+                    key.as_str(),
+                    "apiKey" | "apiKeyWrappedDek" | "apiKeyCiphertext"
+                ) {
+                    *value = dashboard_api::sanitize_secret_value(value);
+                }
+            }
+        }
+    }
+    // Vault (1b): seal plaintext credential slots, blank
+    // preserves stored, sealed never overwritten without a
+    // working master, malformed master refuses new plaintext.
+    {
+        let existing = raw_config_map(&fresh_stored(state));
+        let vault = state
+            .vault
+            .lock()
+            .map_or_else(|_| router_core::vault::Vault::disabled(), |g| g.clone());
+        let seal_result = if allow_rewrap {
+            router_core::config_store::seal_raw_secrets_rewrapped(&mut raw, &existing, &vault)
+        } else {
+            router_core::config_store::seal_raw_secrets(&mut raw, &existing, &vault)
+        };
+        if let Err(message) = seal_result {
+            return Err(Box::new(envelope_error_response(500, &message)));
+        }
+    }
     let overlay = pricing_overlay_from_raw(&raw);
     let body = format!(
         "{}\n",
@@ -1933,7 +2045,10 @@ fn persist_raw(
             .into_bytes(),
         )));
     }
-    let (stored, _) = router_core::config_store::load_from_bytes(Some(body.as_bytes()));
+    let (mut stored, _) = router_core::config_store::load_from_bytes(Some(body.as_bytes()));
+    if let Ok(vault) = state.vault.lock() {
+        let _ = router_core::config_store::apply_vault(&state.data_dir, &mut stored, &vault);
+    }
     if let Ok(mut guard) = state.stored.lock() {
         *guard = stored;
     }
@@ -2639,6 +2754,69 @@ async fn api_gap_custom() -> Response {
 
 async fn api_gap_proxy() -> Response {
     gap_response(dashboard_stub::PROXY_GAP)
+}
+
+/// `GET /api/vault/status` (Go HandleGetVaultStatus):
+/// enabled + sealed/plaintext credential-slot counts.
+/// Dashboard-gated by the table-wide gate like every /api.
+async fn api_vault_status(State(state): State) -> Response {
+    let raw = fresh_raw(&state);
+    let (sealed, plaintext) = router_core::config_store::vault_counts(&raw);
+    let enabled = state.vault.lock().is_ok_and(|vault| vault.enabled());
+    Json(json!({
+        "enabled": enabled,
+        "sealedCount": sealed,
+        "plaintextCount": plaintext,
+    }))
+    .into_response()
+}
+
+/// `POST /api/vault/rotate` (Go HandleRotateVault): re-wrap
+/// every DEK under the supplied new master key; failures
+/// named and left byte-identical. The new key is never
+/// logged or persisted — operator updates the env.
+async fn api_vault_rotate(State(state): State, body: String) -> Response {
+    let mut vault = match state.vault.lock() {
+        Ok(guard) => guard.clone(),
+        Err(_) => return envelope_error_response(500, "vault state unavailable"),
+    };
+    if !vault.enabled() {
+        return envelope_error_response(
+            400,
+            "Credential vault is disabled. Set ROUTER_MASTER_KEY before rotating.",
+        );
+    }
+    let master_key = serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("masterKey")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    let new_key = match router_core::vault::decode_master_key(&master_key) {
+        Ok(key) => key,
+        Err(error) => return envelope_error_response(400, &error.to_string()),
+    };
+    let mut raw = fresh_raw(&state);
+    let (rewrapped, failures) =
+        router_core::config_store::rewrap_raw_secrets(&mut raw, &vault, &new_key);
+    if let Err(response) = persist_raw_rewrapped(&state, &raw) {
+        return *response;
+    }
+    if vault.rotate(new_key).is_err() {
+        return envelope_error_response(500, "vault: rotate failed");
+    }
+    if let Ok(mut guard) = state.vault.lock() {
+        *guard = vault;
+    }
+    Json(json!({
+        "status": "ok",
+        "rewrapped": rewrapped,
+        "failures": failures,
+    }))
+    .into_response()
 }
 
 async fn api_gap_tunnel() -> Response {
@@ -9235,6 +9413,118 @@ mod tests {
             cookie_a
         };
         assert!(loser_cookie.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one probe, many surfaces
+    async fn vault_status_rotate_and_secret_surfaces() {
+        let dir = std::env::temp_dir().join(format!("vault-srv-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let seed = br#"{"kiloApiKey":"synthetic-kilo","tunnelToken":"synthetic-tunnel","localUpstreams":[{"name":"lab","baseUrl":"http://127.0.0.1:9","apiKey":"synthetic-local"}]}"#;
+        std::fs::write(dir.join("config.json"), seed).expect("seed");
+        let (mut stored, _) = router_core::config_store::load_from_bytes(Some(seed));
+        let vault = router_core::vault::Vault::new([7u8; 32]);
+        router_core::config_store::apply_vault(&dir, &mut stored, &vault);
+        let config = Config {
+            data_dir: dir.clone(),
+            stored,
+            vault: vault.clone(),
+            ..Config::default()
+        };
+        // Status counts, no material.
+        let (status, text) = call(&config, "GET", "/api/vault/status", None).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert!(text.contains(r#""enabled":true"#), "{text}");
+        assert!(text.contains(r#""sealedCount":2"#), "{text}");
+        assert!(text.contains(r#""plaintextCount":0"#), "{text}");
+        assert!(!text.contains("synthetic"), "{text}");
+        // Settings + export strip plaintext, ciphertext, tunnel.
+        for uri in ["/api/settings", "/api/settings/database"] {
+            let (status, text) = call(&config, "GET", uri, None).await;
+            assert_eq!(status, StatusCode::OK, "{uri} {text}");
+            for needle in [
+                "synthetic-kilo",
+                "synthetic-local",
+                "synthetic-tunnel",
+                "Ciphertext",
+                "WrappedDek",
+                "tunnelToken",
+            ] {
+                assert!(!text.contains(needle), "{uri} leaks {needle}: {text}");
+            }
+        }
+        // Rotate to a new master; file re-wrapped, counts hold.
+        let new_key = router_core::vault::b64_encode(&[8u8; 32]);
+        let (status, text) = call(
+            &config,
+            "POST",
+            "/api/vault/rotate",
+            Some(&format!(r#"{{"masterKey":"{new_key}"}}"#)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert!(text.contains(r#""rewrapped":2"#), "{text}");
+        assert!(text.contains(r#""failures":[]"#), "{text}");
+        let persisted = std::fs::read_to_string(dir.join("config.json")).expect("file");
+        assert!(!persisted.contains("synthetic"), "{persisted}");
+        // Bad rotate key refused; disabled vault refused.
+        let (status, _) = call(
+            &config,
+            "POST",
+            "/api/vault/rotate",
+            Some(r#"{"masterKey":"bogus"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let disabled = Config {
+            data_dir: dir.clone(),
+            ..Config::default()
+        };
+        let (status, text) = call(
+            &disabled,
+            "POST",
+            "/api/vault/rotate",
+            Some(&format!(r#"{{"masterKey":"{new_key}"}}"#)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert!(text.contains("vault is disabled"), "{text}");
+        // 1b-0: unused secret writes named 501.
+        let (status, text) = call(
+            &config,
+            "PUT",
+            "/api/settings",
+            Some(r#"{"webhookSecret":"synthetic-hook"}"#),
+        )
+        .await;
+        assert_eq!(status.as_u16(), 501, "{text}");
+        assert!(text.contains("webhookSecret"), "{text}");
+        assert!(!text.contains("synthetic-hook"), "{text}");
+        // Secret override header blocked.
+        let (status, text) = call(
+            &config,
+            "PUT",
+            "/api/providers/kilocode/overrides",
+            Some(r#"{"headers":{"X-Api-Key":"synthetic"}}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        // Import sanitizes connectionState/customModels secrets.
+        let (status, text) = call(
+            &config,
+            "POST",
+            "/api/settings/database",
+            Some(
+                r#"{"connectionState":{"opencode":{"isActive":true,"apiKey":"synthetic-conn"}},"customModels":[{"providerAlias":"oc","id":"m1","type":"llm","apiKey":"synthetic-cm","name":"M"}]}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let persisted = std::fs::read_to_string(dir.join("config.json")).expect("file");
+        assert!(!persisted.contains("synthetic-conn"), "{persisted}");
+        assert!(!persisted.contains("synthetic-cm"), "{persisted}");
+        assert!(persisted.contains("isActive"), "{persisted}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

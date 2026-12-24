@@ -28,6 +28,9 @@ anyhow = "1.0.105"
 # Dashboard password hashing (1a-iii, 2026-12-23, latest on
 # crates.io): pure-Rust Argon2id, OWASP params m=19456KiB t=2 p=1.
 argon2 = "0.6.0"
+# Vault 1b (2026-12-24, latest on crates.io): AES-256-GCM
+# envelope sealing, Go internal/vault wire format.
+aes-gcm = "0.11.1"
 actix-web = { version = "4.24.2", default-features = false }
 btls = { version = "0.5.6", features = ["mlkem"] }
 btls-sys = { version = "0.5.6", features = ["mlkem"] }

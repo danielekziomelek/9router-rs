@@ -22,18 +22,80 @@ pub const KILO_FETCHER_URL: &str = "https://ai-gateway.kilo.ai/api/v1/models";
 
 // ---------- settings ----------
 
-/// Keys never served: 9router-go's `secretSettingKeys` plus the
-/// server-managed `ssoLastTestOk`, and this router's own
-/// secrets (`kiloApiKey`, and `localUpstreams` whose entries
-/// carry per-upstream keys).
-const SETTINGS_SECRET_KEYS: [&str; 6] = [
+/// Keys never served or exported (1b-0 unified denylist):
+/// 9router-go's `secretSettingKeys` plus the server-managed
+/// `ssoLastTestOk`/`tokenVersion`, tunnel/tailscale secrets,
+/// and this router's own secrets (`kiloApiKey`, and
+/// `localUpstreams` whose entries carry per-upstream keys —
+/// plaintext or vault-sealed, neither ever leaves).
+pub const SECRET_KEYS: [&str; 24] = [
     "password",
+    "newPassword",
+    "currentPassword",
     "oidcClientSecret",
     "webhookSecret",
     "ssoLastTestOk",
+    "mitmSudoEncrypted",
     "kiloApiKey",
     "localUpstreams",
+    "kiloApiKeyWrappedDek",
+    "kiloApiKeyCiphertext",
+    "tunnelToken",
+    "tunnelCfApiToken",
+    "cfApiToken",
+    "tailscaleAuthKey",
+    "tokenVersion",
+    // Secret-shaped top-level plants (audit 2026-12-24):
+    // credential sections and token fields that must never
+    // round-trip through settings/export/import.
+    "apiKey",
+    "apiKeys",
+    "authToken",
+    "accessToken",
+    "refreshToken",
+    "providerConnections",
+    "providerNodes",
+    "proxyPools",
 ];
+
+/// Recursively drop secret-shaped fields from a settings
+/// value (nested plants like `{"foo":{"apiKey":...}}` or a
+/// pre-existing `x-api-key` override header). Needles are
+/// precise so legitimate counters (`maxTokens`) survive.
+#[must_use]
+pub fn sanitize_secret_value(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(key, _)| {
+                    let lower = key.to_ascii_lowercase();
+                    !SECRET_KEYS.contains(&key.as_str())
+                        && ![
+                            "apikey",
+                            "api_key",
+                            "x-api-key",
+                            "secret",
+                            "password",
+                            "authorization",
+                            "cookie",
+                            "credential",
+                            "wrappeddek",
+                            "ciphertext",
+                            "privatekey",
+                            "accesstoken",
+                            "refreshtoken",
+                            "authtoken",
+                        ]
+                        .iter()
+                        .any(|needle| lower.contains(needle))
+                })
+                .map(|(key, value)| (key.clone(), sanitize_secret_value(value)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(sanitize_secret_value).collect()),
+        other => other.clone(),
+    }
+}
 
 /// `GET /api/settings`: the raw config map minus secrets, with
 /// `navVisibility` / `displayCurrency` / whitelabel fields
@@ -52,8 +114,8 @@ pub fn settings_view(
 ) -> Value {
     let mut out: Map<String, Value> = raw
         .iter()
-        .filter(|(key, _)| !SETTINGS_SECRET_KEYS.contains(&key.as_str()))
-        .map(|(key, value)| (key.clone(), value.clone()))
+        .filter(|(key, _)| !SECRET_KEYS.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), sanitize_secret_value(value)))
         .collect();
     sanitize_nav_visibility(&mut out);
     sanitize_display_currency(&mut out);
@@ -1920,6 +1982,10 @@ mod tests {
                 "webhookSecret": "s2",
                 "ssoLastTestOk": true,
                 "kiloApiKey": "s3",
+                "mitmSudoEncrypted": "synthetic-mitm",
+                "authToken": "synthetic-auth",
+                "nested": { "apiKey": "synthetic-nested", "keep": 1 },
+                "providerOverrides": { "kilocode": { "headers": { "x-api-key": "synthetic-override", "X-Custom": "1" } } },
                 "localUpstreams": [{ "name": "x", "apiKey": "s4" }],
                 "requireLogin": true,
                 "customField": { "nested": [1, 2] },
@@ -1937,10 +2003,23 @@ mod tests {
             false,
         );
         let text = view.to_string();
-        for secret in ["hash", "s1", "s2", "s3", "s4", "localUpstreams"] {
+        for secret in [
+            "hash",
+            "s1",
+            "s2",
+            "s3",
+            "s4",
+            "localUpstreams",
+            "synthetic-mitm",
+            "synthetic-auth",
+            "synthetic-nested",
+            "synthetic-override",
+        ] {
             assert!(!text.contains(secret), "{secret} leaked: {text}");
         }
         assert_eq!(view["customField"], json!({ "nested": [1, 2] }));
+        assert_eq!(view["nested"], json!({ "keep": 1 }));
+        assert!(text.contains("X-Custom"));
         assert_eq!(view["rtkEnabled"], json!(true));
         assert_eq!(view["rtkIntensity"], json!("minimal"));
         assert_eq!(view["cavemanEnabled"], json!(true));
