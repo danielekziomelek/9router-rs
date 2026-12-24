@@ -28,11 +28,11 @@
   90d/10,000, scope note), provider policy
   `effectiveAction: log_only` + `scopeNote`, RTK
   true/false PUT → restart read exact, real restore
-  health 200. **RTK anomaly NOT closed:** fresh
-  isolated device read `rtkEnabled: true` /
-  `standard` with doctor `plugins: rtk/full` (want
-  false/all off) while sandbox fresh read false —
-  sandbox/device discrepancy open for Pax.
+  health 200. RTK anomaly then still open (fresh
+  isolated device `rtkEnabled: true`, doctor
+  `plugins: rtk/full` vs sandbox false); closed by
+  the default-off fix below, device PASS at
+  `4d741ce`.
 - RTK default off: fresh installs could show RTK
   Active/`standard` — the TokenSaver component
   defaulted on (now off, reads `=== true`), and a
@@ -53,6 +53,15 @@
   even unknown entries, post-migration enables stay on.
   Verified locally doctor-first + serve per variant:
   `rtkEnabled: false` + doctor `plugins: all off`.
+  Root cause: the unknown `serena` entry bailed the
+  exact-seed check and doctor persisted an RTK-on
+  migrated marker. Device PASS 2026-12-24 at
+  `4d741ce`: doctor fresh `plugins: all off`,
+  migrated config known 5 plugins with rtk
+  `enabled: false`, `serena` absent from config and
+  settings, fresh `rtkEnabled: false`, explicit
+  PUT true survived restart, real restore health
+  200.
 
 - Caveman level persistence: switching level (e.g.
   `wenyan-ultra` back to `full`) now persists across
@@ -105,11 +114,11 @@
   incl. `git-status`, rtk/test saved 92.7% (357 → 26
   tokens), chats 200 off/on/bypass/disabled, sample
   marker absent from log, real restore health 200.
-  Anomaly (open nit): fresh settings read
+  Anomaly then: fresh settings read
   `rtkEnabled: true` / `standard` while `doctor`
-  reported `plugins: all off` — settings view vs
-  effective state inconsistent; default-off view not
-  claimed PASS pending Pax investigation.
+  reported `plugins: all off`; root-caused to the
+  legacy bansos import (see Fixed) and closed,
+  device PASS 2026-12-24 at `4d741ce`.
 
 - Guardrails (log-only): inbound PII / prompt-injection /
   secrets detectors with policy CRUD and audit logs/stats
