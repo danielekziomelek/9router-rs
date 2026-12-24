@@ -987,6 +987,7 @@ impl ProxyCooldowns {
 #[derive(Default)]
 pub struct ProxyRuntime {
     rr: HashMap<String, u64>,
+    pool_cursors: HashMap<String, u64>,
     cooldowns: ProxyCooldowns,
 }
 
@@ -995,6 +996,12 @@ impl ProxyRuntime {
         let slot = self.rr.entry(pool_id.to_string()).or_insert(0);
         *slot = slot.wrapping_add(1);
         usize::try_from(slot.wrapping_sub(1)).unwrap_or(0)
+    }
+
+    fn next_pool_cursor(&mut self, source: &str) -> u64 {
+        let slot = self.pool_cursors.entry(source.to_string()).or_insert(0);
+        *slot = slot.wrapping_add(1);
+        slot.wrapping_sub(1)
     }
 
     pub fn cooldowns_mut(&mut self) -> &mut ProxyCooldowns {
@@ -1034,7 +1041,10 @@ fn lane_connection_entry<'a>(
         .and_then(Value::as_object)
 }
 
-fn provider_strategy_pool(raw: &Map<String, Value>, source: &str) -> String {
+fn provider_strategy_entry<'a>(
+    raw: &'a Map<String, Value>,
+    source: &str,
+) -> Option<&'a Map<String, Value>> {
     let provider = if source == "kilo" || source == "kilocode" {
         "kilocode"
     } else {
@@ -1044,10 +1054,30 @@ fn provider_strategy_pool(raw: &Map<String, Value>, source: &str) -> String {
         .and_then(Value::as_object)
         .and_then(|all| all.get(provider))
         .and_then(Value::as_object)
+}
+
+fn provider_strategy_pool(raw: &Map<String, Value>, source: &str) -> String {
+    provider_strategy_entry(raw, source)
         .and_then(|s| s.get("proxyPoolId"))
         .and_then(Value::as_str)
         .map_or("", str::trim)
         .to_string()
+}
+
+/// Pool rotation strategy configured on the provider card
+/// (`rotateStrategy` or `proxyRotateStrategy` = `round-robin`/`random`).
+fn provider_pool_rotation(raw: &Map<String, Value>, source: &str) -> Option<&'static str> {
+    let s = provider_strategy_entry(raw, source)?;
+    for key in ["proxyRotateStrategy", "rotateStrategy"] {
+        if let Some(v) = s.get(key).and_then(Value::as_str) {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "round-robin" => return Some("round-robin"),
+                "random" => return Some("random"),
+                _ => {}
+            }
+        }
+    }
+    None
 }
 
 /// Pick a proxy URL from `urls` skipping refused and cooling ones.
@@ -1082,8 +1112,113 @@ fn pick_pool_url(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
+fn resolve_rotating_pool_plan(
+    pools: &[Map<String, Value>],
+    runtime: &mut ProxyRuntime,
+    source: &str,
+    target_url: &str,
+    rotation: &str,
+    refused: &BTreeSet<String>,
+    now_ms: i64,
+) -> ProxyPlan {
+    let active: Vec<&Map<String, Value>> = pools
+        .iter()
+        .filter(|p| pool_active(p) && !pool_urls(p).is_empty())
+        .collect();
+    if active.is_empty() {
+        return ProxyPlan::Fail("no active proxy pools available for rotation".to_string());
+    }
+    let usable_for = |pool: &Map<String, Value>| -> bool {
+        let urls = pool_urls(pool);
+        let no_proxy = pool_no_proxy(pool);
+        if should_bypass_no_proxy(target_url, &no_proxy) {
+            return true;
+        }
+        urls.iter().any(|u| {
+            !refused.contains(u)
+                && !runtime.cooldowns.is_cooling(source, u, now_ms)
+                && parse_proxy_url_field(u, "", "proxyUrl").is_ok()
+        })
+    };
+
+    // Random rotation: pick among fresh (non-cooling) active pools first.
+    if rotation == "random" {
+        let fresh: Vec<usize> = active
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| usable_for(p))
+            .map(|(i, _)| i)
+            .collect();
+        if fresh.is_empty() {
+            return ProxyPlan::Fail("all active proxy pools are cooling or refused".to_string());
+        }
+        // Deterministic entropy without rand crate: mix now_ms and counter.
+        let seed = runtime.next_pool_cursor(source)
+            ^ (u64::try_from(now_ms).unwrap_or(0) * 6_364_136_223_846_793_005);
+        let pick =
+            fresh[usize::try_from(seed % u64::try_from(fresh.len()).unwrap_or(1)).unwrap_or(0)];
+        return resolve_pool_plan_for(active[pick], runtime, source, target_url, refused, now_ms);
+    }
+
+    // Round-robin over the stable active-pool list (Go's atomic cursor scan):
+    // pass 1 skips pools with no fresh URLs; pass 2 picks any unexcluded pool.
+    let n = active.len();
+    let start = usize::try_from(runtime.next_pool_cursor(source)).unwrap_or(0) % n;
+    for skip_cooling in [true, false] {
+        for offset in 0..n {
+            let pool = active[(start + offset) % n];
+            let urls = pool_urls(pool);
+            let no_proxy = pool_no_proxy(pool);
+            if should_bypass_no_proxy(target_url, &no_proxy) {
+                return ProxyPlan::Ambient { strict: false };
+            }
+            let has_candidate = urls.iter().any(|u| {
+                !refused.contains(u)
+                    && (!skip_cooling || !runtime.cooldowns.is_cooling(source, u, now_ms))
+            });
+            if has_candidate {
+                return resolve_pool_plan_for(pool, runtime, source, target_url, refused, now_ms);
+            }
+        }
+    }
+    ProxyPlan::Fail("all active proxy pools are cooling down or refused".to_string())
+}
+
+fn resolve_pool_plan_for(
+    pool: &Map<String, Value>,
+    runtime: &mut ProxyRuntime,
+    source: &str,
+    target_url: &str,
+    refused: &BTreeSet<String>,
+    now_ms: i64,
+) -> ProxyPlan {
+    let pool_id = pool_id(pool).to_string();
+    let urls = pool_urls(pool);
+    let no_proxy = pool_no_proxy(pool);
+    let strict = pool_strict_proxy(pool);
+    let Some(chosen) = pick_pool_url(runtime, &pool_id, &urls, source, refused, now_ms) else {
+        return ProxyPlan::Fail(format!(
+            "all proxies in pool {pool_id} are cooling down or refused"
+        ));
+    };
+    if should_bypass_no_proxy(target_url, &no_proxy) {
+        return ProxyPlan::Ambient { strict: false };
+    }
+    if parse_proxy_url_field(&chosen, "", "proxyUrl").is_err() {
+        return ProxyPlan::Fail(format!("invalid proxy URL in pool {pool_id}"));
+    }
+    ProxyPlan::Assigned {
+        url: chosen,
+        pool_id: Some(pool_id),
+        no_proxy,
+        strict,
+    }
+}
+
 /// Resolve the egress plan for an upstream call of `source`
 /// (`"zen"` or `"kilo"`), with `refused` URLs excluded this turn.
+#[allow(clippy::too_many_lines)]
 pub fn resolve_proxy_plan(
     raw: &Map<String, Value>,
     runtime: &mut ProxyRuntime,
@@ -1092,11 +1227,27 @@ pub fn resolve_proxy_plan(
     refused: &BTreeSet<String>,
     now_ms: i64,
 ) -> ProxyPlan {
+    let pools = list_pools(raw);
+    // Go parity: an explicit pool bound on the CONNECTION wins. For a
+    // NoAuth provider card (`rotateStrategy` = round-robin/random), the
+    // rotation runs over ALL active pools that have URLs (pass 1 skips
+    // pools whose URLs are all cooling/refused this turn, pass 2 ignores
+    // cooling), rotating to the next pool as refused URLs accumulate.
     let entry = lane_connection_entry(raw, source);
-    let pool_id = entry
-        .map(bound_pool_id_from_entry)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| provider_strategy_pool(raw, source));
+    let entry_bound = entry.map_or_default(bound_pool_id_from_entry);
+    if entry_bound.is_empty()
+        && let Some(rotation) = provider_pool_rotation(raw, source)
+    {
+        return resolve_rotating_pool_plan(
+            &pools, runtime, source, target_url, rotation, refused, now_ms,
+        );
+    }
+
+    let pool_id = if entry_bound.is_empty() {
+        provider_strategy_pool(raw, source)
+    } else {
+        entry_bound
+    };
 
     if !pool_id.is_empty() {
         let pools = list_pools(raw);
@@ -1140,43 +1291,44 @@ pub fn resolve_proxy_plan(
     }
 
     // Legacy per-connection proxy.
-    let (conn_enabled, conn_url, conn_no_proxy, conn_strict) = match entry {
-        Some(e) => {
-            let psd = e.get("providerSpecificData").and_then(Value::as_object);
-            let enabled = e
-                .get("connectionProxyEnabled")
-                .and_then(parse_media_bool)
-                .or_else(|| {
-                    psd.and_then(|m| m.get("connectionProxyEnabled"))
-                        .and_then(parse_media_bool)
-                })
-                .unwrap_or(false);
-            let url = e
-                .get("connectionProxyUrl")
-                .or_else(|| psd.and_then(|m| m.get("connectionProxyUrl")))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let no_proxy = e
-                .get("connectionNoProxy")
-                .or_else(|| psd.and_then(|m| m.get("connectionNoProxy")))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let strict = e
-                .get("strictProxy")
-                .and_then(parse_media_bool)
-                .or_else(|| {
-                    psd.and_then(|m| m.get("strictProxy"))
-                        .and_then(parse_media_bool)
-                })
-                .unwrap_or(false);
-            (enabled, url, no_proxy, strict)
-        }
-        None => (false, String::new(), String::new(), false),
-    };
+    let (conn_enabled, conn_url, conn_no_proxy, conn_strict): (bool, String, String, bool) =
+        match entry {
+            Some(e) => {
+                let psd = e.get("providerSpecificData").and_then(Value::as_object);
+                let enabled = e
+                    .get("connectionProxyEnabled")
+                    .and_then(parse_media_bool)
+                    .or_else(|| {
+                        psd.and_then(|m| m.get("connectionProxyEnabled"))
+                            .and_then(parse_media_bool)
+                    })
+                    .unwrap_or(false);
+                let url = e
+                    .get("connectionProxyUrl")
+                    .or_else(|| psd.and_then(|m| m.get("connectionProxyUrl")))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let no_proxy = e
+                    .get("connectionNoProxy")
+                    .or_else(|| psd.and_then(|m| m.get("connectionNoProxy")))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let strict = e
+                    .get("strictProxy")
+                    .and_then(parse_media_bool)
+                    .or_else(|| {
+                        psd.and_then(|m| m.get("strictProxy"))
+                            .and_then(parse_media_bool)
+                    })
+                    .unwrap_or(false);
+                (enabled, url, no_proxy, strict)
+            }
+            None => (false, String::new(), String::new(), false),
+        };
     let proxy_intended = conn_enabled || !conn_url.is_empty();
     if conn_enabled && !conn_url.is_empty() {
         if should_bypass_no_proxy(target_url, &conn_no_proxy) {
@@ -1776,6 +1928,82 @@ mod tests {
             failed["proxyPools"][0]["lastError"],
             json!("connection refused")
         );
+    }
+
+    #[test]
+    fn provider_strategy_round_robin_rotates_across_all_active_pools() {
+        let mut raw = Map::new();
+        raw.insert(
+            "proxyPools".to_string(),
+            json!([
+                {"id": "pa", "proxyUrl": "http://p1:8001", "type": "http", "isActive": true},
+                {"id": "pb", "proxyUrl": "http://p2:8002", "type": "http", "isActive": true},
+                {"id": "pc", "proxyUrl": "http://p3:8003", "type": "http", "isActive": false}
+            ]),
+        );
+        raw.insert(
+            "providerStrategies".to_string(),
+            json!({
+                "opencode": {"proxyPoolId": "pa", "rotateStrategy": "round-robin"},
+                "kilocode": {"rotateStrategy": "round-robin"}
+            }),
+        );
+        let mut rt = ProxyRuntime::default();
+        let mut seen = BTreeSet::new();
+        for _ in 0..4 {
+            if let ProxyPlan::Assigned { url, pool_id, .. } = resolve_proxy_plan(
+                &raw,
+                &mut rt,
+                "zen",
+                "https://opencode.ai/zen/v1/chat/completions",
+                &BTreeSet::new(),
+                0,
+            ) {
+                assert_ne!(
+                    pool_id.as_deref(),
+                    Some("pc"),
+                    "inactive pool must be skipped"
+                );
+                seen.insert(url);
+            } else {
+                panic!("expected Assigned");
+            }
+        }
+        assert_eq!(
+            seen.len(),
+            2,
+            "rotation should alternate between the 2 active pools, saw {seen:?}"
+        );
+        // kilocode uses its own independent cursor and also rotates across all active pools
+        assert!(matches!(
+            resolve_proxy_plan(
+                &raw,
+                &mut rt,
+                "kilo",
+                "https://ai-gateway.kilo.ai/chat",
+                &BTreeSet::new(),
+                0
+            ),
+            ProxyPlan::Assigned { .. }
+        ));
+        // Explicit connection-level binding overrides provider rotation
+        let raw = connection_update_with_pools(&raw, "opencode", r#"{"proxyPoolId":"pb"}"#)
+            .raw
+            .unwrap();
+        for _ in 0..3 {
+            if let ProxyPlan::Assigned { pool_id, .. } = resolve_proxy_plan(
+                &raw,
+                &mut rt,
+                "zen",
+                "https://opencode.ai/zen/v1/chat/completions",
+                &BTreeSet::new(),
+                0,
+            ) {
+                assert_eq!(pool_id.as_deref(), Some("pb"));
+            } else {
+                panic!("expected Assigned");
+            }
+        }
     }
 
     #[tokio::test]
