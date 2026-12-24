@@ -1,5 +1,6 @@
-//! Guardrails log-only unit: inbound PII / prompt-injection /
-//! secrets detectors with policy CRUD and audit logs/stats.
+//! Guardrails inbound-enforcement unit: inbound PII /
+//! prompt-injection / secrets detectors with policy CRUD
+//! and audit logs/stats.
 //!
 //! Ported from 9router-go `internal/guardrails`
 //! (`types`/`detectors`/`engine`/`resolver`/`middleware`),
@@ -9,17 +10,55 @@
 //! exports — pointer/interface/`any` shapes). decolua/9router
 //! @ `44e0aa4` has no guardrails counterpart, so Go governs.
 //!
-//! Log-only clamp (the unit brief): a configured
-//! `warn`/`mask`/`block` action is stored and reported
-//! honestly (`effectiveAction: "log_only"` on policy views, a
-//! clamp note in the audit reason) but never mutates or blocks
-//! a request; outbound scanning, masking and blocking are
-//! named remainders. `guardrailsEnabled` is typed with
-//! default `false` (opt-in; Go defaults on — divergence,
-//! because a log-only tap must not start recording findings
-//! on an install that never asked). Matched text never enters
-//! logs: findings carry detector/entity/span/severity and a
-//! redaction label only. Every failure is fail-open.
+//! Outbound slice (Jayden + Pax criteria 2026-12-24):
+//! non-streaming responses enforce the same one-action
+//! policy — warn audit-only, mask `[REDACTED]`, block 451
+//! Go envelope, non-retryable (no combo/fusion failover:
+//! the scan runs once on the final reply, after every
+//! attempt, so a block can never trigger another attempt).
+//! Resolution outbound is global -> model -> apikey
+//! (requested model identity, Go `guardrailTarget` parity;
+//! combo/fusion legs are not scanned individually, the
+//! final client response is scanned once); provider/chain
+//! stay stored-not-resolved (dead scopes in Go too).
+//! Streaming responses are NOT scanned in this slice (no
+//! audit either) — stated in UI/doctor/scopeNote. The
+//! final reply is normalized to chat shape before scanning
+//! (forced-stream SSE folds first), masked in that shape,
+//! then each lane renders its wire shape from the masked
+//! body; unmutated replies forward byte-identical. Blocked
+//! turns record an activity error row (`status_code` 451,
+//! `finish_reason` `guardrail_blocked`) retaining provider
+//! usage/cost — the provider did the work, the client just
+//! never sees it. Plain-text (non-JSON) buffered bodies
+//! scan as text (Go `ScanResponseBody` parity, stronger
+//! than fail-open); oversize/store errors fail open
+//! audited. Go recording executed 2026-12-24 with Go
+//! 1.27.5 against the pin (see PORTING ledger).
+//!
+//! Inbound slice 1 (Jayden accepted 2026-12-24): a
+//! configured `warn` (audit-only, Go parity), `mask`
+//! (`[REDACTED]`, keep-label + custom replacement) or
+//! `block` (400 `OpenAI` envelope, all lanes) action enforces
+//! immediately once `guardrailsEnabled` is on — stored
+//! warn/mask/block policies from the log-only era start
+//! enforcing on upgrade when the switch is on (flagged in
+//! `doctor` + CHANGELOG). Resolution stays global + apikey
+//! (replace-not-merge); provider/model/chain policies and
+//! outbound/streaming scanning are stored-not-resolved
+//! remainders. Go's mask-restore set and reversible
+//! privacy placeholders are NOT ported. `guardrailsEnabled`
+//! is typed with default `false` (opt-in; Go defaults on —
+//! divergence). Masking walks string values only (keys
+//! unmasked) and skips top-level structural fields
+//! (`model`/`stream`/`id`/`previous_response_id`/`user` —
+//! divergence from Go, which masks `model` and breaks
+//! routing); unmutated bodies forward byte-identical.
+//! Matched text never enters logs: findings carry
+//! detector/entity/span/severity and a redaction label
+//! only. Every failure is fail-open (oversize / non-JSON /
+//! store error forward unscanned, audited where possible
+//! without matched text).
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -44,11 +83,64 @@ pub const MAX_SCAN_BODY: usize = 8 << 20;
 /// Pruning is best-effort/fail-open on insert and serve-open.
 pub const RETENTION_DAYS: i64 = 90;
 pub const MAX_LOG_ROWS: i64 = 10_000;
-/// Inbound resolution honesty: the tap target carries no
-/// provider/model/chain, so only global + apikey policies
-/// resolve inbound; provider/model/chain rows are stored
-/// (Go resolver parity) but never resolved on this path.
-pub const SCOPE_NOTE: &str = "inbound resolves global + apikey only; provider/model/chain policies are stored, not resolved inbound";
+/// Resolution honesty: inbound resolves global/apikey
+/// (Go middleware target parity), outbound resolves
+/// global/model/apikey (Go `guardrailTarget` parity).
+/// Provider/chain rows are stored but never resolved
+/// (dead scopes in Go too), and streaming responses are
+/// not scanned.
+pub const SCOPE_NOTE: &str = "inbound + outbound (non-stream) enforce warn/mask/block; inbound resolves global + apikey, outbound global + model + apikey; provider/chain policies are stored, not resolved; streaming responses are not scanned";
+
+/// Top-level structural fields excluded from inbound
+/// scanning/masking (divergence from Go): masking `model`
+/// breaks routing and ids/`stream` are request structure,
+/// not content. Top-level only — nested tool content,
+/// including nested `model`/`id` values, still scans.
+const STRUCTURAL_TOP_LEVEL: &[&str] = &["model", "stream", "id", "previous_response_id", "user"];
+
+/// Top-level structural fields excluded from outbound
+/// scanning/masking (same divergence class as inbound):
+/// response identity/shape fields across chat, Anthropic
+/// and Responses wire shapes. Top-level only — nested
+/// content/tool values, including nested `id`/`model`/
+/// `type`/`status`, still scan. `finish_reason`/
+/// `stop_reason` are covered (`stop_reason` top-level
+/// Anthropic; chat `finish_reason` nests under choices and
+/// scans, a fixed enum that cannot carry a match).
+const STRUCTURAL_OUTBOUND_TOP_LEVEL: &[&str] = &[
+    "id",
+    "object",
+    "model",
+    "status",
+    "type",
+    "role",
+    "created",
+    "created_at",
+    "system_fingerprint",
+    "service_tier",
+    "stop_reason",
+    "previous_response_id",
+    "user",
+    "stream",
+];
+
+/// Exact Go block envelope (middleware `WriteJSONError`
+/// 400 shape), identical on every lane.
+pub const BLOCK_BODY: &str = r#"{"error":{"message":"Request blocked by a configured guardrail policy.","type":"invalid_request_error","code":"bad_request"}}"#;
+
+/// Exact Go outbound block envelope (`guardrailBlockedError`
+/// 451 shape), identical on every lane.
+pub const OUTBOUND_BLOCK_BODY: &str = r#"{"error":{"message":"Response blocked by a configured guardrail policy.","type":"guardrail_error","code":451}}"#;
+
+/// Inbound verdict handed back to a lane: forward the
+/// original body byte-identical, forward the masked body,
+/// or refuse before parse/provider/activity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    Pass,
+    Masked(String),
+    Block,
+}
 
 const REDACT_MASK: &str = "[REDACTED]";
 
@@ -66,8 +158,10 @@ pub struct Finding {
     pub redacted: String,
 }
 
-/// Outcome of one scan. `action` is the effective (clamped)
-/// action; `configured_action` is what the policy asked for.
+/// Outcome of one scan. `action` is the effective action
+/// (`allow` when nothing fired, else the configured
+/// action); `configured_action` is what the policy asked
+/// for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Decision {
     pub action: String,
@@ -85,13 +179,17 @@ impl Decision {
     }
 }
 
-/// Clamp a configured action to what this unit enforces:
-/// `allow` stays, everything else is `log_only`.
-pub fn clamp_action(action: &str) -> &'static str {
-    if action == "allow" {
-        "allow"
-    } else {
+/// Effective inbound action for a configured action on a
+/// resolved (global/apikey) policy: the configured action
+/// itself, empty reading as Go's `log_only` default.
+/// Provider/model/chain policies never resolve inbound, so
+/// their view reports `stored_not_resolved` instead of
+/// claiming enforcement (see `Policy::view`).
+pub fn effective_action(action: &str) -> &str {
+    if action.is_empty() {
         "log_only"
+    } else {
+        action
     }
 }
 
@@ -466,7 +564,7 @@ struct CustomDetector {
     replacement: String,
 }
 
-/// A resolved policy engine (Go `Engine`, log-only clamped).
+/// A resolved policy engine (Go `Engine`).
 pub struct Engine {
     detectors: Vec<String>,
     action: String,
@@ -545,8 +643,10 @@ impl Engine {
         self.detectors.iter().any(|d| d == group)
     }
 
-    /// Go `Engine.Scan`, clamped: findings identical, the
-    /// action never exceeds `log_only`, nothing is mutated.
+    /// Go `Engine.Scan`: findings plus the configured
+    /// action when anything fired (`allow` otherwise).
+    /// Plain-text scan never mutates; JSON masking is
+    /// `scan_json_masked`.
     pub fn scan(&self, text: &str) -> Decision {
         if !self.enabled() || text.is_empty() {
             return Decision::allow(&self.action);
@@ -581,7 +681,7 @@ impl Engine {
             return Decision::allow(&self.action);
         }
         Decision {
-            action: clamp_action(&self.action).to_string(),
+            action: effective_action(&self.action).to_string(),
             configured_action: self.action.clone(),
             findings,
         }
@@ -590,72 +690,207 @@ impl Engine {
     /// Go `Engine.ScanJSON` findings half: walk every string
     /// value (map values scanned with their key in front so
     /// the labelled detector fires), never mutate the payload.
+    /// Top-level structural fields are skipped (divergence,
+    /// see `STRUCTURAL_TOP_LEVEL`).
     pub fn scan_json(&self, payload: &Value) -> Decision {
+        self.scan_json_dir(payload, false)
+    }
+
+    /// Outbound findings half: same walk, response
+    /// structural exclusion set.
+    pub fn scan_json_outbound(&self, payload: &Value) -> Decision {
+        self.scan_json_dir(payload, true)
+    }
+
+    fn scan_json_dir(&self, payload: &Value, outbound: bool) -> Decision {
         if !self.enabled() {
             return Decision::allow(&self.action);
         }
         let mut findings = Vec::new();
-        self.walk(payload, &mut findings);
+        let mut scratch = payload.clone();
+        self.walk(&mut scratch, true, false, outbound, &mut findings);
         if findings.is_empty() {
             return Decision::allow(&self.action);
         }
         Decision {
-            action: clamp_action(&self.action).to_string(),
+            action: effective_action(&self.action).to_string(),
             configured_action: self.action.clone(),
             findings,
         }
     }
 
-    fn walk(&self, value: &Value, findings: &mut Vec<Finding>) {
+    /// Go `Engine.ScanJSON` mask half: walk a clone,
+    /// rewriting matched string values in place (keys never
+    /// renamed; key-only matches audited, not masked;
+    /// label-spanning matches mask the value flat; overlaps
+    /// merge widest-at-start). Returns the decision plus the
+    /// mutated payload only when a value actually changed —
+    /// `None` means forward the original bytes untouched.
+    /// No mask-restore set (Go #2189) is kept: masked
+    /// originals are dropped, never stored or logged.
+    pub fn scan_json_masked(&self, payload: &Value) -> (Decision, Option<Value>) {
+        self.scan_json_masked_dir(payload, false)
+    }
+
+    /// Outbound mask half: same walk, response structural
+    /// exclusion set (nested content/tool values masked).
+    pub fn scan_json_masked_outbound(&self, payload: &Value) -> (Decision, Option<Value>) {
+        self.scan_json_masked_dir(payload, true)
+    }
+
+    fn scan_json_masked_dir(&self, payload: &Value, outbound: bool) -> (Decision, Option<Value>) {
+        if !self.enabled() {
+            return (Decision::allow(&self.action), None);
+        }
+        let mut findings = Vec::new();
+        let mut mutated_payload = payload.clone();
+        let mutated = self.walk(&mut mutated_payload, true, true, outbound, &mut findings);
+        if findings.is_empty() {
+            return (Decision::allow(&self.action), None);
+        }
+        let decision = Decision {
+            action: effective_action(&self.action).to_string(),
+            configured_action: self.action.clone(),
+            findings,
+        };
+        (decision, mutated.then_some(mutated_payload))
+    }
+
+    /// Recursive walk; returns whether any string changed.
+    /// `top` marks the root object, where structural fields
+    /// are skipped entirely (no findings, no mask).
+    fn walk(
+        &self,
+        value: &mut Value,
+        top: bool,
+        mutate: bool,
+        outbound: bool,
+        findings: &mut Vec<Finding>,
+    ) -> bool {
+        let structural = if outbound {
+            STRUCTURAL_OUTBOUND_TOP_LEVEL
+        } else {
+            STRUCTURAL_TOP_LEVEL
+        };
+        let mut mutated = false;
         match value {
             Value::String(text) => {
-                findings.extend(self.scan(text).findings);
+                let decision = self.scan(text);
+                if mutate && !decision.findings.is_empty() {
+                    let masked = mask_findings(text, &decision.findings);
+                    if masked != *text {
+                        *text = masked;
+                        mutated = true;
+                    }
+                }
+                findings.extend(decision.findings);
             }
             Value::Object(map) => {
-                for (key, val) in map {
+                for (key, val) in map.iter_mut() {
+                    if top && structural.contains(&key.as_str()) {
+                        continue;
+                    }
                     if let Value::String(text) = val {
                         let prefix = key.len() + 2;
                         let decision = self.scan(&format!("{key}: {text}"));
-                        findings.extend(split_map_findings(prefix, decision.findings));
+                        let (kept, spans) = split_map_findings(prefix, decision.findings);
+                        if mutate && !spans.is_empty() {
+                            let masked = mask_findings(text, &spans);
+                            if masked != *text {
+                                *text = masked;
+                                mutated = true;
+                            }
+                        }
+                        findings.extend(kept);
                     } else {
-                        self.walk(val, findings);
+                        mutated |= self.walk(val, false, mutate, outbound, findings);
                     }
                 }
             }
             Value::Array(items) => {
                 for item in items {
-                    self.walk(item, findings);
+                    mutated |= self.walk(item, false, mutate, outbound, findings);
                 }
             }
             _ => {}
         }
+        mutated
     }
 }
 
-/// Go `splitMapFindings` audit half: key-only matches keep
-/// key-relative offsets, label-spanning matches rebase to
-/// the value with a flat mask, value matches rebase.
-fn split_map_findings(prefix: usize, findings: Vec<Finding>) -> Vec<Finding> {
+/// Go `splitMapFindings`: key-only matches keep
+/// key-relative offsets and never become mask spans (keys
+/// are structure), label-spanning matches rebase to the
+/// value with a flat mask, value matches rebase. Spans sort
+/// widest-first at the same start so the wider span wins.
+fn split_map_findings(prefix: usize, findings: Vec<Finding>) -> (Vec<Finding>, Vec<Finding>) {
     let mut kept = Vec::new();
+    let mut spans = Vec::new();
     for finding in findings {
         if finding.end <= prefix {
             kept.push(finding);
         } else if finding.start < prefix {
-            kept.push(Finding {
+            let flat = Finding {
                 start: 0,
                 end: finding.end - prefix,
                 redacted: REDACT_MASK.to_string(),
                 ..finding
-            });
+            };
+            spans.push(flat.clone());
+            kept.push(flat);
         } else {
-            kept.push(Finding {
+            let rebased = Finding {
                 start: finding.start - prefix,
                 end: finding.end - prefix,
                 ..finding
-            });
+            };
+            spans.push(rebased.clone());
+            kept.push(rebased);
         }
     }
-    kept
+    spans.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
+    (kept, spans)
+}
+
+/// Go `maskFindings` with overlap merge: spans sort by
+/// start (widest first at a shared start), overlapping
+/// spans merge into their union under the earliest/widest
+/// span's redaction, so no matched tail survives (Go skips
+/// a later-starting overlapping span and can leave its
+/// tail — classified divergence, safer). Invalid/empty
+/// spans are skipped. The matched text itself is only
+/// read to slice around it, never retained.
+fn mask_findings(text: &str, findings: &[Finding]) -> String {
+    let mut spans: Vec<&Finding> = findings
+        .iter()
+        .filter(|f| f.start < f.end && f.end <= text.len())
+        .collect();
+    spans.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut iter = spans.into_iter().peekable();
+    while let Some(first) = iter.next() {
+        if first.start < cursor {
+            continue;
+        }
+        let mut end = first.end;
+        while let Some(next) = iter.peek() {
+            if next.start > end {
+                break;
+            }
+            end = end.max(next.end);
+            iter.next();
+        }
+        out.push_str(&text[cursor..first.start]);
+        out.push_str(if first.redacted.is_empty() {
+            REDACT_MASK
+        } else {
+            &first.redacted
+        });
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    out
 }
 
 /// One stored policy row (Go `db.GuardrailPolicy`).
@@ -674,10 +909,18 @@ pub struct Policy {
 }
 
 impl Policy {
-    /// Wire view: Go shape plus the honest clamp report.
+    /// Wire view: Go shape plus the honest effective-action
+    /// report — configured action for global/apikey (both
+    /// directions) and model (outbound), `stored_not_resolved`
+    /// for provider/chain.
     pub fn view(&self) -> Value {
         let configured = parse_policy_config(&self.config)
             .map_or_else(|_| "log_only".to_string(), |cfg| cfg.action);
+        let effective = if matches!(self.scope.as_str(), "global" | "apikey" | "model") {
+            effective_action(&configured).to_string()
+        } else {
+            "stored_not_resolved".to_string()
+        };
         json!({
             "id": self.id,
             "tenantId": self.tenant_id,
@@ -688,7 +931,7 @@ impl Policy {
             "config": self.config,
             "createdAt": self.created_at,
             "updatedAt": self.updated_at,
-            "effectiveAction": clamp_action(&configured),
+            "effectiveAction": effective,
             "scopeNote": SCOPE_NOTE,
         })
     }
@@ -880,26 +1123,29 @@ pub fn highest_severity(findings: &[Finding]) -> &'static str {
     best
 }
 
-/// Audit row for one firing decision. The reason names the
-/// clamp when the configured action exceeds log-only.
+/// Audit row for one firing decision: the real enforced
+/// action, findings spans/labels only, never matched text.
 pub fn audit_row(decision: &Decision, api_key_id: &str, model: &str) -> LogRow {
-    let reason = if decision.configured_action == "log_only" {
-        String::new()
-    } else {
-        format!(
-            "configured action {} clamped to log_only (mask/block deferred)",
-            decision.configured_action
-        )
-    };
+    audit_row_dir(decision, api_key_id, model, "inbound")
+}
+
+/// Audit row with explicit direction (`inbound`/`outbound`,
+/// Go `Direction` parity).
+pub fn audit_row_dir(
+    decision: &Decision,
+    api_key_id: &str,
+    model: &str,
+    direction: &str,
+) -> LogRow {
     LogRow {
         tenant_id: TENANT.to_string(),
         api_key_id: api_key_id.to_string(),
         model: model.to_string(),
         detector: detector_names(&decision.findings),
-        direction: "inbound".to_string(),
-        action: "log_only".to_string(),
+        direction: direction.to_string(),
+        action: decision.action.clone(),
         severity: highest_severity(&decision.findings).to_string(),
-        reason,
+        reason: String::new(),
         findings: serde_json::to_string(&decision.findings).unwrap_or_else(|_| "[]".to_string()),
         ..LogRow::default()
     }
@@ -1308,7 +1554,9 @@ pub fn doctor_line(data_dir: &Path) -> String {
     } else {
         "off"
     };
-    let head = format!("guardrails: {state} (log-only; warn/mask/block clamped to log_only)");
+    let head = format!(
+        "guardrails: {state} (inbound + outbound non-stream warn/mask/block enforcing when on; streaming not scanned; stored warn/mask/block policies enforce immediately; fail-open on oversize/store error)"
+    );
     let tail = format!("audit retention {RETENTION_DAYS}d, max {MAX_LOG_ROWS} rows; {SCOPE_NOTE}");
     let path = Store::db_path(data_dir);
     if !path.exists() {
@@ -1415,7 +1663,7 @@ fn policy_from_body(body: &str, id: Option<&str>) -> Result<Policy, (u16, Value)
 
 /// Dashboard guardrails routes as one pure-ish core (the
 /// `dashboard_writes` pattern): Go handler status/body
-/// parity, `effectiveAction` added to policy views.
+/// parity, `effectiveAction`/`scopeNote` on policy views.
 /// `path` is the route path without query; `id` is the
 /// `{id}` segment when present.
 #[allow(clippy::too_many_lines)] // Go handler sequence
@@ -1541,55 +1789,228 @@ pub fn dashboard_op(
     }
 }
 
-/// Inbound log-only tap (Go `guardrails.Inbound`, clamped):
-/// scan the JSON object body under the resolved global +
-/// apikey policy and audit any firing. Never mutates, never
-/// blocks, fail-open on every error; matched text is never
-/// logged (the audit row carries spans/labels only).
+/// Inbound enforcement tap (Go `guardrails.Inbound`):
+/// resolve global + apikey, scan the JSON-object body, audit
+/// any firing with the real action, and return the lane
+/// verdict — `Pass` (original bytes, incl. `warn`/`log_only`/
+/// allow/no-policy/disabled), `Masked` (rewritten body,
+/// only when a value changed), or `Block` (lane answers
+/// the 400 envelope before parse/provider/activity, so a
+/// blocked request writes no activity row, only this audit
+/// row). Fail-open: oversize / non-JSON / non-object /
+/// store error forward unscanned; where a policy resolved
+/// and the store is writable that fail-open is itself
+/// audited (`action: "fail_open"`, reason named, no matched
+/// text). Playground chat shares this path with no apikey
+/// identity, so global policies apply there too.
 pub fn inbound_scan(
     store: &Store,
     raw_settings: &Map<String, Value>,
     api_key_id: &str,
     body: &str,
     now_ms: i64,
-) {
-    if !guardrails_enabled(raw_settings) || body.is_empty() || body.len() > MAX_SCAN_BODY {
-        return;
+) -> Verdict {
+    if !guardrails_enabled(raw_settings) || body.is_empty() {
+        return Verdict::Pass;
     }
-    let Ok(policies) = store.all_enabled_policies() else {
-        return;
+    let policies = match store.all_enabled_policies() {
+        Ok(policies) => policies,
+        Err(error) => {
+            // Store unreadable: audit is best-effort into the
+            // same store (usually fails too), server log is
+            // the record; never matched text either way.
+            tracing::warn!(%error, "guardrails policy load failed; forwarding unscanned (fail-open)");
+            audit_fail_open(store, api_key_id, "policy store error", now_ms);
+            return Verdict::Pass;
+        }
     };
     let target = Target {
         api_key_id: api_key_id.to_string(),
         ..Target::default()
     };
     let Some(engine) = resolve_engine(&policies, &target) else {
-        return;
+        return Verdict::Pass;
     };
     if !engine.enabled() {
-        return;
+        return Verdict::Pass;
     }
-    let Ok(payload) = serde_json::from_str::<Value>(body) else {
-        return;
+    if body.len() > MAX_SCAN_BODY {
+        audit_fail_open(store, api_key_id, "oversize body", now_ms);
+        return Verdict::Pass;
+    }
+    let payload = match serde_json::from_str::<Value>(body) {
+        Ok(payload) if payload.is_object() => payload,
+        Ok(_) => {
+            audit_fail_open(store, api_key_id, "non-object JSON body", now_ms);
+            return Verdict::Pass;
+        }
+        Err(_) => {
+            audit_fail_open(store, api_key_id, "non-JSON body", now_ms);
+            return Verdict::Pass;
+        }
     };
-    if !payload.is_object() {
-        return;
-    }
-    let decision = engine.scan_json(&payload);
-    if decision.findings.is_empty() {
-        return;
-    }
     let model = payload
         .get("model")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
+    let (decision, masked) = if engine.configured_action() == "mask" {
+        engine.scan_json_masked(&payload)
+    } else {
+        (engine.scan_json(&payload), None)
+    };
+    if decision.findings.is_empty() {
+        return Verdict::Pass;
+    }
     let mut row = audit_row(&decision, api_key_id, &model);
     if let Err(error) = store.insert_log(&mut row, now_ms) {
         // Best-effort audit (Go guardrailAudit): visible in
         // the error log, never fails the request, and the
-        // error carries no matched text.
+        // error carries no matched text. Enforcement still
+        // applies — a broken audit sink must not unblock or
+        // unmask.
         tracing::warn!(%error, "guardrails audit write failed");
+    }
+    match decision.action.as_str() {
+        "block" => Verdict::Block,
+        "mask" => masked.map_or(Verdict::Pass, |value| Verdict::Masked(value.to_string())),
+        // warn is audit-only (Go parity, no client signal);
+        // log_only/allow forward byte-identical.
+        _ => Verdict::Pass,
+    }
+}
+
+/// Outbound enforcement tap (Go `ApplyBuffered` +
+/// `ScanResponseBody`): resolve global -> model -> apikey
+/// on the requested model identity, scan the buffered
+/// non-streaming response body once, audit any firing with
+/// direction `outbound`, and return the verdict — `Pass`
+/// (original bytes, incl. warn/log_only/allow/no-policy/
+/// disabled), `Masked` (rewritten body, only when a value
+/// changed), or `Block` (lane answers the 451 envelope;
+/// the caller records the activity error row retaining
+/// provider usage/cost). Streaming responses never reach
+/// here (caller gates on the request stream flag; no scan,
+/// no audit — stated remainder). JSON objects/arrays walk
+/// string values with the response structural exclusion
+/// set; plain-text bodies scan as text (Go parity).
+/// Fail-open: oversize / store error forward unscanned,
+/// audited where a policy resolved and the store is
+/// writable. Matched text never enters the audit row.
+pub fn outbound_scan(
+    store: &Store,
+    raw_settings: &Map<String, Value>,
+    api_key_id: &str,
+    requested_model: &str,
+    body: &str,
+    now_ms: i64,
+) -> Verdict {
+    if !guardrails_enabled(raw_settings) || body.is_empty() {
+        return Verdict::Pass;
+    }
+    let policies = match store.all_enabled_policies() {
+        Ok(policies) => policies,
+        Err(error) => {
+            tracing::warn!(%error, "guardrails policy load failed; forwarding response unscanned (fail-open)");
+            audit_fail_open_dir(
+                store,
+                api_key_id,
+                requested_model,
+                "outbound",
+                "policy store error",
+                now_ms,
+            );
+            return Verdict::Pass;
+        }
+    };
+    let target = Target {
+        model: requested_model.to_string(),
+        api_key_id: api_key_id.to_string(),
+        ..Target::default()
+    };
+    let Some(engine) = resolve_engine(&policies, &target) else {
+        return Verdict::Pass;
+    };
+    if !engine.enabled() {
+        return Verdict::Pass;
+    }
+    if body.len() > MAX_SCAN_BODY {
+        audit_fail_open_dir(
+            store,
+            api_key_id,
+            requested_model,
+            "outbound",
+            "oversize body",
+            now_ms,
+        );
+        return Verdict::Pass;
+    }
+    let mask = engine.configured_action() == "mask";
+    let (decision, masked) = match serde_json::from_str::<Value>(body) {
+        Ok(payload) if payload.is_object() || payload.is_array() => {
+            if mask {
+                let (decision, masked) = engine.scan_json_masked_outbound(&payload);
+                (decision, masked.map(|value| value.to_string()))
+            } else {
+                (engine.scan_json_outbound(&payload), None)
+            }
+        }
+        // Go ScanResponseBody plain-text fallback: a bare-text
+        // (or JSON-string) body is scanned as text, masked in
+        // place under a mask policy.
+        _ => {
+            let decision = engine.scan(body);
+            let masked = if mask && !decision.findings.is_empty() {
+                let text = mask_findings(body, &decision.findings);
+                (text != body).then_some(text)
+            } else {
+                None
+            };
+            (decision, masked)
+        }
+    };
+    if decision.findings.is_empty() {
+        return Verdict::Pass;
+    }
+    let mut row = audit_row_dir(&decision, api_key_id, requested_model, "outbound");
+    if let Err(error) = store.insert_log(&mut row, now_ms) {
+        tracing::warn!(%error, "guardrails outbound audit write failed");
+    }
+    match decision.action.as_str() {
+        "block" => Verdict::Block,
+        "mask" => masked.map_or(Verdict::Pass, Verdict::Masked),
+        _ => Verdict::Pass,
+    }
+}
+
+/// Fail-open audit row: named reason, no detector, no
+/// matched text. Best-effort like every audit write.
+fn audit_fail_open(store: &Store, api_key_id: &str, reason: &str, now_ms: i64) {
+    audit_fail_open_dir(store, api_key_id, "", "inbound", reason, now_ms);
+}
+
+fn audit_fail_open_dir(
+    store: &Store,
+    api_key_id: &str,
+    model: &str,
+    direction: &str,
+    reason: &str,
+    now_ms: i64,
+) {
+    let mut row = LogRow {
+        tenant_id: TENANT.to_string(),
+        api_key_id: api_key_id.to_string(),
+        model: model.to_string(),
+        detector: "none".to_string(),
+        direction: direction.to_string(),
+        action: "fail_open".to_string(),
+        severity: "low".to_string(),
+        reason: format!("{reason} forwarded unscanned (fail-open)"),
+        findings: "[]".to_string(),
+        ..LogRow::default()
+    };
+    if let Err(error) = store.insert_log(&mut row, now_ms) {
+        tracing::warn!(%error, "guardrails fail-open audit write failed");
     }
 }
 
@@ -1606,15 +2027,18 @@ mod tests {
     }
 
     #[test]
-    fn clamp_never_mutates_or_blocks() {
-        for action in ["warn", "mask", "block"] {
+    fn configured_action_is_effective() {
+        for action in ["warn", "mask", "block", "log_only"] {
             let engine = Engine::new(&["secrets".to_string()], action, &[]);
             let decision = engine.scan("key sk-abcdefghijklmnopqrstuvwxyz0123");
-            assert_eq!(decision.action, "log_only", "{action}");
+            assert_eq!(decision.action, action, "{action}");
             assert_eq!(decision.configured_action, action);
             assert_eq!(decision.findings.len(), 1);
             assert_eq!(decision.findings[0].redacted, "[REDACTED]");
         }
+        // Clean text allows regardless of configured action.
+        let engine = Engine::new(&["secrets".to_string()], "block", &[]);
+        assert_eq!(engine.scan("hello").action, "allow");
         let engine = Engine::new(&["secrets".to_string()], "allow", &[]);
         assert!(!engine.enabled());
         assert_eq!(
@@ -1663,11 +2087,176 @@ mod tests {
         let payload = json!({"client_secret": "abcdefghijklmnop", "model": "m"});
         let before = payload.clone();
         let decision = engine.scan_json(&payload);
-        assert_eq!(payload, before, "payload byte-identical");
-        assert_eq!(decision.action, "log_only");
+        assert_eq!(payload, before, "scan_json never mutates");
+        assert_eq!(decision.action, "block");
         assert_eq!(decision.findings.len(), 1);
         assert_eq!(decision.findings[0].detector, "labelled_secret");
         assert_eq!(decision.findings[0].start, 0);
+    }
+
+    /// Recorded Go-shape mask cases (pin `82f140b`
+    /// `engine.go` `ScanJSON` + `detectors.go` `maskFindings`;
+    /// recording EXECUTED 2026-12-24 with Go 1.27.5 against
+    /// the pinned package, 19 cases — see
+    /// `go_recording_executed_cases` for the exact replay): value
+    /// mask, keep-label bearer/labelled, custom replacement,
+    /// key-only audited-not-masked, label-spanning flat,
+    /// nested tool content, structural exclusion divergence.
+    #[test]
+    fn mask_recorded_go_shapes() {
+        let mask = |payload: Value| {
+            Engine::new(&["pii".to_string(), "secrets".to_string()], "mask", &[])
+                .scan_json_masked(&payload)
+        };
+        // Plain value mask; unmutated fields untouched.
+        let (decision, masked) = mask(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "mail jane@example.com please"}]
+        }));
+        assert_eq!(decision.action, "mask");
+        assert_eq!(
+            masked.expect("mutated")["messages"][0]["content"],
+            json!("mail [REDACTED] please")
+        );
+        // Keep-label: bearer + labelled secret keep the label.
+        let (_, masked) = mask(json!({"messages": [{"content":
+            "Authorization: Bearer abc123token api_key: abcdefghijklmnop"}]}));
+        assert_eq!(
+            masked.expect("mutated")["messages"][0]["content"],
+            json!("Authorization: Bearer [REDACTED] api_key: [REDACTED]")
+        );
+        // Label-spanning via key prefix masks value flat.
+        let (_, masked) = mask(json!({"client_secret": "abcdefghijklmnop"}));
+        assert_eq!(
+            masked.expect("mutated")["client_secret"],
+            json!("[REDACTED]")
+        );
+        // Key-only match: audited, value unmasked, no mutation.
+        let engine = Engine::new(&["pii".to_string()], "mask", &[]);
+        let (decision, masked) = engine.scan_json_masked(&json!({"jane@example.com": "clean"}));
+        assert_eq!(decision.findings.len(), 1);
+        assert!(masked.is_none(), "key-only match must not mutate");
+        // Nested tool content (chat tool + Responses output).
+        let (_, masked) = mask(json!({"messages": [
+            {"role": "tool", "content": "key sk-abcdefghijklmnopqrstuvwxyz0123"},
+            {"type": "function_call_output", "output": "mail jane@example.com"}
+        ]}));
+        let masked = masked.expect("mutated");
+        assert_eq!(masked["messages"][0]["content"], json!("key [REDACTED]"));
+        assert_eq!(masked["messages"][1]["output"], json!("mail [REDACTED]"));
+        // Structural top-level exclusion (divergence): model
+        // value that would match is neither masked nor counted.
+        let (decision, masked) = mask(json!({
+            "model": "jane@example.com", "id": "jane@example.com",
+            "messages": [{"content": "hi"}]
+        }));
+        assert!(decision.findings.is_empty(), "{decision:?}");
+        assert!(masked.is_none());
+        // Nested model/id still scan (top-level only).
+        let (_, masked) = mask(json!({"messages": [{"model": "jane@example.com"}]}));
+        assert_eq!(
+            masked.expect("mutated")["messages"][0]["model"],
+            json!("[REDACTED]")
+        );
+        // Custom replacement verbatim.
+        let engine = Engine::new(
+            &[],
+            "mask",
+            &[CustomPattern {
+                name: "ticket".to_string(),
+                regex: r"TICKET-\d+".to_string(),
+                replacement: "[TICKET]".to_string(),
+            }],
+        );
+        let (_, masked) =
+            engine.scan_json_masked(&json!({"messages": [{"content": "see TICKET-42 ok"}]}));
+        assert_eq!(
+            masked.expect("mutated")["messages"][0]["content"],
+            json!("see [TICKET] ok")
+        );
+        // Overlap merge widest-at-start + union tail.
+        let text = "0123456789";
+        let span = |start, end, redacted: &str| Finding {
+            detector: "x".to_string(),
+            entity: "X".to_string(),
+            start,
+            end,
+            severity: "low".to_string(),
+            redacted: redacted.to_string(),
+        };
+        assert_eq!(
+            mask_findings(text, &[span(2, 5, "[A]"), span(2, 8, "[B]")]),
+            "01[B]89",
+            "widest at shared start wins"
+        );
+        assert_eq!(
+            mask_findings(text, &[span(2, 6, "[A]"), span(4, 9, "[B]")]),
+            "01[A]9",
+            "partial overlap merges union, no tail leak"
+        );
+    }
+
+    /// Deterministic fuzz invariants (seeded LCG, no
+    /// external fuzzer): masked output never contains a
+    /// matched span; unmutated payloads return `None`
+    /// (original bytes forward); `warn`/`block`/`log_only` never
+    /// mutate via `scan_json`.
+    #[test]
+    fn mask_fuzz_invariants() {
+        let secrets = [
+            "jane@example.com",
+            "sk-abcdefghijklmnopqrstuvwxyz0123",
+            "Bearer abc123token",
+            "4111 1111 1111 1111",
+        ];
+        let filler = [
+            "hello", "world", "code", "fn main", "lorem", "x", "  ", "\n",
+        ];
+        let mut state = 0x2026_1224u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize
+        };
+        let engine = Engine::new(&["pii".to_string(), "secrets".to_string()], "mask", &[]);
+        let mut mutated_cases = 0usize;
+        for case in 0..240 {
+            let mut content = String::new();
+            let mut planted: Vec<&str> = Vec::new();
+            for _ in 0..=(next() % 6) {
+                if next() % 3 == 0 {
+                    let secret = secrets[next() % secrets.len()];
+                    content.push_str(secret);
+                    planted.push(secret);
+                } else {
+                    content.push_str(filler[next() % filler.len()]);
+                }
+                content.push(' ');
+            }
+            let payload = json!({"model": "m", "messages": [
+                {"role": "user", "content": content},
+                {"role": "tool", "content": content}
+            ]});
+            let (decision, masked) = engine.scan_json_masked(&payload);
+            if planted.is_empty() {
+                assert!(masked.is_none(), "case {case}: clean must not mutate");
+                continue;
+            }
+            let masked = masked.unwrap_or_else(|| panic!("case {case}: planted must mutate"));
+            mutated_cases += 1;
+            let text = masked.to_string();
+            for secret in &planted {
+                // Bearer keeps its label; the token part must go.
+                let needle = secret.strip_prefix("Bearer ").unwrap_or(secret);
+                assert!(!text.contains(needle), "case {case}: matched span survived");
+            }
+            assert_eq!(decision.action, "mask");
+        }
+        assert!(
+            mutated_cases > 100,
+            "fuzz must exercise mutation: {mutated_cases}"
+        );
     }
 
     #[test]
@@ -1719,7 +2308,7 @@ mod tests {
 
     #[test]
     #[allow(clippy::too_many_lines)] // one CRUD+logs+stats pass
-    fn dashboard_crud_logs_stats_and_clamp_report() {
+    fn dashboard_crud_logs_stats_and_enforcement_report() {
         let (store, dir) = temp_store("crud");
         let now = 1_767_225_600_000; // 2026-01-01T00:00:00Z-ish
         let body = r#"{"name":"g","scope":"global","scopeId":"","config":"{\"detectors\":[\"pii\"],\"action\":\"block\"}"}"#;
@@ -1733,7 +2322,7 @@ mod tests {
             now,
         );
         assert_eq!(status, 200);
-        assert_eq!(view["effectiveAction"], json!("log_only"));
+        assert_eq!(view["effectiveAction"], json!("block"));
         assert!(
             view["scopeNote"]
                 .as_str()
@@ -1753,16 +2342,18 @@ mod tests {
         );
         assert_eq!(status, 409);
         assert_eq!(view["error"]["code"], json!("409"));
-        // Inbound tap audits without matched text.
+        // Inbound block policy: verdict Block, audit without
+        // matched text, real action recorded.
         let mut raw = Map::new();
         raw.insert("guardrailsEnabled".to_string(), json!(true));
-        inbound_scan(
+        let verdict = inbound_scan(
             &store,
             &raw,
             "",
             r#"{"model":"m","messages":[{"content":"mail jane@example.com"}]}"#,
             now,
         );
+        assert_eq!(verdict, Verdict::Block);
         let (status, logs) = dashboard_op(
             &store,
             "GET",
@@ -1774,12 +2365,7 @@ mod tests {
         );
         assert_eq!(status, 200);
         assert_eq!(logs[0]["detector"], json!("email"));
-        assert_eq!(logs[0]["action"], json!("log_only"));
-        assert!(
-            logs[0]["reason"]
-                .as_str()
-                .is_some_and(|r| r.contains("clamped to log_only"))
-        );
+        assert_eq!(logs[0]["action"], json!("block"));
         assert!(
             !logs.to_string().contains("jane@example.com"),
             "matched text never logged"
@@ -1795,15 +2381,43 @@ mod tests {
         );
         assert_eq!(status, 200);
         assert_eq!(stats_view["totals"]["email"], json!(1));
-        // Disabled tap records nothing.
-        inbound_scan(
+        // Disabled tap records nothing and passes (no scan).
+        let verdict = inbound_scan(
             &store,
             &Map::new(),
             "",
             r#"{"messages":[{"content":"mail jane@example.com"}]}"#,
             now,
         );
+        assert_eq!(verdict, Verdict::Pass);
         assert_eq!(store.list_logs(10).expect("logs").len(), 1);
+        // Fail-open legs audit without matched text: non-JSON
+        // and oversize forward unscanned under a block policy.
+        let verdict = inbound_scan(&store, &raw, "", "not json jane@example.com", now);
+        assert_eq!(verdict, Verdict::Pass);
+        let oversize = format!(
+            "{{\"messages\":[{{\"content\":\"{}\"}}]}}",
+            "x".repeat(MAX_SCAN_BODY)
+        );
+        let verdict = inbound_scan(&store, &raw, "", &oversize, now);
+        assert_eq!(verdict, Verdict::Pass);
+        let logs = store.list_logs(10).expect("logs");
+        assert_eq!(logs.len(), 3);
+        // Same-timestamp rows order by random id; match by reason.
+        let fail_open: Vec<&str> = logs
+            .iter()
+            .filter(|row| row.action == "fail_open")
+            .map(|row| row.reason.as_str())
+            .collect();
+        assert_eq!(fail_open.len(), 2, "{fail_open:?}");
+        assert!(fail_open.iter().any(|r| r.contains("oversize")));
+        assert!(fail_open.iter().any(|r| r.contains("non-JSON")));
+        assert!(
+            !serde_json::to_string(&logs)
+                .expect("logs json")
+                .contains("jane@example.com"),
+            "fail-open audit carries no matched text"
+        );
         // Delete then list empty.
         let (status, _) = dashboard_op(
             &store,
@@ -1865,17 +2479,403 @@ mod tests {
         // Doctor: default off, counts, retention + scope note,
         // no matched text / config material.
         let line = doctor_line(&dir);
-        assert!(line.contains("guardrails: off (log-only"), "{line}");
+        assert!(
+            line.contains(
+                "guardrails: off (inbound + outbound non-stream warn/mask/block enforcing"
+            ),
+            "{line}"
+        );
         assert!(line.contains("audit logs 2"), "{line}");
         assert!(line.contains("retention 90d, max 10000 rows"), "{line}");
-        assert!(line.contains("global + apikey only"), "{line}");
+        assert!(line.contains("outbound global + model + apikey"), "{line}");
+        assert!(
+            line.contains("streaming responses are not scanned"),
+            "{line}"
+        );
         // Enabled state reads the typed setting.
         std::fs::write(
             router_core::config_store::config_file(&dir),
             br#"{"guardrailsEnabled":true}"#,
         )
         .expect("config");
-        assert!(doctor_line(&dir).contains("guardrails: on (log-only"));
+        assert!(
+            doctor_line(&dir).contains(
+                "guardrails: on (inbound + outbound non-stream warn/mask/block enforcing"
+            )
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Executed Go recording replay (2026-12-24, Go 1.27.5,
+    /// pin `82f140b`, harness `TestRecordingHarness` over
+    /// `NewEngineWithCustom` + `ScanJSON`/`ScanResponseBody`):
+    /// 19 cases, 18 exact (action, findings spans/detectors,
+    /// mutated output), 1 tagged divergence
+    /// (`structural-model`: Go masks top-level `id`/`model`;
+    /// Rust structural exclusion leaves them, 0 findings).
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::type_complexity)]
+    fn go_recording_executed_cases() {
+        // (name, detectors, action, payload, want_action,
+        //  want_findings[(detector,start,end)], want_content)
+        let cases: &[(
+            &str,
+            &[&str],
+            &str,
+            Value,
+            &str,
+            &[(&str, usize, usize)],
+            Option<&str>,
+        )] = &[
+            (
+                "chat-mask-email",
+                &["pii"],
+                "mask",
+                json!({"id":"chatcmpl-1","object":"chat.completion","model":"big-pickle","choices":[{"index":0,"message":{"role":"assistant","content":"mail jane@example.com please"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":5}}),
+                "mask",
+                &[("email", 5, 21)],
+                Some("mail [REDACTED] please"),
+            ),
+            (
+                "chat-block-email",
+                &["pii"],
+                "block",
+                json!({"choices":[{"message":{"content":"mail jane@example.com"}}]}),
+                "block",
+                &[("email", 5, 21)],
+                None,
+            ),
+            (
+                "chat-warn-email",
+                &["pii"],
+                "warn",
+                json!({"choices":[{"message":{"content":"mail jane@example.com"}}]}),
+                "warn",
+                &[("email", 5, 21)],
+                None,
+            ),
+            (
+                "chat-logonly-email",
+                &["pii"],
+                "log_only",
+                json!({"choices":[{"message":{"content":"mail jane@example.com"}}]}),
+                "log_only",
+                &[("email", 5, 21)],
+                None,
+            ),
+            (
+                "chat-allow-email",
+                &["pii"],
+                "allow",
+                json!({"choices":[{"message":{"content":"mail jane@example.com"}}]}),
+                "allow",
+                &[],
+                None,
+            ),
+            (
+                "chat-clean-mask",
+                &["pii", "secrets"],
+                "mask",
+                json!({"choices":[{"message":{"content":"hello world"}}]}),
+                "allow",
+                &[],
+                None,
+            ),
+            (
+                "anthropic-mask",
+                &["pii"],
+                "mask",
+                json!({"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"mail jane@example.com"}],"stop_reason":"end_turn"}),
+                "mask",
+                &[("email", 5, 21)],
+                Some("mail [REDACTED]"),
+            ),
+            (
+                "responses-mask",
+                &["secrets"],
+                "mask",
+                json!({"id":"resp_1","object":"response","status":"completed","model":"m","output":[{"type":"message","content":[{"type":"output_text","text":"key sk-abcdefghijklmnopqrstuvwxyz0123"}]}]}),
+                "mask",
+                &[("openai_key", 4, 37)],
+                Some("key [REDACTED]"),
+            ),
+            (
+                "tool-args-mask",
+                &["pii"],
+                "mask",
+                json!({"choices":[{"message":{"tool_calls":[{"id":"call_1","type":"function","function":{"name":"send","arguments":"{\"to\":\"jane@example.com\"}"}}]}}]}),
+                "mask",
+                &[("email", 7, 23)],
+                Some(r#"{\"to\":\"[REDACTED]\"}"#),
+            ),
+            (
+                "keep-label",
+                &["secrets"],
+                "mask",
+                json!({"choices":[{"message":{"content":"Authorization: Bearer abc123token api_key: abcdefghijklmnop"}}]}),
+                "mask",
+                &[("bearer_token", 15, 33), ("labelled_secret", 34, 59)],
+                Some("Authorization: Bearer [REDACTED] api_key: [REDACTED]"),
+            ),
+            (
+                "label-spanning",
+                &["secrets"],
+                "mask",
+                json!({"client_secret":"abcdefghijklmnop"}),
+                "mask",
+                &[("labelled_secret", 0, 16)],
+                Some("[REDACTED]"),
+            ),
+            (
+                "key-only",
+                &["pii"],
+                "mask",
+                json!({"jane@example.com":"clean"}),
+                "mask",
+                &[("email", 0, 16)],
+                None,
+            ),
+            (
+                "custom-replacement",
+                &[],
+                "mask",
+                json!({"choices":[{"message":{"content":"see TICKET-42 ok"}}]}),
+                "mask",
+                &[("ticket", 4, 13)],
+                Some("see [TICKET] ok"),
+            ),
+            (
+                "inbound-request-mask",
+                &["pii"],
+                "mask",
+                json!({"model":"m","messages":[{"role":"user","content":"mail jane@example.com please"}]}),
+                "mask",
+                &[("email", 5, 21)],
+                Some("mail [REDACTED] please"),
+            ),
+            (
+                "empty-action",
+                &["pii"],
+                "",
+                json!({"choices":[{"message":{"content":"mail jane@example.com"}}]}),
+                "log_only",
+                &[("email", 5, 21)],
+                None,
+            ),
+            (
+                "multi-detector",
+                &["pii", "secrets"],
+                "mask",
+                json!({"choices":[{"message":{"content":"mail jane@example.com key sk-abcdefghijklmnopqrstuvwxyz0123 ip 8.8.8.8"}}]}),
+                "mask",
+                &[("email", 5, 21), ("ipv4", 63, 70), ("openai_key", 26, 59)],
+                Some("mail [REDACTED] key [REDACTED] ip [REDACTED]"),
+            ),
+        ];
+        assert_eq!(cases.len(), 16);
+        for (name, detectors, action, payload, want_action, want_findings, want_content) in cases {
+            let custom: &[CustomPattern] = if *name == "custom-replacement" {
+                &[CustomPattern {
+                    name: "ticket".to_string(),
+                    regex: r"TICKET-\d+".to_string(),
+                    replacement: "[TICKET]".to_string(),
+                }]
+            } else {
+                &[]
+            };
+            let engine = Engine::new(
+                &detectors
+                    .iter()
+                    .map(|d| (*d).to_string())
+                    .collect::<Vec<_>>(),
+                action,
+                custom,
+            );
+            // Outbound walk for response shapes; the inbound
+            // case replays through the inbound walk. Structural
+            // sets differ only at the top level, and no exact
+            // case plants a match there.
+            let (decision, masked) = if *name == "inbound-request-mask" {
+                engine.scan_json_masked(payload)
+            } else if *action == "mask" {
+                engine.scan_json_masked_outbound(payload)
+            } else {
+                (engine.scan_json_outbound(payload), None)
+            };
+            assert_eq!(decision.action, *want_action, "{name}");
+            let got: Vec<(&str, usize, usize)> = decision
+                .findings
+                .iter()
+                .map(|f| (f.detector.as_str(), f.start, f.end))
+                .collect();
+            assert_eq!(got, *want_findings, "{name}");
+            match want_content {
+                Some(content) => {
+                    let masked = masked.unwrap_or_else(|| panic!("{name}: must mutate"));
+                    assert!(
+                        masked.to_string().contains(content),
+                        "{name}: {masked} lacks {content}"
+                    );
+                    assert!(
+                        !masked.to_string().contains("jane@example.com"),
+                        "{name}: matched text survived"
+                    );
+                }
+                None => assert!(masked.is_none(), "{name}: must not mutate"),
+            }
+        }
+        // Plain-text ScanResponseBody cases (2): mask rewrites,
+        // block verdicts, via outbound_scan on a store below;
+        // engine level here.
+        let engine = Engine::new(&["pii".to_string()], "mask", &[]);
+        let decision = engine.scan("mail jane@example.com please");
+        assert_eq!(decision.action, "mask");
+        assert_eq!(
+            mask_findings("mail jane@example.com please", &decision.findings),
+            "mail [REDACTED] please"
+        );
+        let engine = Engine::new(&["pii".to_string()], "block", &[]);
+        assert_eq!(engine.scan("mail jane@example.com please").action, "block");
+        // Tagged divergence (1): structural-model. Go recorded
+        // mask + 2 email findings (id/model masked); Rust
+        // outbound structural exclusion: no findings, no
+        // mutation, identity fields intact.
+        let engine = Engine::new(&["pii".to_string()], "mask", &[]);
+        let (decision, masked) = engine.scan_json_masked_outbound(&json!({
+            "model": "jane@example.com", "id": "jane@example.com",
+            "choices": [{"message": {"content": "hi"}}]
+        }));
+        assert!(decision.findings.is_empty(), "divergence: {decision:?}");
+        assert!(masked.is_none());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // one outbound pass
+    fn outbound_scan_resolution_audit_and_verdicts() {
+        let (store, dir) = temp_store("outbound");
+        let now = 1_767_225_600_000i64;
+        let mut raw = Map::new();
+        raw.insert("guardrailsEnabled".to_string(), json!(true));
+        let body = r#"{"id":"chatcmpl-1","object":"chat.completion","model":"big-pickle","choices":[{"message":{"role":"assistant","content":"mail jane@example.com please"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":5}}"#;
+        // No policy: pass, no audit.
+        assert_eq!(
+            outbound_scan(&store, &raw, "", "big-pickle", body, now),
+            Verdict::Pass
+        );
+        // Global mask; model block replaces it for that model
+        // only; apikey warn replaces both for that key.
+        let seed = |scope: &str, scope_id: &str, action: &str| {
+            let mut policy = Policy {
+                id: format!("{scope}-{scope_id}-{action}"),
+                tenant_id: TENANT.to_string(),
+                scope: scope.to_string(),
+                scope_id: scope_id.to_string(),
+                name: "n".to_string(),
+                enabled: true,
+                config: format!(r#"{{"detectors":["pii"],"action":"{action}"}}"#),
+                created_at: String::new(),
+                updated_at: String::new(),
+            };
+            store.create_policy(&mut policy, now).expect("seed policy");
+        };
+        seed("global", "", "mask");
+        seed("model", "big-pickle", "block");
+        seed("apikey", "k1", "warn");
+        // Disabled switch: no scan, no audit.
+        assert_eq!(
+            outbound_scan(&store, &Map::new(), "", "big-pickle", body, now),
+            Verdict::Pass
+        );
+        assert_eq!(store.list_logs(10).expect("logs").len(), 0);
+        // Model scope wins over global: block.
+        assert_eq!(
+            outbound_scan(&store, &raw, "", "big-pickle", body, now),
+            Verdict::Block
+        );
+        // Other model falls back to global mask; usage and
+        // structural fields survive, content redacted.
+        let Verdict::Masked(masked) = outbound_scan(&store, &raw, "", "other", body, now) else {
+            panic!("global mask must mask");
+        };
+        let masked: Value = serde_json::from_str(&masked).expect("masked json");
+        assert_eq!(
+            masked["choices"][0]["message"]["content"],
+            json!("mail [REDACTED] please")
+        );
+        assert_eq!(masked["model"], json!("big-pickle"));
+        assert_eq!(masked["usage"]["completion_tokens"], json!(5));
+        // Apikey scope wins over model: warn passes original.
+        assert_eq!(
+            outbound_scan(&store, &raw, "k1", "big-pickle", body, now),
+            Verdict::Pass
+        );
+        // Plain-text body under global mask (other model).
+        assert_eq!(
+            outbound_scan(&store, &raw, "", "other", "mail jane@example.com", now),
+            Verdict::Masked("mail [REDACTED]".to_string())
+        );
+        // Clean body: pass, no new audit.
+        let before = store.list_logs(10).expect("logs").len();
+        assert_eq!(
+            outbound_scan(
+                &store,
+                &raw,
+                "",
+                "other",
+                r#"{"choices":[{"message":{"content":"hi"}}]}"#,
+                now
+            ),
+            Verdict::Pass
+        );
+        assert_eq!(store.list_logs(10).expect("logs").len(), before);
+        // Oversize: fail-open pass, audited outbound.
+        let oversize = "x".repeat(MAX_SCAN_BODY + 1);
+        assert_eq!(
+            outbound_scan(&store, &raw, "", "other", &oversize, now),
+            Verdict::Pass
+        );
+        let logs = store.list_logs(20).expect("logs");
+        let outbound: Vec<&LogRow> = logs
+            .iter()
+            .filter(|row| row.direction == "outbound")
+            .collect();
+        assert_eq!(outbound.len(), 5, "{logs:?}");
+        let actions: Vec<&str> = outbound.iter().map(|row| row.action.as_str()).collect();
+        for want in ["block", "mask", "warn", "fail_open"] {
+            assert!(actions.contains(&want), "{actions:?} lacks {want}");
+        }
+        assert!(
+            outbound
+                .iter()
+                .all(|row| row.model == "big-pickle" || row.model == "other"),
+            "audit carries requested model"
+        );
+        assert!(
+            !serde_json::to_string(&logs)
+                .expect("logs json")
+                .contains("jane@example.com"),
+            "matched text never logged outbound"
+        );
+        // Provider/chain views stay stored_not_resolved; model
+        // view reports its configured (outbound) action.
+        let view = |scope: &str| {
+            Policy {
+                id: "x".to_string(),
+                tenant_id: TENANT.to_string(),
+                scope: scope.to_string(),
+                scope_id: "s".to_string(),
+                name: "n".to_string(),
+                enabled: true,
+                config: r#"{"detectors":["pii"],"action":"block"}"#.to_string(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            }
+            .view()["effectiveAction"]
+                .clone()
+        };
+        assert_eq!(view("model"), json!("block"));
+        assert_eq!(view("provider"), json!("stored_not_resolved"));
+        assert_eq!(view("chain"), json!("stored_not_resolved"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

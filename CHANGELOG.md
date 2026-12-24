@@ -2,7 +2,205 @@
 
 ## Unreleased
 
+### Changed
+
+- Small-decisions bundle (Jayden accepted all,
+  2026-12-24): Responses terminal `response.output`
+  keeping both message and tool items at reused
+  `output_index` 0 is now an accepted divergence from
+  Go (its index-keyed terminal map drops one; decolua
+  JS keeps both) — fixture
+  `responses_output_index_reuse_keeps_terminal_items`.
+  Rust toolchain is exact-pinned: `rust-toolchain.toml`
+  channel `1.100.1` instead of floating `stable` (the
+  float caused the 2026-12-22 android E0463 missing-std
+  failure); workflow toolchain inputs match and the
+  interim `RUSTUP_TOOLCHAIN` env override is dropped
+  (workflow files land via Jayden's commit). Bump the
+  pin deliberately, locally verified, never by drift.
+
+### Added
+
+- Guardrails outbound enforcement (non-streaming):
+  the same stored warn/mask/block policy now also
+  enforces on buffered responses for
+  chat/messages/responses (incl. `/responses`) and
+  playground chat when `guardrailsEnabled` is on.
+  Warn is audit-only (response byte-identical), mask
+  rewrites matched string values to `[REDACTED]`
+  (keep-label/custom replacements preserved; top-level
+  response identity fields `id`/`object`/`model`/
+  `status`/`type`/`role`/`stop_reason` etc. never
+  masked, nested content/tool values masked), block
+  answers Go's 451 envelope
+  (`guardrail_error`, code 451) identically on every
+  lane and is non-retryable — the scan runs once on
+  the final reply after every combo/fusion attempt,
+  so no failover leg sees refused content. Outbound
+  resolution is global -> model -> API key on the
+  requested model (model policies now resolve
+  outbound; provider/chain stay
+  `stored_not_resolved`). **Streaming responses are
+  not scanned** (no audit either) — stated in the
+  Security panel, `doctor`, and policy `scopeNote`.
+  Blocked turns record an activity error row
+  (`status_code` 451, `finish_reason`
+  `guardrail_blocked`) retaining provider usage/cost;
+  pricing unchanged. Plain-text buffered bodies scan
+  as text (Go `ScanResponseBody` parity); oversize/
+  store errors fail open audited; upstream error
+  replies pass unscanned. Default remains off;
+  matched text is never logged or persisted. Go
+  recording executed against pin `82f140b` with Go
+  1.27.5: 19 cases, 18 exact, 1 tagged divergence
+  (structural top-level exclusion), closing the
+  inbound slice's Pax should-fix.
+
+- Guardrails inbound enforcement (slice 1): stored
+  warn/mask/block policies now enforce inbound on
+  chat/messages/responses (incl. `/responses`) and
+  playground chat as soon as `guardrailsEnabled` is on —
+  **if you stored a warn/mask/block policy during the
+  log-only era and left the switch on, it starts
+  enforcing on upgrade** (`doctor` flags this). Warn is
+  audit-only (traffic byte-identical), mask rewrites
+  matched string values to `[REDACTED]` (keep-label and
+  custom replacements preserved; keys and top-level
+  `model`/`stream`/id fields never masked), block rejects
+  with Go's 400 envelope before the provider and writes
+  no activity row, only the guardrail audit row.
+  Resolution stays global + API key; provider/model/chain
+  policies report `effectiveAction:
+  "stored_not_resolved"` and outbound/streaming scanning
+  remains deferred. Oversize/non-JSON/store-error bodies
+  forward unscanned (fail-open, audited without matched
+  text). Default remains off; matched text is never
+  logged or persisted.
+  Device PASS 2026-12-24 at `459b99c` (attested
+  artifact, isolated data): fresh `guardrailsEnabled`
+  false; block policy while disabled chat 200, 0 logs;
+  enabled block exact 400 envelope on
+  chat/messages/responses, activity total unchanged
+  (1 -> 1), 3 `block`/`email` audit rows, marker absent
+  from the data dir; warn/mask/log_only chats 200 with
+  matching audit rows; allow and disabled-again chats 200
+  with logs unchanged; real install restored health 200.
+  Limits stated: the mask leg proves 200 + audit +
+  marker-absent, not that upstream saw `[REDACTED]` (no
+  mock upstream), and the recorded Go mask shapes were
+  transcribed from pin source, not executed against Go —
+  executing that recording is the next guardrails unit.
+
+- RTK savings stats: chat requests RTK compresses now
+  record counts-only `tokensSaved` (whole-body len/4
+  estimator) and per-filter `rtkCategoryCounts` on the
+  activity row (main/judge leg only, no fusion double
+  count, no sample/content stored or logged). Compression
+  analytics (`/api/analytics/compression`) aggregates
+  totals, by-mode/provider/model, hourly trend, top savers
+  and `byRtkCategory`; usage stats gains
+  `totalTokensSaved` when nonzero; `doctor` appends the
+  RTK total + per-filter breakdown when nonzero. RTK off
+  or bypassed records nothing (defaults unchanged).
+  Scope is RTK only: caveman input compression stays
+  unmeasured, matching Go.
+  Device PASS 2026-12-24 at `6e7801d`: fresh/off 0,
+  on saved 1753 (`git-branch` count 1, category 1702),
+  usage total matches, bypass unchanged, doctor suffix
+  exact, marker absent, real restore health 200.
+
+- Credential vault (keys/auth 1b): set
+  `ROUTER_MASTER_KEY` (base64 32-byte, env only) to seal
+  `kiloApiKey` and local-upstream API keys at rest with
+  AES-256-GCM envelope encryption (per-secret data key,
+  Go wire format); plaintext migrates on boot, blank
+  writes preserve, wrong/absent/malformed master keys
+  fail named in `doctor` without overwriting sealed
+  material. Security panel vault status/rotate endpoints
+  are live (counts only; rotation re-wraps data keys).
+  Settings/export/import share one secret denylist
+  (ciphertext and `mitmSudoEncrypted` strip too),
+  nested secret-shaped fields sanitize recursively,
+  pre-existing secret override headers strip on
+  read/export/persist, and unused webhook/tunnel/
+  tailscale secret writes refuse with a named 501.
+  A sealed slot that cannot open with the current or
+  previous master refuses any change by name (wrong-
+  master overwrite, planted sealed pair, deletion);
+  blank/identical writes preserve it byte-identical.
+  Note: bansos legacy backups are not rewritten and may
+  still hold pre-import plaintext (doctor counts them).
+  Envelope parity is recorded against real Go vault:
+  380/380 exact projection replay (385 generated,
+  5 duplicates deduped; two fuzz seeds),
+  Go-sealed material opens in Rust and Rust-sealed
+  material opens in Go (120/120); base64 errors now
+  name the input byte exactly as Go.
+  Device PASS 2026-12-24 at `b5850eb`: doctor
+  migration sealed 2 / plaintext 0, config mode 600;
+  mitm/secrets absent from settings, export, and
+  import with the sealed pair preserved; wrong-master
+  PUT refused with config byte-identical; absent-master
+  planted pair refused and not persisted; correct-master
+  PUT sealed; rotate rewrapped 1, failures []; previous-
+  only doctor wording exact; real install restored
+  health 200, vault disabled with no credential slots
+  (opt-in master key not set on the real install).
+
+- Activity reads now come from SQLite (`usageHistory`)
+  with the JSONL month files kept dual-written as
+  fallback/rollback: `ROUTER_ACTIVITY_DB=off`, a corrupt
+  database, or a failed database read serves JSONL
+  instead (counted and logged, never silently empty),
+  and a missed dual-write unions both stores until the
+  next start backfills. Diagnostic detail rows are
+  retained 30 days / newest 5,000 (Go bounds); the
+  usage ledger itself is kept until the operator prune
+  endpoints run, which bound both stores together.
+  `doctor` reports the read source, row counts vs
+  JSONL, reconciliation, and retention bounds.
+  Device PASS 2026-12-24 at `f070abe`: seeded total
+  2; locked-database prune `success: false` pruned 0
+  with JSONL intact and total still 2; chat made 3;
+  prune removed the 2 old rows (`success: true`),
+  total 1, doctor reconciled rows 1 / JSONL 1;
+  DB-ahead doctor wording exact after JSONL removal
+  and total still 1 from SQLite; rollback
+  (`ROUTER_ACTIVITY_DB=off`) total 0; corrupt
+  database doctor ERROR with JSONL fallback; real
+  install restored health 200, doctor rows 45 /
+  JSONL 45 reconciled.
+
+- Caps/meta and `/v1/models` now read the synced
+  models.dev snapshot: synced modalities only turn
+  vision/pdf/audio/video on, synced limits fill only
+  unset context/output (own/provider caps and operator
+  overrides win), combos fold narrowest-leaf, and
+  `/v1/models` entries carry `capabilities` with
+  `context_length`/`max_completion_tokens` mirrors.
+  Kilo keying gap preserved; no cache, defaults
+  unchanged. Device PASS 2026-12-24 at `d6bfff8`:
+  seeded cache doctor modalities 1 limits 1 schema
+  current; `/v1/models` 26 entries, capability fields
+  on all; big-pickle vision/audio on with context
+  200000 / output 32000 (own caps win over synced
+  999000/9999), caps and meta views agree; real
+  install 25 entries, capabilities on all 25, vision
+  on 9, context populated on all 25, hy4-flash-free
+  vision on context 1048576.
+
 ### Fixed
+
+- Activity prune/clear ordering: the SQLite delete now
+  runs first in one transaction and a locked database
+  aborts before JSONL is touched, reporting
+  `success: false` instead of silently succeeding while
+  pruned rows resurrect from the unpruned database.
+  Import-replace propagates the same failure, and
+  `doctor` now distinguishes DB-ahead-of-JSONL (backfill
+  will not remove DB rows) from JSONL-ahead.
+  Device-verified 2026-12-24 at `f070abe` (locked
+  prune above; no resurrection after unlock).
 
 - Guardrails follow-ups: `doctor` now reports the
   guardrails state (on/off, log-only clamp, policy and
@@ -28,11 +226,40 @@
   90d/10,000, scope note), provider policy
   `effectiveAction: log_only` + `scopeNote`, RTK
   true/false PUT → restart read exact, real restore
-  health 200. **RTK anomaly NOT closed:** fresh
-  isolated device read `rtkEnabled: true` /
-  `standard` with doctor `plugins: rtk/full` (want
-  false/all off) while sandbox fresh read false —
-  sandbox/device discrepancy open for Pax.
+  health 200. RTK anomaly then still open (fresh
+  isolated device `rtkEnabled: true`, doctor
+  `plugins: rtk/full` vs sandbox false); closed by
+  the default-off fix below, device PASS at
+  `4d741ce`.
+- RTK default off: fresh installs could show RTK
+  Active/`standard` — the TokenSaver component
+  defaulted on (now off, reads `=== true`), and a
+  fresh data dir under a HOME with a bansos config
+  imported the bansos plugin seed (rtk on/full)
+  verbatim via legacy import, turning RTK effectively
+  on. The exact-seed fix still missed the real device
+  shape (a `serena` plugin entry), so legacy import now
+  forces every known plugin toggle off in any
+  representation (nested/flat/case/level-only, incl.
+  under `settings`) in the persisted migrated file, and
+  drops unknown plugin entries entirely (`serena` is not
+  bundled in 9router/9router-go; drop logged). Already-
+  migrated installs heal the same way: unknown entries
+  dropped, known toggles forced off only while nested
+  plugins still match the bansos backup. Explicit
+  canonical state is preserved: no-marker config keeps
+  even unknown entries, post-migration enables stay on.
+  Verified locally doctor-first + serve per variant:
+  `rtkEnabled: false` + doctor `plugins: all off`.
+  Root cause: the unknown `serena` entry bailed the
+  exact-seed check and doctor persisted an RTK-on
+  migrated marker. Device PASS 2026-12-24 at
+  `4d741ce`: doctor fresh `plugins: all off`,
+  migrated config known 5 plugins with rtk
+  `enabled: false`, `serena` absent from config and
+  settings, fresh `rtkEnabled: false`, explicit
+  PUT true survived restart, real restore health
+  200.
 
 - Caveman level persistence: switching level (e.g.
   `wenyan-ultra` back to `full`) now persists across
@@ -85,11 +312,11 @@
   incl. `git-status`, rtk/test saved 92.7% (357 → 26
   tokens), chats 200 off/on/bypass/disabled, sample
   marker absent from log, real restore health 200.
-  Anomaly (open nit): fresh settings read
+  Anomaly then: fresh settings read
   `rtkEnabled: true` / `standard` while `doctor`
-  reported `plugins: all off` — settings view vs
-  effective state inconsistent; default-off view not
-  claimed PASS pending Pax investigation.
+  reported `plugins: all off`; root-caused to the
+  legacy bansos import (see Fixed) and closed,
+  device PASS 2026-12-24 at `4d741ce`.
 
 - Guardrails (log-only): inbound PII / prompt-injection /
   secrets detectors with policy CRUD and audit logs/stats

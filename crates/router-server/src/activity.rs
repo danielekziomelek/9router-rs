@@ -1,7 +1,9 @@
 //! Usage/activity store. Reads are Go-shaped
-//! (9router-go `internal/handlers` usage views over these events);
-//! the JSONL persistence below is the pre-A1 format kept as the
-//! authoritative store during the A1 dual-write stage.
+//! (9router-go `internal/handlers` usage views over these events).
+//! A1 read-switch: SQLite `usageHistory` is the primary read
+//! source; the JSONL month files remain the dual-write
+//! fallback/rollback store (`ROUTER_ACTIVITY_DB=off`, corrupt
+//! DB, or a failed DB read all serve JSONL, counted+logged).
 //!
 //! Persistence under `<data_dir>/activity`: append-only month
 //! files `events-YYYY-MM.jsonl` (one JSON event per line, mode
@@ -11,10 +13,17 @@
 //! `requestDetails`, DDL-compatible columns; `tokens`/`meta`/
 //! daily payloads are 9router-rs shapes and credential columns
 //! stay empty — no verbatim content or keys are stored). JSONL
-//! is untouched by migration and stays authoritative until the
-//! read-switch unit after a device-verified dual-write release;
-//! rollback is deleting/renaming the DB or
-//! `ROUTER_ACTIVITY_DB=off`. A legacy `<data_dir>/activity.json`
+//! is untouched by migration; rollback is deleting/renaming
+//! the DB or `ROUTER_ACTIVITY_DB=off` (JSONL then serves every
+//! read, and the next DB open backfills what it missed).
+//! Retention (Go `usage_retention.go` bounds): `requestDetails`
+//! diagnostic rows are pruned past 30 days / newest 5000 on
+//! open and at most every 6h on the record path — history
+//! reads reconstruct from `usageHistory`, so detail pruning
+//! loses no usage history. `usageHistory` + JSONL are the
+//! ledger: kept until the operator prune endpoints run, which
+//! bound both stores together (Go ledger opt-in parity).
+//! JSONL backups keep the 3 newest per month file. A legacy `<data_dir>/activity.json`
 //! is migrated on open and renamed `activity.json.migrated`.
 //! Day/month keys are local-time (JS `usageDaily` dateKey
 //! behaviour; Go daily is UTC — stated divergence); the local
@@ -29,6 +38,7 @@
 //! (same results, more memory on huge histories).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -49,10 +59,23 @@ const PAYLOAD_VERSION: i64 = 1;
 /// shared then.
 const DB_BUSY_TIMEOUT_MS: i64 = 100;
 const DB_INIT_BUSY_TIMEOUT_MS: i64 = 5000;
+/// Go `DefaultRequestDetailRetention` (30d) and
+/// `retentionMaxRows` (5000) for the diagnostic detail table.
+const DETAIL_RETENTION_MS: i64 = 30 * 86_400_000;
+const DETAIL_MAX_ROWS: i64 = 5000;
+/// Go retention loop interval (6h); the pass also runs on
+/// open instead of Go's 60s initial delay (stated divergence:
+/// no timer thread, record path checks the clock).
+const RETENTION_INTERVAL_MS: i64 = 6 * 3_600_000;
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde skip_serializing_if shape
 fn f64_is_zero(value: &f64) -> bool {
     *value == 0.0
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde skip_serializing_if shape
+fn i64_is_zero(value: &i64) -> bool {
+    *value == 0
 }
 
 /// One completed request (`activity.Event`). Optional numeric
@@ -98,6 +121,20 @@ pub struct Event {
     pub failover_from: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub client: String,
+    /// RTK tokens saved on this request (whole-body len/4
+    /// estimator, Go `applyTokenSavers`); 0/absent when RTK
+    /// was off, bypassed, or compressed nothing. RTK only:
+    /// caveman input compression is unmeasured in Go too.
+    #[serde(default, skip_serializing_if = "i64_is_zero")]
+    pub tokens_saved: i64,
+    /// Whole-body original-token estimate the savings were
+    /// measured against (Go `OriginalInputTokens`).
+    #[serde(default, skip_serializing_if = "i64_is_zero")]
+    pub rtk_original_tokens: i64,
+    /// Per-filter RTK counts (Go `rtkCategoryCounts`);
+    /// counts only, never sample/content.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rtk_category_counts: crate::rtk::CategoryCounts,
     /// Client API key id that authenticated the request
     /// (1a-ii); empty for local/no-key and pre-1a-ii events.
     /// Failed auth records no event at all, so this is never
@@ -135,6 +172,9 @@ pub struct Input {
     pub tool_calls: Option<i64>,
     pub failover_from: String,
     pub client: String,
+    pub tokens_saved: i64,
+    pub rtk_original_tokens: i64,
+    pub rtk_category_counts: crate::rtk::CategoryCounts,
     pub api_key_id: String,
     pub api_key_name: String,
     pub api_key_display: String,
@@ -183,6 +223,8 @@ pub struct UsageStats {
     pub total_input_tokens: i64,
     pub total_output_tokens: i64,
     pub total_cached_tokens: i64,
+    #[serde(skip_serializing_if = "i64_is_zero")]
+    pub total_tokens_saved: i64,
     pub total_cost: f64,
     pub failover_count: i64,
     pub avg_duration_ms: i64,
@@ -200,6 +242,8 @@ struct DayBucket {
     input_tokens: i64,
     output_tokens: i64,
     cached_tokens: i64,
+    #[serde(default, skip_serializing_if = "i64_is_zero")]
+    tokens_saved: i64,
     cost: f64,
     duration_ms: i64,
     per_model: BTreeMap<String, ModelActivity>,
@@ -516,6 +560,14 @@ pub struct ActivityStore {
     db: Option<rusqlite::Connection>,
     db_state: String,
     db_write_failures: usize,
+    /// DB reads that fell back to JSONL since open (corrupt
+    /// row/shape or query error); never silent.
+    read_fallbacks: std::cell::Cell<usize>,
+    /// A dual-write failed since open, so the DB may lag
+    /// JSONL: reads union both stores until the next open
+    /// backfills and reconciles.
+    db_lagging: std::cell::Cell<bool>,
+    last_retention_ms: i64,
 }
 
 /// A1 reconciliation snapshot for doctor / database stats.
@@ -534,6 +586,9 @@ pub struct DbReport {
     pub reconciled: bool,
     pub backups: usize,
     pub write_failures: usize,
+    /// `sqlite` | `jsonl` | `sqlite+jsonl (db lagging)`.
+    pub read_source: String,
+    pub read_fallbacks: usize,
     pub size_bytes: u64,
     pub reclaimable_bytes: u64,
 }
@@ -565,12 +620,15 @@ impl ActivityStore {
             db: None,
             db_state: "absent".to_string(),
             db_write_failures: 0,
+            read_fallbacks: std::cell::Cell::new(0),
+            db_lagging: std::cell::Cell::new(false),
+            last_retention_ms: 0,
         };
         let _ = std::fs::create_dir_all(&store.dir);
         store.load_rollups();
         store.migrate_legacy_file();
-        store.load_recent();
         store.init_db();
+        store.load_recent();
         store
     }
 
@@ -628,8 +686,12 @@ impl ActivityStore {
         let Ok(raw) = serde_json::from_slice::<Legacy>(&data) else {
             return; // a corrupt old file is left for a manual look
         };
-        if let Some(events) = raw.events {
-            self.import_events(events, false);
+        if let Some(events) = raw.events
+            && self.import_events(events, false).is_err()
+        {
+            // Import aborted (e.g. JSONL append failure): keep
+            // the legacy file in place for the next open.
+            return;
         }
         let _ = std::fs::rename(&legacy, self.dir.join("activity.json.migrated"));
     }
@@ -676,8 +738,14 @@ impl ActivityStore {
     }
 
     fn add_to_rollup(&mut self, event: &Event) {
-        let day = day_key_of(&self.tz, event.timestamp);
-        let bucket = self.days.entry(day).or_default();
+        Self::rollup_add(&mut self.days, &self.tz, event);
+        self.dirty_months
+            .insert(month_key_of(&self.tz, event.timestamp));
+    }
+
+    fn rollup_add(days: &mut BTreeMap<String, DayBucket>, tz: &Tz, event: &Event) {
+        let day = day_key_of(tz, event.timestamp);
+        let bucket = days.entry(day).or_default();
         bucket.requests = bucket.requests.wrapping_add(1);
         if event.status == "ok" {
             bucket.ok = bucket.ok.wrapping_add(1);
@@ -691,6 +759,7 @@ impl ActivityStore {
         bucket.input_tokens = bucket.input_tokens.wrapping_add(event.input_tokens);
         bucket.output_tokens = bucket.output_tokens.wrapping_add(event.output_tokens);
         bucket.cached_tokens = bucket.cached_tokens.wrapping_add(cached);
+        bucket.tokens_saved = bucket.tokens_saved.wrapping_add(event.tokens_saved);
         bucket.cost += event.cost;
         bucket.duration_ms = bucket.duration_ms.wrapping_add(event.duration_ms);
 
@@ -713,9 +782,6 @@ impl ActivityStore {
             upstream.ok = upstream.ok.wrapping_add(1);
         }
         upstream.cost += event.cost;
-
-        self.dirty_months
-            .insert(month_key_of(&self.tz, event.timestamp));
     }
 
     fn save_rollups(&mut self) {
@@ -767,6 +833,9 @@ impl ActivityStore {
             tool_calls: input.tool_calls,
             failover_from: input.failover_from,
             client: input.client,
+            tokens_saved: input.tokens_saved,
+            rtk_original_tokens: input.rtk_original_tokens,
+            rtk_category_counts: input.rtk_category_counts,
             api_key_id: input.api_key_id,
             api_key_name: input.api_key_name,
             api_key_display: input.api_key_display,
@@ -781,6 +850,9 @@ impl ActivityStore {
         self.append_event(&event);
         self.db_insert(&event);
         self.save_rollups();
+        if now_ms.saturating_sub(self.last_retention_ms) >= RETENTION_INTERVAL_MS {
+            self.retention_pass(now_ms);
+        }
     }
 
     /// Up to `limit` events newest-first with timestamp >= start
@@ -839,6 +911,18 @@ impl ActivityStore {
             return Vec::new();
         }
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        if self.db.is_some() {
+            // SQLite-primary: newest-first window over the
+            // primary read (unioned with JSONL while lagging).
+            let mut out: Vec<Event> = self
+                .get_all_events()
+                .into_iter()
+                .filter(|event| event.timestamp >= start)
+                .collect();
+            out.reverse();
+            out.truncate(limit);
+            return out;
+        }
         let mut local = Vec::new();
         for event in self.recent.iter().rev() {
             if local.len() >= limit {
@@ -862,9 +946,42 @@ impl ActivityStore {
     /// backup endpoint itself is not ported yet).
     #[must_use]
     pub fn get_all_events(&self) -> Vec<Event> {
+        if let Some(conn) = &self.db {
+            match read_db_events(conn) {
+                Ok(mut events) => {
+                    if self.db_lagging.get() {
+                        // A dual-write failed since open: union
+                        // JSONL so the missed event still reads;
+                        // next open backfills it into SQLite.
+                        let (jsonl, corrupt) = self.scan_events();
+                        self.corrupt_lines.set(corrupt);
+                        let seen: BTreeSet<i64> = events.iter().map(|e| e.id).collect();
+                        events.extend(jsonl.into_iter().filter(|e| !seen.contains(&e.id)));
+                        events.sort_by_key(|event| event.id);
+                    }
+                    return events;
+                }
+                Err(error) => {
+                    self.read_fallbacks.set(self.read_fallbacks.get() + 1);
+                    tracing::warn!(%error, fallbacks = self.read_fallbacks.get(), "activity db read failed; JSONL fallback");
+                }
+            }
+        }
         let (all, corrupt) = self.scan_events();
         self.corrupt_lines.set(corrupt);
         all
+    }
+
+    /// Which store serves reads right now (doctor/report).
+    #[must_use]
+    pub fn read_source(&self) -> &'static str {
+        if self.db.is_none() {
+            "jsonl"
+        } else if self.db_lagging.get() {
+            "sqlite+jsonl (db lagging)"
+        } else {
+            "sqlite"
+        }
     }
 
     /// Full JSONL scan: valid events oldest-first plus the
@@ -930,21 +1047,38 @@ impl ActivityStore {
     /// Wipe all activity (memory and disk) and reset the id
     /// sequence. In-flight requests are kept, as in the original.
     ///
+    /// Order (A1 blocker fix): the SQLite delete runs FIRST in
+    /// one transaction (`usageHistory` + `requestDetails` +
+    /// `usageDaily`); on failure (e.g. locked DB) this aborts
+    /// before touching memory or JSONL, so counts/JSONL stay
+    /// intact and a retry after unlock succeeds. Only after
+    /// the DB commit are JSONL/rollups removed; a removal
+    /// failure then reports `Err` honestly (JSONL ahead, next
+    /// open backfills — never a silent success).
+    ///
     /// # Errors
-    /// The remove error, when the activity directory cannot go.
+    /// The DB delete error, or the JSONL remove error.
     pub fn clear(&mut self) -> std::io::Result<()> {
+        if let Some(conn) = &mut self.db {
+            let deleted = (|| -> rusqlite::Result<()> {
+                let tx = conn.transaction()?;
+                tx.execute("DELETE FROM usageHistory", [])?;
+                tx.execute("DELETE FROM requestDetails", [])?;
+                tx.execute("DELETE FROM usageDaily", [])?;
+                tx.commit()
+            })();
+            if let Err(error) = deleted {
+                self.db_write_failures += 1;
+                tracing::warn!(%error, "activity db clear failed; JSONL untouched");
+                return Err(std::io::Error::other(format!(
+                    "activity db clear failed: {error}"
+                )));
+            }
+        }
         self.recent.clear();
         self.days.clear();
         self.dirty_months.clear();
         self.next_id = 1;
-        if let Some(conn) = &self.db
-            && let Err(error) = conn.execute_batch(
-                "DELETE FROM usageHistory; DELETE FROM requestDetails; DELETE FROM usageDaily",
-            )
-        {
-            self.db_write_failures += 1;
-            tracing::warn!(%error, "activity db clear failed");
-        }
         // Remove JSONL/rollups only; the DB file stays (emptied
         // above) so dual-write continues without a re-backfill.
         let mut result = Ok(());
@@ -970,22 +1104,36 @@ impl ActivityStore {
 
     /// Merge backup events, deduping by id; `replace` wipes
     /// first. Returns how many were accepted.
-    pub fn import_events(&mut self, incoming: Vec<Event>, replace: bool) -> i64 {
+    ///
+    /// Order/atomicity (A1 audit): `replace` goes through
+    /// [`Self::clear`], so a locked DB aborts the import
+    /// before any JSONL/memory change (counts unchanged,
+    /// retry after unlock succeeds). Accepted events append
+    /// to JSONL first (append failure aborts before DB/memory
+    /// apply; partial appends dedupe by id on retry), then
+    /// rollups/recent apply and each event mirrors to SQLite
+    /// (a mirror failure marks the DB lagging and backfills
+    /// on next open — JSONL is the record, never lost).
+    ///
+    /// # Errors
+    /// The clear error on `replace`, or a JSONL append error.
+    pub fn import_events(&mut self, incoming: Vec<Event>, replace: bool) -> Result<i64, String> {
         let valid: Vec<Event> = incoming
             .into_iter()
             .filter(|event| event.status == "ok" || event.status == "error")
             .collect();
         if replace {
-            let _ = self.clear();
+            self.clear().map_err(|error| error.to_string())?;
         }
         let mut seen: BTreeSet<i64> = self.get_all_events().into_iter().map(|e| e.id).collect();
+        let mut next_id = self.next_id;
         let mut by_month: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut accepted: Vec<Event> = Vec::new();
         for event in valid {
             let mut id = event.id;
             if id == 0 {
-                id = self.next_id;
-                self.next_id += 1;
+                id = next_id;
+                next_id += 1;
             }
             if seen.contains(&id) {
                 continue;
@@ -1000,18 +1148,15 @@ impl ActivityStore {
             if let Some(line) = go_marshal(&materialized) {
                 by_month.entry(month).or_default().push(line);
             }
-            self.add_to_rollup(&materialized);
-            if materialized.id >= self.next_id {
-                self.next_id = materialized.id + 1;
+            if materialized.id >= next_id {
+                next_id = materialized.id + 1;
             }
             accepted.push(materialized);
         }
-        for (month, lines) in by_month {
-            // Keep the in-memory view working when the disk write
-            // fails.
-            if std::fs::create_dir_all(&self.activity_dir).is_err() {
-                continue;
-            }
+        // JSONL append before any memory/DB apply.
+        for (month, lines) in &by_month {
+            std::fs::create_dir_all(&self.activity_dir)
+                .map_err(|error| format!("activity import mkdir failed: {error}"))?;
             let mut options = std::fs::OpenOptions::new();
             options.create(true).append(true);
             #[cfg(unix)]
@@ -1019,12 +1164,17 @@ impl ActivityStore {
                 use std::os::unix::fs::OpenOptionsExt as _;
                 options.mode(0o600);
             }
-            if let Ok(mut handle) = options.open(self.events_file(&month)) {
-                use std::io::Write as _;
-                for line in lines {
-                    let _ = writeln!(handle, "{line}");
-                }
+            let mut handle = options
+                .open(self.events_file(month))
+                .map_err(|error| format!("activity import append failed: {error}"))?;
+            for line in lines {
+                writeln!(handle, "{line}")
+                    .map_err(|error| format!("activity import append failed: {error}"))?;
             }
+        }
+        self.next_id = next_id;
+        for event in &accepted {
+            self.add_to_rollup(event);
         }
         for event in &accepted {
             self.db_insert(event);
@@ -1038,7 +1188,7 @@ impl ActivityStore {
             }
             self.save_rollups();
         }
-        count
+        Ok(count)
     }
 
     /// `(count, oldest_ms, newest_ms)` over every persisted
@@ -1053,12 +1203,114 @@ impl ActivityStore {
         )
     }
 
+    /// Stage kept month files as `<file>.prune-tmp` beside
+    /// their targets (non-destructive; renamed over only
+    /// after the DB prune commits).
+    fn stage_prune_files(
+        &self,
+        by_month: &BTreeMap<String, Vec<String>>,
+    ) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+        std::fs::create_dir_all(&self.activity_dir)
+            .map_err(|error| format!("activity prune staging failed: {error}"))?;
+        let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for (month, lines) in by_month {
+            let target = self.events_file(month);
+            let tmp = PathBuf::from(format!("{}.prune-tmp", target.display()));
+            let mut options = std::fs::OpenOptions::new();
+            options.create(true).write(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.mode(0o600);
+            }
+            let write = (|| -> Result<(), String> {
+                let mut handle = options
+                    .open(&tmp)
+                    .map_err(|error| format!("activity prune staging failed: {error}"))?;
+                for line in lines {
+                    writeln!(handle, "{line}")
+                        .map_err(|error| format!("activity prune staging failed: {error}"))?;
+                }
+                Ok(())
+            })();
+            if let Err(error) = write {
+                let _ = std::fs::remove_file(&tmp);
+                for (done, _) in &staged {
+                    let _ = std::fs::remove_file(done);
+                }
+                return Err(error);
+            }
+            staged.push((tmp, target));
+        }
+        Ok(staged)
+    }
+
+    /// SQLite prune delete in ONE transaction:
+    /// `usageHistory` + `requestDetails` before the cutoff,
+    /// `usageDaily` rebuilt from the kept set (a plain
+    /// dateKey < cutoff-day delete left the cutoff day's row
+    /// behind when no event that day was kept).
+    fn db_prune_tx(
+        &mut self,
+        cutoff_ms: i64,
+        kept_days: &BTreeMap<String, DayBucket>,
+    ) -> Result<(), String> {
+        let Some(conn) = &mut self.db else {
+            return Ok(());
+        };
+        let cutoff_text = rfc3339_ms(cutoff_ms);
+        let deleted = (|| -> rusqlite::Result<()> {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "DELETE FROM usageHistory WHERE timestamp < ?1",
+                rusqlite::params![cutoff_text],
+            )?;
+            tx.execute(
+                "DELETE FROM requestDetails WHERE timestamp < ?1",
+                rusqlite::params![cutoff_text],
+            )?;
+            tx.execute("DELETE FROM usageDaily", [])?;
+            for (day, bucket) in kept_days {
+                let data = daily_payload(bucket);
+                tx.execute(
+                    "INSERT INTO usageDaily(dateKey,data) VALUES(?1,?2) \
+                     ON CONFLICT(dateKey) DO UPDATE SET data=excluded.data",
+                    rusqlite::params![day, data],
+                )?;
+            }
+            tx.commit()
+        })();
+        if let Err(error) = deleted {
+            self.db_write_failures += 1;
+            tracing::warn!(%error, "activity db prune failed; JSONL untouched");
+            return Err(format!("activity db prune failed: {error}"));
+        }
+        Ok(())
+    }
+
     /// Prune events older than `cutoff_ms` (database
-    /// prune/prune-usage): rewrites the month files, rebuilds
+    /// prune/prune-usage): bounds BOTH stores, rebuilds
     /// rollups and the recent ring. `dry_run` only counts.
     /// Returns `(pruned, carried_tokens)` where carried is
     /// the pruned input+output token total.
-    pub fn prune_before(&mut self, cutoff_ms: i64, dry_run: bool) -> (usize, i64) {
+    ///
+    /// Order/atomicity (A1 blocker fix): kept month files are
+    /// staged to temp files first (non-destructive), then the
+    /// SQLite delete runs in ONE transaction
+    /// (`usageHistory` + `requestDetails` + `usageDaily`,
+    /// kept daily rows re-upserted in the same tx). A DB
+    /// failure (e.g. locked) aborts before any JSONL/memory
+    /// change — JSONL intact, counts unchanged, caller
+    /// reports `success: false`, retry after unlock succeeds.
+    /// Only after the DB commit are staged files renamed over
+    /// the month files and obsolete files removed; a failure
+    /// there also reports `Err` (JSONL ahead, next open
+    /// backfills) rather than the old silent success that let
+    /// pruned rows resurrect from a DB that was never pruned.
+    ///
+    /// # Errors
+    /// Staging, DB delete, or JSONL rename/remove failure.
+    pub fn prune_before(&mut self, cutoff_ms: i64, dry_run: bool) -> Result<(usize, i64), String> {
         let events = self.get_all_events();
         let (kept, pruned): (Vec<Event>, Vec<Event>) = events
             .into_iter()
@@ -1068,20 +1320,14 @@ impl ActivityStore {
             .map(|event| event.input_tokens.saturating_add(event.output_tokens))
             .sum();
         if dry_run || pruned.is_empty() {
-            return (pruned.len(), carried);
+            return Ok((pruned.len(), carried));
         }
-        // Rewrite month files from the kept set.
-        for file in self.list_files("events-", ".jsonl") {
-            let _ = std::fs::remove_file(file);
-        }
-        for file in self.list_files("usage-", ".json") {
-            let _ = std::fs::remove_file(file);
-        }
-        self.days.clear();
-        self.dirty_months.clear();
+        // Kept rollups + month lines, computed without
+        // mutating memory (a DB abort leaves counts unchanged).
+        let mut kept_days: BTreeMap<String, DayBucket> = BTreeMap::new();
         let mut by_month: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for event in &kept {
-            self.add_to_rollup(event);
+            Self::rollup_add(&mut kept_days, &self.tz, event);
             if let Some(line) = go_marshal(event) {
                 by_month
                     .entry(month_key_of(&self.tz, event.timestamp))
@@ -1089,63 +1335,50 @@ impl ActivityStore {
                     .push(line);
             }
         }
-        for (month, lines) in by_month {
-            if std::fs::create_dir_all(&self.activity_dir).is_err() {
-                continue;
+        // Stage kept month files beside their targets, then
+        // the SQLite delete FIRST in one transaction; either
+        // failure leaves JSONL/memory untouched.
+        let staged = self.stage_prune_files(&by_month)?;
+        if let Err(error) = self.db_prune_tx(cutoff_ms, &kept_days) {
+            for (tmp, _) in &staged {
+                let _ = std::fs::remove_file(tmp);
             }
-            let mut options = std::fs::OpenOptions::new();
-            options.create(true).write(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt as _;
-                options.mode(0o600);
-            }
-            if let Ok(mut handle) = options.open(self.events_file(&month)) {
-                use std::io::Write as _;
-                for line in lines {
-                    let _ = writeln!(handle, "{line}");
-                }
+            return Err(error);
+        }
+        // DB committed: swap staged files in, drop obsolete
+        // month/rollup files, then apply memory state.
+        let mut result: Result<(), String> = Ok(());
+        let kept_targets: BTreeSet<PathBuf> =
+            staged.iter().map(|(_, target)| target.clone()).collect();
+        for (tmp, target) in &staged {
+            if let Err(error) = std::fs::rename(tmp, target) {
+                result = Err(format!("activity prune JSONL swap failed: {error}"));
             }
         }
+        for file in self.list_files("events-", ".jsonl") {
+            if !kept_targets.contains(&file)
+                && let Err(error) = std::fs::remove_file(&file)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                result = Err(format!("activity prune JSONL remove failed: {error}"));
+            }
+        }
+        for file in self.list_files("usage-", ".json") {
+            if let Err(error) = std::fs::remove_file(&file)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                result = Err(format!("activity prune rollup remove failed: {error}"));
+            }
+        }
+        self.days = kept_days;
+        self.dirty_months = by_month.keys().cloned().collect();
         self.recent = kept;
         if self.recent.len() > RECENT_CAP {
             self.recent = self.recent.split_off(self.recent.len() - RECENT_CAP);
         }
-        if let Some(conn) = &self.db {
-            let cutoff_text = rfc3339_ms(cutoff_ms);
-            let day = day_key_of(&self.tz, cutoff_ms);
-            let deleted = conn
-                .execute(
-                    "DELETE FROM usageHistory WHERE timestamp < ?1",
-                    rusqlite::params![cutoff_text],
-                )
-                .and_then(|_| {
-                    conn.execute(
-                        "DELETE FROM requestDetails WHERE timestamp < ?1",
-                        rusqlite::params![cutoff_text],
-                    )
-                })
-                .and_then(|_| {
-                    conn.execute(
-                        "DELETE FROM usageDaily WHERE dateKey < ?1",
-                        rusqlite::params![day],
-                    )
-                });
-            if let Err(error) = deleted {
-                self.db_write_failures += 1;
-                tracing::warn!(%error, "activity db prune failed");
-            }
-            // Daily rows for kept days are rebuilt from rollups.
-            for (day, bucket) in &self.days {
-                let data = daily_payload(bucket);
-                let _ = conn.execute(
-                    "INSERT INTO usageDaily(dateKey,data) VALUES(?1,?2)                      ON CONFLICT(dateKey) DO UPDATE SET data=excluded.data",
-                    rusqlite::params![day, data],
-                );
-            }
-        }
         self.save_rollups();
-        (pruned.len(), carried)
+        result?;
+        Ok((pruned.len(), carried))
     }
 
     // ---------- A1 rusqlite dual-write store ----------
@@ -1181,6 +1414,20 @@ impl ActivityStore {
         }
         match open_activity_db(&file) {
             Ok(mut conn) => {
+                // Corrupt DB fails safe to JSONL before any
+                // write touches it.
+                let integrity: rusqlite::Result<String> =
+                    conn.query_row("PRAGMA quick_check", [], |row| row.get(0));
+                if !matches!(&integrity, Ok(text) if text == "ok") {
+                    let detail = match integrity {
+                        Ok(text) => text,
+                        Err(error) => error.to_string(),
+                    };
+                    tracing::warn!(%detail, file = %file.display(), "activity db corrupt; JSONL fallback");
+                    self.db_state = format!("error: corrupt db ({detail}); JSONL fallback");
+                    chmod_db_files(&file);
+                    return;
+                }
                 let (events, corrupt) = self.scan_events();
                 self.corrupt_lines.set(corrupt);
                 match backfill_db(&mut conn, &events, &self.days) {
@@ -1193,23 +1440,43 @@ impl ActivityStore {
                         {
                             Ok(()) => {
                                 self.db = Some(conn);
-                                self.db_state = "dual-write".to_string();
+                                self.db_state =
+                                    "sqlite-primary (dual-write, JSONL fallback)".to_string();
+                                // Rollups rebuild from the primary
+                                // store so a lost/corrupt JSON
+                                // rollup cannot skew stats; day
+                                // keys stay local (no rebucket).
+                                if let Some(conn) = &self.db
+                                    && let Ok(events) = read_db_events(conn)
+                                {
+                                    self.days.clear();
+                                    self.dirty_months.clear();
+                                    for event in &events {
+                                        self.add_to_rollup(event);
+                                    }
+                                    self.dirty_months.clear();
+                                }
+                                let now = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));
+                                self.retention_pass(now);
                             }
                             Err(error) => {
-                                tracing::warn!(%error, "activity db busy_timeout failed; JSONL authoritative");
-                                self.db_state = format!("error: busy_timeout failed: {error}");
+                                tracing::warn!(%error, "activity db busy_timeout failed; JSONL fallback");
+                                self.db_state =
+                                    format!("error: busy_timeout failed: {error}; JSONL fallback");
                             }
                         }
                     }
                     Err(error) => {
-                        tracing::warn!(%error, "activity db backfill failed; JSONL authoritative");
-                        self.db_state = format!("error: backfill failed: {error}");
+                        tracing::warn!(%error, "activity db backfill failed; JSONL fallback");
+                        self.db_state = format!("error: backfill failed: {error}; JSONL fallback");
                     }
                 }
             }
             Err(error) => {
-                tracing::warn!(%error, file = %file.display(), "activity db open failed; JSONL authoritative");
-                self.db_state = format!("error: {error}");
+                tracing::warn!(%error, file = %file.display(), "activity db open failed; JSONL fallback");
+                self.db_state = format!("error: {error}; JSONL fallback");
             }
         }
         chmod_db_files(&file);
@@ -1291,7 +1558,62 @@ impl ActivityStore {
         })();
         if let Err(error) = result {
             self.db_write_failures += 1;
+            self.db_lagging.set(true);
             tracing::warn!(%error, failures = self.db_write_failures, "activity db insert failed");
+        }
+    }
+
+    /// Go detail-retention pass: drop `requestDetails` rows
+    /// older than 30d, then oldest beyond newest 5000, in
+    /// bounded chunks. Fail-open (counted+logged); history
+    /// reads come from `usageHistory`, so nothing bills or
+    /// reads from the pruned rows.
+    fn retention_pass(&mut self, now_ms: i64) {
+        self.last_retention_ms = now_ms;
+        let Some(conn) = &self.db else { return };
+        let cutoff = rfc3339_ms(now_ms.saturating_sub(DETAIL_RETENTION_MS));
+        let result = (|| -> rusqlite::Result<usize> {
+            let mut removed = 0_usize;
+            loop {
+                let n = conn.execute(
+                    "DELETE FROM requestDetails WHERE id IN \
+                     (SELECT id FROM requestDetails WHERE timestamp < ?1 LIMIT 5000)",
+                    rusqlite::params![cutoff],
+                )?;
+                removed += n;
+                if n < 5000 {
+                    break;
+                }
+            }
+            loop {
+                let total: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM requestDetails", [], |r| r.get(0))?;
+                let overflow = total - DETAIL_MAX_ROWS;
+                if overflow <= 0 {
+                    break;
+                }
+                let n = conn.execute(
+                    "DELETE FROM requestDetails WHERE id IN \
+                     (SELECT id FROM requestDetails ORDER BY timestamp ASC, \
+                      CAST(id AS INTEGER) ASC LIMIT ?1)",
+                    rusqlite::params![overflow.min(5000)],
+                )?;
+                removed += n;
+                if n == 0 {
+                    break;
+                }
+            }
+            Ok(removed)
+        })();
+        match result {
+            Ok(0) => {}
+            Ok(removed) => {
+                tracing::info!(removed, "activity detail retention pruned");
+            }
+            Err(error) => {
+                self.db_write_failures += 1;
+                tracing::warn!(%error, "activity detail retention failed (fail-open)");
+            }
         }
     }
 
@@ -1310,6 +1632,8 @@ impl ActivityStore {
             corrupt_lines: corrupt,
             backups: self.backup_count(),
             write_failures: self.db_write_failures,
+            read_source: self.read_source().to_string(),
+            read_fallbacks: self.read_fallbacks.get(),
             size_bytes: std::fs::metadata(self.db_file()).map_or(0, |m| m.len()),
             ..DbReport::default()
         };
@@ -1352,16 +1676,19 @@ impl ActivityStore {
     }
 
     /// Real `VACUUM` (Go `database_maintenance.go` parity);
-    /// returns `(size_bytes, reclaimable_bytes)` after.
-    pub fn vacuum_db(&mut self) -> (u64, u64) {
+    /// returns `(size_bytes, reclaimable_bytes, ok)` after —
+    /// a locked DB reports `ok: false`, never silent success.
+    pub fn vacuum_db(&mut self) -> (u64, u64, bool) {
+        let mut ok = true;
         if let Some(conn) = &self.db
             && let Err(error) = conn.execute_batch("VACUUM")
         {
+            ok = false;
             self.db_write_failures += 1;
             tracing::warn!(%error, "activity db vacuum failed");
         }
         let report = self.db_report();
-        (report.size_bytes, report.reclaimable_bytes)
+        (report.size_bytes, report.reclaimable_bytes, ok)
     }
 
     /// Rollup totals for `window` (`getUsage`).
@@ -1391,6 +1718,7 @@ impl ActivityStore {
                 stats.total_output_tokens.wrapping_add(bucket.output_tokens);
             stats.total_cached_tokens =
                 stats.total_cached_tokens.wrapping_add(bucket.cached_tokens);
+            stats.total_tokens_saved = stats.total_tokens_saved.wrapping_add(bucket.tokens_saved);
             stats.total_cost += bucket.cost;
             stats.failover_count = stats.failover_count.wrapping_add(bucket.failover);
             duration_ms = duration_ms.wrapping_add(bucket.duration_ms);
@@ -1514,6 +1842,8 @@ fn insert_event_db(conn: &rusqlite::Connection, event: &Event) -> rusqlite::Resu
         "cacheCreationTokens": event.cache_creation_tokens,
         "cacheCreation1hTokens": event.cache_creation_1h_tokens,
         "reasoningTokens": event.reasoning_tokens,
+        "tokensSaved": event.tokens_saved,
+        "rtkOriginalTokens": event.rtk_original_tokens,
     })
     .to_string();
     let meta = serde_json::json!({
@@ -1528,6 +1858,7 @@ fn insert_event_db(conn: &rusqlite::Connection, event: &Event) -> rusqlite::Resu
         "client": event.client,
         "apiKeyId": event.api_key_id,
         "apiKeyName": event.api_key_name,
+        "rtkCategoryCounts": event.rtk_category_counts,
     })
     .to_string();
     let stamp = rfc3339_ms(event.timestamp);
@@ -1591,19 +1922,211 @@ fn backfill_db(
     tx.commit()
 }
 
+/// Parse our RFC3339-millis stamp back to epoch ms.
+fn parse_rfc3339_ms(text: &str) -> Option<i64> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 20 {
+        return None;
+    }
+    let num = |from: usize, len: usize| text.get(from..from + len)?.parse::<i64>().ok();
+    let year = num(0, 4)?;
+    let month = u32::try_from(num(5, 2)?).ok()?;
+    let day = u32::try_from(num(8, 2)?).ok()?;
+    let mut ms = days_from_civil(year, month, day) * 86_400_000
+        + num(11, 2)? * 3_600_000
+        + num(14, 2)? * 60_000
+        + num(17, 2)? * 1000;
+    if bytes.get(19) == Some(&b'.') {
+        let frac: String = text[20..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        if !frac.is_empty() {
+            let scale = 10_i64.pow(u32::try_from(3usize.saturating_sub(frac.len())).unwrap_or(0));
+            ms += frac.parse::<i64>().ok()? * scale;
+        }
+    }
+    Some(ms)
+}
+
+/// Primary read: reconstruct every event from `usageHistory`
+/// (columns + `tokens`/`meta` payloads carry the full event;
+/// detail rows are diagnostics only and retention-pruned).
+/// Any unparseable row errors the whole read so the caller
+/// falls back to JSONL — never a silent partial history.
+#[allow(clippy::too_many_lines)] // full event reconstruct
+fn read_db_events(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<Event>> {
+    let mut stmt = conn.prepare(
+        "SELECT id,timestamp,provider,model,endpoint,promptTokens,\
+         completionTokens,cost,status,tokens,meta,clientKey \
+         FROM usageHistory ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, Option<String>>(4)?,
+            row.get::<_, i64>(5)?,
+            row.get::<_, i64>(6)?,
+            row.get::<_, f64>(7)?,
+            row.get::<_, Option<String>>(8)?,
+            row.get::<_, Option<String>>(9)?,
+            row.get::<_, Option<String>>(10)?,
+            row.get::<_, Option<String>>(11)?,
+        ))
+    })?;
+    let mut events = Vec::new();
+    for row in rows {
+        let (
+            id,
+            stamp,
+            provider,
+            model,
+            endpoint,
+            input,
+            output,
+            cost,
+            status,
+            tokens,
+            meta,
+            client_key,
+        ) = row?;
+        let invalid = || {
+            rusqlite::Error::InvalidColumnType(
+                0,
+                "usageHistory row".to_string(),
+                rusqlite::types::Type::Text,
+            )
+        };
+        let timestamp = parse_rfc3339_ms(&stamp).ok_or_else(invalid)?;
+        let tokens: Value = tokens
+            .as_deref()
+            .map_or(Ok(Value::Null), serde_json::from_str)
+            .map_err(|_| invalid())?;
+        let meta: Value = meta
+            .as_deref()
+            .map_or(Ok(Value::Null), serde_json::from_str)
+            .map_err(|_| invalid())?;
+        let opt = |value: &Value, key: &str| value.get(key).and_then(Value::as_i64);
+        let text = |value: &Value, key: &str| {
+            value
+                .get(key)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        let status = status.unwrap_or_default();
+        if status != "ok" && status != "error" {
+            return Err(invalid());
+        }
+        events.push(Event {
+            id,
+            timestamp,
+            kind: {
+                let kind = text(&meta, "kind");
+                if kind.is_empty() {
+                    endpoint.unwrap_or_default()
+                } else {
+                    kind
+                }
+            },
+            model: model.unwrap_or_default(),
+            requested_model: text(&meta, "requestedModel"),
+            upstream: provider.unwrap_or_default(),
+            input_tokens: input,
+            output_tokens: output,
+            cached_tokens: opt(&tokens, "cachedTokens"),
+            cache_creation_tokens: opt(&tokens, "cacheCreationTokens"),
+            cache_creation_1h_tokens: opt(&tokens, "cacheCreation1hTokens"),
+            reasoning_tokens: opt(&tokens, "reasoningTokens"),
+            cost,
+            duration_ms: opt(&meta, "durationMs").unwrap_or(0),
+            status,
+            status_code: opt(&meta, "statusCode"),
+            finish_reason: text(&meta, "finishReason"),
+            tool_calls: opt(&meta, "toolCalls"),
+            failover_from: text(&meta, "failoverFrom"),
+            client: text(&meta, "client"),
+            tokens_saved: opt(&tokens, "tokensSaved").unwrap_or(0),
+            rtk_original_tokens: opt(&tokens, "rtkOriginalTokens").unwrap_or(0),
+            rtk_category_counts: meta
+                .get("rtkCategoryCounts")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default(),
+            api_key_id: text(&meta, "apiKeyId"),
+            api_key_name: text(&meta, "apiKeyName"),
+            api_key_display: client_key.unwrap_or_default(),
+        });
+    }
+    Ok(events)
+}
+
 /// Doctor line for the A1 store: read-only, no migration side
 /// effect. Absent/corrupt/disabled states are explicit, never
 /// a silent empty store.
+/// Counts-only RTK savings suffix for doctor, from the JSONL
+/// scan (the fallback source in every doctor state; when
+/// reconciled it equals the DB). Empty when nothing saved,
+/// so default doctor output is byte-identical.
+fn rtk_doctor_suffix(data_dir: &Path) -> String {
+    let probe = ActivityStore {
+        dir: data_dir.to_path_buf(),
+        activity_dir: data_dir.join("activity"),
+        recent: Vec::new(),
+        days: BTreeMap::new(),
+        dirty_months: BTreeSet::new(),
+        in_flight: HashMap::new(),
+        in_flight_seq: Vec::new(),
+        next_id: 1,
+        next_flight_id: 1,
+        tz: Tz::local(),
+        corrupt_lines: std::cell::Cell::new(0),
+        db: None,
+        db_state: String::new(),
+        db_write_failures: 0,
+        read_fallbacks: std::cell::Cell::new(0),
+        db_lagging: std::cell::Cell::new(false),
+        last_retention_ms: 0,
+    };
+    let (events, _) = probe.scan_events();
+    let saved: i64 = events.iter().map(|e| e.tokens_saved).sum();
+    if saved <= 0 {
+        return String::new();
+    }
+    let mut per_filter: BTreeMap<&str, i64> = BTreeMap::new();
+    for event in &events {
+        for (filter, count) in &event.rtk_category_counts {
+            *per_filter.entry(filter.as_str()).or_default() += count.tokens_saved;
+        }
+    }
+    let breakdown: Vec<String> = per_filter
+        .iter()
+        .map(|(filter, tokens)| format!("{filter}:{tokens}"))
+        .collect();
+    format!("; rtk tokensSaved {saved} [{}]", breakdown.join(", "))
+}
+
 #[must_use]
 pub fn doctor_line(data_dir: &Path) -> String {
+    format!(
+        "{}{}",
+        doctor_line_inner(data_dir),
+        rtk_doctor_suffix(data_dir)
+    )
+}
+
+fn doctor_line_inner(data_dir: &Path) -> String {
     if std::env::var_os("ROUTER_ACTIVITY_DB").is_some_and(|v| v == "off") {
-        return "activity db: disabled (ROUTER_ACTIVITY_DB=off), JSONL authoritative".to_string();
+        return "activity db: disabled (ROUTER_ACTIVITY_DB=off), reads JSONL (rollback)"
+            .to_string();
     }
     let activity_dir = data_dir.join("activity");
     let file = activity_dir.join("activity.sqlite3");
     if !file.exists() {
         return format!(
-            "activity db: absent at {} (created on first serve, JSONL authoritative)",
+            "activity db: absent at {} (created+backfilled on first serve, reads JSONL until then)",
             file.display()
         );
     }
@@ -1613,7 +2136,7 @@ pub fn doctor_line(data_dir: &Path) -> String {
         Ok(conn) => conn,
         Err(error) => {
             return format!(
-                "activity db: ERROR opening {}: {error} (JSONL authoritative)",
+                "activity db: ERROR opening {}: {error} (reads JSONL fallback)",
                 file.display()
             );
         }
@@ -1635,7 +2158,7 @@ pub fn doctor_line(data_dir: &Path) -> String {
         Ok(values) => values,
         Err(error) => {
             return format!(
-                "activity db: ERROR reading {}: {error} (JSONL authoritative)",
+                "activity db: ERROR reading {}: {error} (reads JSONL fallback)",
                 file.display()
             );
         }
@@ -1656,24 +2179,38 @@ pub fn doctor_line(data_dir: &Path) -> String {
         db: None,
         db_state: String::new(),
         db_write_failures: 0,
+        read_fallbacks: std::cell::Cell::new(0),
+        db_lagging: std::cell::Cell::new(false),
+        last_retention_ms: 0,
     };
     let (events, corrupt) = probe.scan_events();
     let jsonl_input: i64 = events.iter().map(|e| e.input_tokens).sum();
     let jsonl_output: i64 = events.iter().map(|e| e.output_tokens).sum();
-    let reconciled = usize::try_from(rows).unwrap_or(usize::MAX) == events.len()
-        && input == jsonl_input
-        && output == jsonl_output;
+    let row_count = usize::try_from(rows).unwrap_or(usize::MAX);
+    let reconciled = row_count == events.len() && input == jsonl_input && output == jsonl_output;
+    // Direction matters: backfill only ADDS missing rows, so
+    // it heals JSONL-ahead but never DB-ahead (the old
+    // prune/clear order left exactly that state and doctor
+    // falsely promised a backfill cure).
+    let reconciliation = if reconciled {
+        "reconciled".to_string()
+    } else if row_count < events.len() {
+        "NOT reconciled (JSONL ahead; backfill on next serve)".to_string()
+    } else if row_count > events.len() {
+        "NOT reconciled (DB ahead of JSONL; backfill will not remove DB rows — operator prune/clear to reconcile)".to_string()
+    } else {
+        "NOT reconciled (counts match, token sums differ; backfill will not rewrite existing rows)"
+            .to_string()
+    };
     format!(
-        "activity db: sqlite {} {} rows {rows} jsonl {} corrupt {corrupt} backups {} {}",
+        "activity db: sqlite {} {} reads sqlite-primary (JSONL fallback/rollback) \
+         rows {rows} jsonl {} corrupt {corrupt} backups {} {}; \
+         retention details 30d/newest {DETAIL_MAX_ROWS}, ledger operator-prune both stores",
         rusqlite::version(),
         file.display(),
         events.len(),
         probe.backup_count(),
-        if reconciled {
-            "reconciled"
-        } else {
-            "NOT reconciled (JSONL authoritative)"
-        }
+        reconciliation
     )
 }
 
@@ -1833,14 +2370,82 @@ mod tests {
     }
 
     #[test]
+    fn rtk_tokens_saved_round_trip_and_defaults_absent() {
+        let dir = temp_dir("rtk-stats");
+        let tz = Tz::fixed(0);
+        let now = days_from_civil(2026, 12, 22) * 86_400_000;
+        let mut categories = crate::rtk::CategoryCounts::new();
+        categories.insert(
+            "git-status".to_string(),
+            crate::rtk::CategoryCount {
+                count: 2,
+                tokens_saved: 180,
+                compressed_outputs: 2,
+            },
+        );
+        {
+            let mut store = ActivityStore::open_with_tz(&dir, tz.clone());
+            store.record(
+                Input {
+                    kind: "chat".to_string(),
+                    model: "big-pickle".to_string(),
+                    requested_model: "big-pickle".to_string(),
+                    upstream: "zen".to_string(),
+                    status: "ok".to_string(),
+                    tokens_saved: 200,
+                    rtk_original_tokens: 1000,
+                    rtk_category_counts: categories.clone(),
+                    ..Input::default()
+                },
+                now,
+            );
+            store.record(
+                Input {
+                    kind: "chat".to_string(),
+                    model: "big-pickle".to_string(),
+                    requested_model: "big-pickle".to_string(),
+                    upstream: "zen".to_string(),
+                    status: "ok".to_string(),
+                    ..Input::default()
+                },
+                now + 1000,
+            );
+            assert_eq!(store.stats("all", now + 2000).total_tokens_saved, 200);
+        }
+        // JSONL: saver row carries counts, default row absent.
+        let jsonl = std::fs::read_dir(dir.join("activity"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .find(|e| e.file_name().to_string_lossy().starts_with("events-"))
+            .map(|e| std::fs::read_to_string(e.path()).unwrap())
+            .unwrap();
+        let lines: Vec<&str> = jsonl.lines().collect();
+        assert!(lines[0].contains(r#""tokensSaved":200"#), "{}", lines[0]);
+        assert!(lines[0].contains(r#""rtkCategoryCounts":{"git-status""#));
+        assert!(!lines[1].contains("tokensSaved"), "{}", lines[1]);
+        assert!(!lines[1].contains("rtkCategoryCounts"));
+        // Reopen: SQLite primary read reconstructs both.
+        let store = ActivityStore::open_with_tz(&dir, tz);
+        let events = store.get_all_events();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].tokens_saved, 200);
+        assert_eq!(events[0].rtk_original_tokens, 1000);
+        assert_eq!(events[0].rtk_category_counts, categories);
+        assert_eq!(events[1].tokens_saved, 0);
+        assert!(events[1].rtk_category_counts.is_empty());
+        assert!(doctor_line(&dir).contains("rtk tokensSaved 200 [git-status:180]"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn import_dedupes_and_clears_cached_zero() {
         let dir = temp_dir("import");
         let mut store = ActivityStore::open_with_tz(&dir, Tz::fixed(0));
         let now = days_from_civil(2026, 12, 22) * 86_400_000;
         let mut first = event(1, now, "ok");
         first.cached_tokens = Some(0);
-        assert_eq!(store.import_events(vec![first.clone()], false), 1);
-        assert_eq!(store.import_events(vec![first], false), 0);
+        assert_eq!(store.import_events(vec![first.clone()], false).unwrap(), 1);
+        assert_eq!(store.import_events(vec![first], false).unwrap(), 0);
         let events = store.get_events(10, "all", now);
         assert_eq!(events[0].cached_tokens, None);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1879,7 +2484,12 @@ mod tests {
         {
             let store = ActivityStore::open_with_tz(&dir, Tz::fixed(0));
             let report = store.db_report();
-            assert_eq!(report.state, "dual-write");
+            assert!(
+                report.state.starts_with("sqlite-primary"),
+                "{}",
+                report.state
+            );
+            assert_eq!(report.read_source, "sqlite");
             assert_eq!(report.history_rows, 2);
             assert_eq!(report.detail_rows, 2);
             assert_eq!(report.jsonl_events, 2);
@@ -1928,12 +2538,13 @@ mod tests {
         assert_eq!(report.history_rows, 2);
         assert_eq!(report.daily_rows, 1);
         assert!(report.reconciled, "{report:?}");
-        let (pruned, carried) = store.prune_before(now + 500, false);
+        let (pruned, carried) = store.prune_before(now + 500, false).unwrap();
         assert_eq!((pruned, carried), (1, 15));
         let report = store.db_report();
         assert_eq!(report.history_rows, 1);
         assert!(report.reconciled, "{report:?}");
-        let (size, reclaimable) = store.vacuum_db();
+        let (size, reclaimable, vacuum_ok) = store.vacuum_db();
+        assert!(vacuum_ok);
         assert!(size > 0);
         assert_eq!(reclaimable, 0);
         // Clear empties both stores, dual-write continues.
@@ -1993,6 +2604,108 @@ mod tests {
     }
 
     #[test]
+    fn a1_locked_db_prune_clear_import_abort_before_jsonl() {
+        // Snap blocker: prune/clear rewrote JSONL first, then
+        // the locked-DB delete failed silently — success with
+        // pruned=2, JSONL gone, rows resurrected from DB.
+        // Now the DB delete is first/one-tx and aborts.
+        let dir = temp_dir("a1-locked-destructive");
+        let now = days_from_civil(2026, 12, 22) * 86_400_000 + 3_600_000;
+        let mut store = ActivityStore::open_with_tz(&dir, Tz::fixed(0));
+        for offset in [0, 1000] {
+            store.record(
+                Input {
+                    kind: "chat".to_string(),
+                    model: "big-pickle".to_string(),
+                    upstream: "zen".to_string(),
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    status: "ok".to_string(),
+                    ..Input::default()
+                },
+                now + offset,
+            );
+        }
+        assert_eq!(store.db_report().history_rows, 2);
+        let jsonl_file = dir.join("activity").join("events-2026-12.jsonl");
+        let jsonl_before = std::fs::read_to_string(&jsonl_file).unwrap();
+        assert_eq!(jsonl_before.lines().count(), 2);
+
+        let locker = rusqlite::Connection::open(store.db_file()).unwrap();
+        locker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        // Prune aborts: JSONL intact, counts unchanged.
+        assert!(store.prune_before(now + 2000, false).is_err());
+        assert_eq!(std::fs::read_to_string(&jsonl_file).unwrap(), jsonl_before);
+        assert_eq!(store.stats("all", now + 2000).total_requests, 2);
+        assert_eq!(store.get_all_events().len(), 2);
+        // Clear aborts the same way.
+        assert!(store.clear().is_err());
+        assert_eq!(std::fs::read_to_string(&jsonl_file).unwrap(), jsonl_before);
+        assert_eq!(store.stats("all", now + 2000).total_requests, 2);
+        // Import-replace aborts before accepting anything.
+        assert!(
+            store
+                .import_events(vec![event(9, now + 3000, "ok")], true)
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&jsonl_file).unwrap(), jsonl_before);
+        assert_eq!(store.stats("all", now + 2000).total_requests, 2);
+        locker.execute_batch("ROLLBACK").unwrap();
+        drop(locker);
+
+        // After unlock the same prune succeeds in both stores.
+        let (pruned, carried) = store.prune_before(now + 2000, false).unwrap();
+        assert_eq!((pruned, carried), (2, 30));
+        let report = store.db_report();
+        assert_eq!(report.history_rows, 0);
+        assert_eq!(report.detail_rows, 0);
+        assert_eq!(report.daily_rows, 0);
+        assert_eq!(report.jsonl_events, 0);
+        assert!(report.reconciled, "{report:?}");
+        // Import-replace and clear succeed unlocked too.
+        assert_eq!(
+            store
+                .import_events(vec![event(9, now + 3000, "ok")], true)
+                .unwrap(),
+            1
+        );
+        assert_eq!(store.db_report().history_rows, 1);
+        store.clear().unwrap();
+        assert_eq!(store.db_report().history_rows, 0);
+        assert_eq!(store.db_report().jsonl_events, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a1_doctor_db_ahead_wording_not_backfill() {
+        // DB rows with JSONL gone (the old prune order's
+        // residue): doctor must not promise a backfill cure.
+        let dir = temp_dir("a1-doctor-ahead");
+        let now = days_from_civil(2026, 12, 22) * 86_400_000 + 3_600_000;
+        {
+            let mut store = ActivityStore::open_with_tz(&dir, Tz::fixed(0));
+            store.record(
+                Input {
+                    kind: "chat".to_string(),
+                    model: "big-pickle".to_string(),
+                    upstream: "zen".to_string(),
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    status: "ok".to_string(),
+                    ..Input::default()
+                },
+                now,
+            );
+        }
+        std::fs::remove_file(dir.join("activity").join("events-2026-12.jsonl")).unwrap();
+        let doctor = doctor_line(&dir);
+        assert!(doctor.contains("DB ahead of JSONL"), "{doctor}");
+        assert!(doctor.contains("will not remove DB rows"), "{doctor}");
+        assert!(!doctor.contains("backfill on next serve"), "{doctor}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a1_payload_version_and_local_datekey() {
         // 2026-12-22T17:30:00.123Z is 2026-12-23 00:30 WIB:
         // local dateKey (JS parity) buckets it on the 23rd
@@ -2045,7 +2758,166 @@ mod tests {
         let dir = temp_dir("a1-absent");
         let line = doctor_line(&dir);
         assert!(line.contains("absent"), "{line}");
-        assert!(line.contains("JSONL authoritative"), "{line}");
+        assert!(line.contains("reads JSONL"), "{line}");
+    }
+
+    #[test]
+    fn a1_read_switch_parity_primary_and_backfill() {
+        // Seeded JSONL only (incl. apiKey snapshot + Option
+        // fields): DB read must equal JSONL read exactly, then
+        // keep serving after the JSONL files are gone.
+        let dir = temp_dir("a1-readswitch");
+        let activity = dir.join("activity");
+        std::fs::create_dir_all(&activity).unwrap();
+        let now = days_from_civil(2026, 12, 22) * 86_400_000 + 3_600_000;
+        let mut seeded = vec![event(1, now, "ok"), event(2, now + 1000, "error")];
+        seeded[0].cached_tokens = Some(0);
+        seeded[0].status_code = Some(200);
+        seeded[0].api_key_id = "key-1".to_string();
+        seeded[0].api_key_name = "laptop".to_string();
+        seeded[0].api_key_display = "sk-a•••1234".to_string();
+        seeded[1].tool_calls = Some(3);
+        let mut text = String::new();
+        for e in &seeded {
+            text.push_str(&go_marshal(e).unwrap());
+            text.push('\n');
+        }
+        std::fs::write(activity.join("events-2026-12.jsonl"), text).unwrap();
+        {
+            let store = ActivityStore::open_with_tz(&dir, Tz::fixed(0));
+            assert_eq!(store.read_source(), "sqlite");
+            assert_eq!(store.get_all_events(), seeded);
+            assert_eq!(store.get_events(1, "all", now + 2000)[0].id, 2);
+            let stats = store.stats("all", now + 2000);
+            assert_eq!(stats.total_requests, 2);
+            assert_eq!(stats.per_model["big-pickle"].requests, 2);
+        }
+        // Delete one history row + all JSONL: reopen backfills
+        // nothing (JSONL gone) but the surviving row still
+        // reads primary; then restore JSONL and the missing
+        // row is backfilled idempotently.
+        let conn = rusqlite::Connection::open(activity.join("activity.sqlite3")).unwrap();
+        conn.execute("DELETE FROM usageHistory WHERE id=2", [])
+            .unwrap();
+        drop(conn);
+        let jsonl = activity.join("events-2026-12.jsonl");
+        let saved = std::fs::read(&jsonl).unwrap();
+        std::fs::remove_file(&jsonl).unwrap();
+        {
+            let store = ActivityStore::open_with_tz(&dir, Tz::fixed(0));
+            assert_eq!(store.get_all_events(), seeded[..1]);
+        }
+        std::fs::write(&jsonl, saved).unwrap();
+        let store = ActivityStore::open_with_tz(&dir, Tz::fixed(0));
+        assert_eq!(store.get_all_events(), seeded);
+        assert!(store.db_report().reconciled);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a1_corrupt_db_falls_back_to_jsonl() {
+        let dir = temp_dir("a1-corrupt");
+        let activity = dir.join("activity");
+        std::fs::create_dir_all(&activity).unwrap();
+        let now = days_from_civil(2026, 12, 22) * 86_400_000;
+        let seeded = event(1, now, "ok");
+        std::fs::write(
+            activity.join("events-2026-12.jsonl"),
+            format!("{}\n", go_marshal(&seeded).unwrap()),
+        )
+        .unwrap();
+        std::fs::write(activity.join("activity.sqlite3"), b"not a database at all").unwrap();
+        let store = ActivityStore::open_with_tz(&dir, Tz::fixed(0));
+        assert_eq!(store.read_source(), "jsonl");
+        assert!(store.db_report().state.contains("JSONL fallback"));
+        assert_eq!(store.get_all_events(), vec![seeded]);
+        let doctor = doctor_line(&dir);
+        assert!(doctor.contains("fallback"), "{doctor}");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a1_detail_retention_bounds_without_history_loss() {
+        // Old event (>30d before real now): detail row pruned
+        // on open, history read intact.
+        let dir = temp_dir("a1-retention");
+        let old = days_from_civil(2025, 1, 1) * 86_400_000;
+        {
+            let mut store = ActivityStore::open_with_tz(&dir, Tz::fixed(0));
+            store.record(
+                Input {
+                    kind: "chat".to_string(),
+                    model: "big-pickle".to_string(),
+                    upstream: "zen".to_string(),
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    status: "ok".to_string(),
+                    ..Input::default()
+                },
+                old,
+            );
+            assert_eq!(store.db_report().detail_rows, 1);
+        }
+        let store = ActivityStore::open_with_tz(&dir, Tz::fixed(0));
+        let report = store.db_report();
+        assert_eq!(report.detail_rows, 0, "{report:?}");
+        assert_eq!(report.history_rows, 1);
+        assert_eq!(store.get_all_events().len(), 1);
+        assert_eq!(store.stats("all", old).total_requests, 1);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a1_parity_projection_generated_events() {
+        // Deterministic generator (seed 20261224): SQLite
+        // primary read == JSONL read, field for field.
+        let dir = temp_dir("a1-parity-gen");
+        let activity = dir.join("activity");
+        std::fs::create_dir_all(&activity).unwrap();
+        let base = days_from_civil(2026, 12, 1) * 86_400_000;
+        let mut state = 20_261_224_u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            state >> 33
+        };
+        let mut seeded = Vec::new();
+        for id in 1..=240_i64 {
+            let mut e = event(
+                id,
+                base + id * 61_000,
+                if next() % 5 == 0 { "error" } else { "ok" },
+            );
+            e.input_tokens = i64::try_from(next() % 5000).unwrap();
+            e.output_tokens = i64::try_from(next() % 2000).unwrap();
+            e.cached_tokens = (next() % 3 != 0).then(|| i64::try_from(next() % 900).unwrap());
+            e.reasoning_tokens = (next() % 4 != 0).then(|| i64::try_from(next() % 300).unwrap());
+            e.cost = f64::from(u32::try_from(next() % 1000).unwrap()) / 1000.0;
+            e.duration_ms = i64::try_from(next() % 9000).unwrap();
+            e.status_code = (next() % 2 == 0).then_some(200);
+            e.tool_calls = (next() % 3 == 0).then(|| i64::try_from(next() % 5).unwrap());
+            if next() % 3 == 0 {
+                e.api_key_id = format!("key-{}", next() % 7);
+                e.api_key_name = "gen".to_string();
+                e.api_key_display = "sk-g•••0000".to_string();
+            }
+            seeded.push(e);
+        }
+        let mut text = String::new();
+        for e in &seeded {
+            text.push_str(&go_marshal(e).unwrap());
+            text.push('\n');
+        }
+        std::fs::write(activity.join("events-2026-12.jsonl"), text).unwrap();
+        let store = ActivityStore::open_with_tz(&dir, Tz::fixed(0));
+        assert_eq!(store.get_all_events(), seeded);
+        assert_eq!(store.stats("all", base).total_requests, 240);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

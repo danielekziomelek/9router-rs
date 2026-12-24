@@ -30,9 +30,10 @@
 //!   covers the whole catalog, where Go only emits
 //!   latency/custom rows.
 //! - Synced-catalog modalities/limits overlay the models
-//!   list (Go capability overlay + catalog-limits fill):
-//!   modalities only turn on, limits fill unset sides.
-//!   Caps/meta views do not read the synced snapshot yet.
+//!   list, caps and meta views and `/v1/models` (Go
+//!   capability overlay + catalog-limits fill): modalities
+//!   only turn on, limits fill unset sides, own/provider
+//!   caps win, Kilo keying gap honest.
 //! - Breakers come from failover cooldowns only: state is
 //!   always `cooling`, `failures` is 0 and `cooldowns` 1,
 //!   because `Cooldowns` tracks no failure counters.
@@ -383,6 +384,25 @@ fn synced_overlay(model: &ModelDef, synced: &SyncedPricing) -> (CapsFlags, i64, 
     )
 }
 
+/// `/v1/models` capability block for one catalog row:
+/// same synced overlay as the dashboard list, so the two
+/// surfaces can never disagree.
+pub fn model_capabilities_value(model: &ModelDef, synced: &SyncedPricing) -> (Value, i64, i64) {
+    let (flags, context, output) = synced_overlay(model, synced);
+    (capabilities_value(&flags, context, output), context, output)
+}
+
+/// `/v1/models` combo capability block (narrowest leaf).
+pub fn combo_capabilities_value(
+    catalog: &[ModelDef],
+    combos: &[Combo],
+    combo: &Combo,
+    synced: &SyncedPricing,
+) -> Option<(Value, i64, i64)> {
+    combo_aggregate(catalog, combos, combo, synced)
+        .map(|(context, output, caps)| (caps, context, output))
+}
+
 /// Leaf models of a combo (nested combos recurse, unknown
 /// members contribute `None`); depth-capped like Go.
 fn combo_leaves<'a>(
@@ -631,7 +651,8 @@ fn meta_entry(
 /// Catalog rows carry kind `""` (`jev-1.13-free` is
 /// `systemone`, as recorded); custom rows from raw config
 /// merge in with their declared kind/caps.
-pub fn meta_view(catalog: &[ModelDef], raw: &Map<String, Value>) -> Value {
+#[allow(clippy::too_many_lines)] // catalog + custom synced merge
+pub fn meta_view(catalog: &[ModelDef], raw: &Map<String, Value>, synced: &SyncedPricing) -> Value {
     let mut meta: BTreeMap<String, Value> = BTreeMap::new();
     for (source, canonical, prefix, _) in LANES {
         for model in lane_models(catalog, source) {
@@ -640,14 +661,29 @@ pub fn meta_view(catalog: &[ModelDef], raw: &Map<String, Value>) -> Value {
             } else {
                 ""
             };
+            // Synced snapshot fills only what the catalog
+            // row leaves unset (Go meta caps overlay);
+            // own context wins, no 128k default in meta.
+            let (flags, context, _) = synced_overlay(model, synced);
+            let context = if model.context_window > 0 {
+                model.context_window
+            } else if context == DEFAULT_CONTEXT_WINDOW
+                && synced
+                    .lookup_limits(canonical, &model.id)
+                    .is_none_or(|l| l.context_window <= 0)
+            {
+                0
+            } else {
+                context
+            };
             let entry = meta_entry(
                 canonical,
                 &model.id,
-                model.context_window,
+                context,
                 kind,
-                model_vision(model),
+                flags.vision,
                 model.reasoning,
-                model_audio(model),
+                flags.audio_input,
             );
             meta.insert(format!("{canonical}|{}", model.id), entry.clone());
             meta.insert(format!("{prefix}|{}", model.id), entry);
@@ -675,10 +711,18 @@ pub fn meta_view(catalog: &[ModelDef], raw: &Map<String, Value>) -> Value {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_lowercase();
-        let context = row
+        let declared_context = row
             .get("contextWindow")
             .and_then(Value::as_i64)
             .unwrap_or_default();
+        let synced_modalities = synced.lookup_modalities(alias, id);
+        let context = if declared_context > 0 {
+            declared_context
+        } else {
+            synced
+                .lookup_limits(alias, id)
+                .map_or(0, |limits| limits.context_window.max(0))
+        };
         let key = format!("{alias}|{id}");
         match meta.get_mut(&key) {
             Some(existing) => {
@@ -689,9 +733,17 @@ pub fn meta_view(catalog: &[ModelDef], raw: &Map<String, Value>) -> Value {
                     existing["kind"] = json!(kind);
                 }
                 for (field, value) in [
-                    ("vision", flag("vision")),
+                    (
+                        "vision",
+                        flag("vision") || synced_modalities.is_some_and(|m| m.vision),
+                    ),
                     ("reasoning", flag("reasoning")),
-                    ("audioInput", flag("audio") || flag("audioInput")),
+                    (
+                        "audioInput",
+                        flag("audio")
+                            || flag("audioInput")
+                            || synced_modalities.is_some_and(|m| m.audio_input),
+                    ),
                 ] {
                     if value {
                         existing[field] = json!(true);
@@ -706,9 +758,11 @@ pub fn meta_view(catalog: &[ModelDef], raw: &Map<String, Value>) -> Value {
                         id,
                         context,
                         &kind,
-                        flag("vision"),
+                        flag("vision") || synced_modalities.is_some_and(|m| m.vision),
                         flag("reasoning"),
-                        flag("audio") || flag("audioInput"),
+                        flag("audio")
+                            || flag("audioInput")
+                            || synced_modalities.is_some_and(|m| m.audio_input),
                     ),
                 );
             }
@@ -910,8 +964,13 @@ fn caps_entry(flags: &CapsFlags, context_window: i64, max_output: i64) -> Value 
 /// when their alias matches the queried spelling or the
 /// canonical id (recorded rule): declared flags OR in,
 /// catalog limits win on collision.
-#[allow(clippy::too_many_lines)] // lane resolution + override merge
-pub fn caps_view(catalog: &[ModelDef], raw: &Map<String, Value>, provider: &str) -> (u16, Value) {
+#[allow(clippy::too_many_lines, clippy::single_match_else)] // lane resolution + override merge
+pub fn caps_view(
+    catalog: &[ModelDef],
+    raw: &Map<String, Value>,
+    provider: &str,
+    synced: &SyncedPricing,
+) -> (u16, Value) {
     let provider = provider.trim();
     if provider.is_empty() {
         return (400, error_value("provider is required", "bad_request"));
@@ -931,17 +990,21 @@ pub fn caps_view(catalog: &[ModelDef], raw: &Map<String, Value>, provider: &str)
     };
     let mut caps: BTreeMap<String, Value> = BTreeMap::new();
     for model in lane_models(catalog, source) {
+        // Go caps reads GetCapabilitiesDetailForModel:
+        // synced modalities turn vision on, synced limits
+        // fill unset sides before the 128k/4k defaults.
+        let (flags, context, output) = synced_overlay(model, synced);
         caps.insert(
             model.id.clone(),
             caps_entry(
                 &CapsFlags {
-                    vision: model_vision(model),
+                    vision: flags.vision,
                     reasoning: model.reasoning,
                     free: !model.paid,
                     ..CapsFlags::default()
                 },
-                model.context_window,
-                model.max_tokens,
+                context,
+                output,
             ),
         );
     }
@@ -983,21 +1046,34 @@ pub fn caps_view(catalog: &[ModelDef], raw: &Map<String, Value>, provider: &str)
                 }
             }
             None => {
+                let limits = synced.lookup_limits(alias, id);
+                let fill = |own: i64, side: Option<i64>| {
+                    if own > 0 { own } else { side.unwrap_or(0) }
+                };
                 caps.insert(
                     id.to_string(),
                     caps_entry(
                         &CapsFlags {
-                            vision: flag("vision"),
+                            vision: flag("vision")
+                                || synced
+                                    .lookup_modalities(alias, id)
+                                    .is_some_and(|m| m.vision),
                             search: flag("search"),
                             reasoning: flag("reasoning"),
                             ..CapsFlags::default()
                         },
-                        row.get("contextWindow")
-                            .and_then(Value::as_i64)
-                            .unwrap_or_default(),
-                        row.get("maxOutput")
-                            .and_then(Value::as_i64)
-                            .unwrap_or_default(),
+                        fill(
+                            row.get("contextWindow")
+                                .and_then(Value::as_i64)
+                                .unwrap_or_default(),
+                            limits.map(|l| l.context_window),
+                        ),
+                        fill(
+                            row.get("maxOutput")
+                                .and_then(Value::as_i64)
+                                .unwrap_or_default(),
+                            limits.map(|l| l.max_output),
+                        ),
                     ),
                 );
             }
@@ -1674,7 +1750,12 @@ mod tests {
     #[test]
     fn caps_opencode_kilocode_and_unknown() {
         let catalog = catalog();
-        let (status, view) = caps_view(&catalog, &raw(json!({})), "opencode");
+        let (status, view) = caps_view(
+            &catalog,
+            &raw(json!({})),
+            "opencode",
+            &SyncedPricing::empty(),
+        );
         assert_eq!(status, 200);
         assert_eq!(view["provider"], "opencode");
         let iceman = &view["caps"]["iceman-free"];
@@ -1683,22 +1764,108 @@ mod tests {
         assert_eq!(iceman["free"], true);
         assert_eq!(iceman["thinkingLevels"], json!(REASONING_LEVELS));
 
-        let (status, view) = caps_view(&catalog, &raw(json!({})), "kc");
+        let (status, view) = caps_view(&catalog, &raw(json!({})), "kc", &SyncedPricing::empty());
         assert_eq!(status, 200);
         assert_eq!(view["provider"], "kilocode");
         assert_eq!(view["caps"]["kilo-auto/free"]["vision"], true);
 
-        let (status, view) = caps_view(&catalog, &raw(json!({})), "");
+        let (status, view) = caps_view(&catalog, &raw(json!({})), "", &SyncedPricing::empty());
         assert_eq!(status, 400);
         assert_eq!(view["error"]["message"], "provider is required");
 
-        let (status, view) = caps_view(&catalog, &raw(json!({})), "unknown-zz");
+        let (status, view) = caps_view(
+            &catalog,
+            &raw(json!({})),
+            "unknown-zz",
+            &SyncedPricing::empty(),
+        );
         assert_eq!(status, 404);
         assert_eq!(view["error"]["code"], "model_not_found");
 
-        let (status, view) = caps_view(&catalog, &raw(json!({})), "openai-compatible-x");
+        let (status, view) = caps_view(
+            &catalog,
+            &raw(json!({})),
+            "openai-compatible-x",
+            &SyncedPricing::empty(),
+        );
         assert_eq!(status, 200);
         assert_eq!(view["caps"], json!({}));
+    }
+
+    #[test]
+    fn caps_meta_synced_snapshot_fill_only() {
+        let synced = SyncedPricing::parse_models_dev(
+            br#"{
+              "opencode": {"models": {
+                "zen-x": {"modalities": {"input": ["image", "audio"]},
+                          "limit": {"context": 333000, "output": 22222}},
+                "own-x": {"modalities": {"input": ["image"]},
+                          "limit": {"context": 999000, "output": 9999}}}},
+              "kilo": {"models": {"kilo-x": {
+                "modalities": {"input": ["image", "audio"]},
+                "limit": {"context": 444000, "output": 11111}}}}
+            }"#,
+            0,
+        )
+        .expect("synced");
+        let row = |id: &str, source: &str, context: i64, output: i64| ModelDef {
+            id: id.to_string(),
+            name: id.to_string(),
+            source: source.to_string(),
+            context_window: context,
+            max_tokens: output,
+            ..ModelDef::default()
+        };
+        let catalog = vec![
+            row("zen-x", "zen", 0, 0),
+            row("own-x", "zen", 262_144, 8_192),
+            row("kilo-x", "kilo", 0, 0),
+        ];
+        // Caps: synced fills unset, own wins, Kilo gap.
+        let (status, view) = caps_view(&catalog, &raw(json!({})), "opencode", &synced);
+        assert_eq!(status, 200);
+        assert_eq!(view["caps"]["zen-x"]["vision"], true);
+        assert_eq!(view["caps"]["zen-x"]["contextWindow"], 333_000);
+        assert_eq!(view["caps"]["zen-x"]["maxOutput"], 22_222);
+        assert_eq!(view["caps"]["own-x"]["contextWindow"], 262_144);
+        assert_eq!(view["caps"]["own-x"]["maxOutput"], 8_192);
+        let (_, view) = caps_view(&catalog, &raw(json!({})), "kc", &synced);
+        assert_eq!(view["caps"]["kilo-x"]["vision"], false);
+        assert_eq!(
+            view["caps"]["kilo-x"]["contextWindow"],
+            DEFAULT_CONTEXT_WINDOW
+        );
+        // Operator override still wins over synced.
+        let config = raw(json!({
+            "modelCapsOverrides": {"opencode": {"zen-x": {"contextWindow": 111_000}}},
+        }));
+        let (_, view) = caps_view(&catalog, &config, "opencode", &synced);
+        assert_eq!(view["caps"]["zen-x"]["contextWindow"], 111_000);
+        // Meta: vision/audio turn on, context fill-only,
+        // no default when nothing declares a window.
+        let view = meta_view(&catalog, &raw(json!({})), &synced);
+        assert_eq!(view["meta"]["oc|zen-x"]["vision"], true);
+        assert_eq!(view["meta"]["oc|zen-x"]["audioInput"], true);
+        assert_eq!(view["meta"]["oc|zen-x"]["contextWindow"], 333_000);
+        assert_eq!(view["meta"]["oc|own-x"]["contextWindow"], 262_144);
+        assert_eq!(view["meta"]["kc|kilo-x"]["vision"], false);
+        assert_eq!(view["meta"]["kc|kilo-x"]["contextWindow"], 0);
+        // No cache: defaults unchanged.
+        let empty = SyncedPricing::empty();
+        let (_, view) = caps_view(&catalog, &raw(json!({})), "opencode", &empty);
+        assert_eq!(view["caps"]["zen-x"]["vision"], false);
+        assert_eq!(
+            view["caps"]["zen-x"]["contextWindow"],
+            DEFAULT_CONTEXT_WINDOW
+        );
+        let view = meta_view(&catalog, &raw(json!({})), &empty);
+        assert_eq!(view["meta"]["oc|zen-x"]["contextWindow"], 0);
+        // /v1/models helper agrees with the list overlay.
+        let (caps, context, output) = model_capabilities_value(&catalog[0], &synced);
+        assert_eq!(caps["vision"], true);
+        assert_eq!(caps["audioInput"], true);
+        assert_eq!(context, 333_000);
+        assert_eq!(output, 22_222);
     }
 
     #[test]
@@ -1754,7 +1921,7 @@ mod tests {
 
     #[test]
     fn meta_keys_both_spellings() {
-        let view = meta_view(&catalog(), &raw(json!({})));
+        let view = meta_view(&catalog(), &raw(json!({})), &SyncedPricing::empty());
         let meta = view["meta"].as_object().expect("meta");
         assert!(meta.contains_key("opencode|iceman-free"));
         assert!(meta.contains_key("oc|iceman-free"));

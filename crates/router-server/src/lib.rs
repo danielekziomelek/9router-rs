@@ -203,12 +203,14 @@ struct AppState {
     /// Smart-router session pins (`combo:session`, TTL/cap in
     /// `combo_exec::SmartSticky`).
     smart_sticky: Mutex<combo_exec::SmartSticky>,
-    /// Guardrails policy/audit store (log-only unit). When
+    /// Guardrails policy/audit store (inbound enforcement). When
     /// the DB cannot open this is `None` with
     /// `guardrails_error` set: dashboard routes then 500
     /// honestly and the inbound tap fails open.
     guardrails: Mutex<Option<guardrails::Store>>,
     guardrails_error: Option<String>,
+    /// Credential vault (1b); rotate swaps the master key.
+    vault: Mutex<router_core::vault::Vault>,
 }
 
 /// Clone of the live stored config (dashboard writes swap
@@ -300,6 +302,7 @@ fn build_state(config: &Config) -> std::sync::Arc<AppState> {
         smart_sticky: Mutex::new(combo_exec::SmartSticky::new()),
         guardrails: Mutex::new(guardrails_store),
         guardrails_error,
+        vault: Mutex::new(config.vault.clone()),
     })
 }
 
@@ -381,9 +384,10 @@ fn route_table(cfg: &mut web::ServiceConfig) {
     route!(cfg, "/api/tokensaver/rtk/test/", post api_rtk_test);
     route!(cfg, "/api/tokensaver/rtk/filters", get api_rtk_filters);
     route!(cfg, "/api/tokensaver/rtk/filters/", get api_rtk_filters);
-    // Guardrails log-only: policy CRUD + audit logs/stats
-    // (dashboard-gated like keys; configured warn/mask/block
-    // clamps to log_only, reported via effectiveAction).
+    // Guardrails: policy CRUD + audit logs/stats
+    // (dashboard-gated like keys; inbound warn/mask/block
+    // enforces for global/apikey, effectiveAction reports
+    // it, provider/model/chain stored-not-resolved).
     route!(cfg, "/api/guardrails/policies", get api_guardrails, post api_guardrails);
     route!(cfg, "/api/guardrails/policies/", get api_guardrails, post api_guardrails);
     route!(cfg, "/api/guardrails/policies/{id}", put api_guardrails_id, delete api_guardrails_id);
@@ -391,6 +395,10 @@ fn route_table(cfg: &mut web::ServiceConfig) {
     route!(cfg, "/api/guardrails/logs/", get api_guardrails);
     route!(cfg, "/api/guardrails/stats", get api_guardrails);
     route!(cfg, "/api/guardrails/stats/", get api_guardrails);
+    route!(cfg, "/api/vault/status", get api_vault_status);
+    route!(cfg, "/api/vault/status/", get api_vault_status);
+    route!(cfg, "/api/vault/rotate", post api_vault_rotate);
+    route!(cfg, "/api/vault/rotate/", post api_vault_rotate);
     route!(cfg, "/api/system/restart", post api_system_restart);
     route!(cfg, "/api/provider-nodes", get api_provider_nodes, post api_gap_custom);
     route!(cfg, "/api/provider-nodes/", get api_provider_nodes);
@@ -1334,7 +1342,14 @@ async fn health_preflight() -> Response {
 /// file exists yet.
 fn fresh_stored(state: &AppState) -> router_core::config_store::StoredConfig {
     match std::fs::read(&state.config_file) {
-        Ok(content) => router_core::config_store::load_from_bytes(Some(&content)).0,
+        Ok(content) => {
+            let mut stored = router_core::config_store::load_from_bytes(Some(&content)).0;
+            if let Ok(vault) = state.vault.lock() {
+                let _ =
+                    router_core::config_store::apply_vault(&state.data_dir, &mut stored, &vault);
+            }
+            stored
+        }
         Err(_) => stored_snapshot(state),
     }
 }
@@ -1859,6 +1874,23 @@ fn persist_raw(
     state: &AppState,
     raw: &serde_json::Map<String, Value>,
 ) -> Result<(), Box<Response>> {
+    persist_raw_inner(state, raw, false)
+}
+
+/// Rotate persist: re-wrapped DEKs are legitimate.
+fn persist_raw_rewrapped(
+    state: &AppState,
+    raw: &serde_json::Map<String, Value>,
+) -> Result<(), Box<Response>> {
+    persist_raw_inner(state, raw, true)
+}
+
+#[allow(clippy::too_many_lines)] // plugins/auth/vault/persist sequence
+fn persist_raw_inner(
+    state: &AppState,
+    raw: &serde_json::Map<String, Value>,
+    allow_rewrap: bool,
+) -> Result<(), Box<Response>> {
     // C1 migrate-on-save: nested bansos `plugins` expands to
     // flat canonical keys (canonical wins), nested removed.
     let mut raw = raw.clone();
@@ -1900,6 +1932,87 @@ fn persist_raw(
     for key in ["requireLogin", "password", "tokenVersion"] {
         raw.remove(key);
     }
+    // 1b-0: unused webhook/tunnel/tailscale secrets never
+    // persist (writes refuse by name in settings_write;
+    // pre-existing values drop on the next save).
+    for key in [
+        "webhookSecret",
+        "tunnelToken",
+        "tunnelCfApiToken",
+        "tailscaleAuthKey",
+        // Secret-shaped plants / pre-existing values drop on
+        // the next save (settings/export strip them sooner).
+        "mitmSudoEncrypted",
+        "cfApiToken",
+        "apiKey",
+        "apiKeys",
+        "authToken",
+        "accessToken",
+        "refreshToken",
+        "newPassword",
+        "currentPassword",
+    ] {
+        raw.remove(key);
+    }
+    // Pre-existing blocked override headers (x-api-key…)
+    // strip on persist, not just on read/export.
+    dashboard_stub::strip_blocked_overrides(&mut raw);
+    // Nested secret-shaped plants drop at rest too (the
+    // legitimate credential slot localUpstreams is exempt;
+    // kiloApiKey/sealed pair are handled by seal below).
+    for (key, value) in &mut raw {
+        if key != "localUpstreams" {
+            *value = dashboard_api::sanitize_secret_value(value);
+        }
+    }
+    // Upstream rows: credential fields stay, secret-shaped
+    // extras (planted headers/tokens) drop.
+    if let Some(rows) = raw.get_mut("localUpstreams").and_then(Value::as_array_mut) {
+        for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+            row.retain(|key, _| {
+                matches!(
+                    key.as_str(),
+                    "name"
+                        | "baseUrl"
+                        | "apiKey"
+                        | "apiKeyWrappedDek"
+                        | "apiKeyCiphertext"
+                        | "models"
+                        | "enabled"
+                        | "weight"
+                        | "priority"
+                ) || !dashboard_api::sanitize_secret_value(&json!({ key.clone(): 1 }))
+                    .as_object()
+                    .is_some_and(serde_json::Map::is_empty)
+            });
+            for (key, value) in &mut *row {
+                if !matches!(
+                    key.as_str(),
+                    "apiKey" | "apiKeyWrappedDek" | "apiKeyCiphertext"
+                ) {
+                    *value = dashboard_api::sanitize_secret_value(value);
+                }
+            }
+        }
+    }
+    // Vault (1b): seal plaintext credential slots, blank
+    // preserves stored, sealed never overwritten without a
+    // working master, malformed master refuses new plaintext.
+    {
+        let existing = raw_config_map(&fresh_stored(state));
+        let vault = state
+            .vault
+            .lock()
+            .map_or_else(|_| router_core::vault::Vault::disabled(), |g| g.clone());
+        let seal_result = if allow_rewrap {
+            router_core::config_store::seal_raw_secrets_rewrapped(&mut raw, &existing, &vault)
+        } else {
+            router_core::config_store::seal_raw_secrets(&mut raw, &existing, &vault)
+        };
+        if let Err(message) = seal_result {
+            return Err(Box::new(envelope_error_response(500, &message)));
+        }
+    }
     let overlay = pricing_overlay_from_raw(&raw);
     let body = format!(
         "{}\n",
@@ -1933,7 +2046,10 @@ fn persist_raw(
             .into_bytes(),
         )));
     }
-    let (stored, _) = router_core::config_store::load_from_bytes(Some(body.as_bytes()));
+    let (mut stored, _) = router_core::config_store::load_from_bytes(Some(body.as_bytes()));
+    if let Ok(vault) = state.vault.lock() {
+        let _ = router_core::config_store::apply_vault(&state.data_dir, &mut stored, &vault);
+    }
     if let Ok(mut guard) = state.stored.lock() {
         *guard = stored;
     }
@@ -2305,7 +2421,7 @@ async fn api_rtk_filters(State(state): State) -> Response {
     )
 }
 
-/// Guardrails dashboard routes (log-only unit): one core
+/// Guardrails dashboard routes: one core
 /// over the store; a store that failed to open answers an
 /// honest 500 instead of bricking the server.
 fn guardrails_reply(
@@ -2370,25 +2486,112 @@ async fn api_guardrails_id(
     )
 }
 
-/// Inbound guardrails tap (log-only, fail-open): audit any
-/// detector firing under the resolved policy; the request
-/// body is never mutated and never blocked.
-fn guardrails_inbound(state: &AppState, identity: Option<&keys::AuthIdentity>, body: &str) {
+/// Inbound guardrails enforcement (fail-open): resolve
+/// global + apikey policy and return the verdict. Disabled
+/// switch, missing store, or a poisoned lock forward the
+/// original body unscanned (server-log audit only, no
+/// matched text). Callers apply `Masked`/`Block` before
+/// parse/provider/activity, so blocked requests write no
+/// activity row — only the guardrail audit row.
+fn guardrails_inbound(
+    state: &AppState,
+    identity: Option<&keys::AuthIdentity>,
+    body: &str,
+) -> guardrails::Verdict {
     let raw = fresh_raw(state);
     if !guardrails::guardrails_enabled(&raw) {
-        return;
+        return guardrails::Verdict::Pass;
     }
-    if let Ok(guard) = state.guardrails.lock()
-        && let Some(store) = guard.as_ref()
-    {
-        guardrails::inbound_scan(
-            store,
-            &raw,
-            identity.map_or("", |identity| identity.id.as_str()),
-            body,
-            now_ms(),
-        );
+    let Ok(guard) = state.guardrails.lock() else {
+        tracing::warn!("guardrails store lock poisoned; forwarding unscanned (fail-open)");
+        return guardrails::Verdict::Pass;
+    };
+    let Some(store) = guard.as_ref() else {
+        tracing::warn!("guardrails store unavailable; forwarding unscanned (fail-open)");
+        return guardrails::Verdict::Pass;
+    };
+    guardrails::inbound_scan(
+        store,
+        &raw,
+        identity.map_or("", |identity| identity.id.as_str()),
+        body,
+        now_ms(),
+    )
+}
+
+/// Go block response: 400 `OpenAI` envelope, identical on
+/// chat/messages/responses/playground. Names no detector
+/// and carries no matched text.
+fn guardrails_block_response() -> Response {
+    reply_response(
+        400,
+        Some("application/json"),
+        guardrails::BLOCK_BODY.as_bytes().to_vec(),
+    )
+}
+
+/// Apply a verdict to a lane body: `Ok(body)` to forward
+/// (original byte-identical on `Pass`/`warn`/`log_only`, masked
+/// rewrite on Masked), `Err(response)` on Block.
+fn guardrails_apply(
+    state: &AppState,
+    identity: Option<&keys::AuthIdentity>,
+    body: String,
+) -> Result<String, Box<Response>> {
+    match guardrails_inbound(state, identity, &body) {
+        guardrails::Verdict::Pass => Ok(body),
+        guardrails::Verdict::Masked(masked) => Ok(masked),
+        guardrails::Verdict::Block => Err(Box::new(guardrails_block_response())),
     }
+}
+
+/// Outbound guardrails enforcement (fail-open): resolve
+/// global -> model -> apikey on the requested model and
+/// scan the buffered non-streaming response once. Disabled
+/// switch, missing store, or a poisoned lock forward the
+/// response unscanned (server-log audit only). Streaming
+/// responses never reach here.
+fn guardrails_outbound(
+    state: &AppState,
+    identity: Option<&keys::AuthIdentity>,
+    requested_model: &str,
+    body: &str,
+) -> guardrails::Verdict {
+    let raw = fresh_raw(state);
+    if !guardrails::guardrails_enabled(&raw) {
+        return guardrails::Verdict::Pass;
+    }
+    let Ok(guard) = state.guardrails.lock() else {
+        tracing::warn!("guardrails store lock poisoned; forwarding response unscanned (fail-open)");
+        return guardrails::Verdict::Pass;
+    };
+    let Some(store) = guard.as_ref() else {
+        tracing::warn!("guardrails store unavailable; forwarding response unscanned (fail-open)");
+        return guardrails::Verdict::Pass;
+    };
+    guardrails::outbound_scan(
+        store,
+        &raw,
+        identity.map_or("", |identity| identity.id.as_str()),
+        requested_model,
+        body,
+        now_ms(),
+    )
+}
+
+fn guardrails_enabled_now(state: &AppState) -> bool {
+    guardrails::guardrails_enabled(&fresh_raw(state))
+}
+
+/// Go outbound block response: 451 envelope, identical on
+/// chat/messages/responses/playground. Names no detector
+/// and carries no matched text.
+fn guardrails_outbound_block_response() -> Response {
+    reply_response(
+        451,
+        Some("application/json"),
+        guardrails::OUTBOUND_BLOCK_BODY.as_bytes().to_vec(),
+    )
 }
 
 /// Playground: validate + rebuild, then forward through the
@@ -2404,6 +2607,12 @@ async fn api_playground_chat(
         Err(outcome) => return run_write(&state, outcome),
     };
     let text = chat.to_string();
+    // Playground shares the inbound guardrails path (global
+    // policy; no client-key identity on this surface).
+    let text = match guardrails_apply(&state, None, text) {
+        Ok(text) => text,
+        Err(response) => return *response,
+    };
     let Some(parsed) = parse_request_body(&text) else {
         return error_response(400, "", "invalid request body", 0);
     };
@@ -2435,6 +2644,7 @@ async fn api_playground_chat(
                     });
             reply_response(status, content_type.as_deref(), body)
         }
+        Err(e) if e.guardrail_blocked => guardrails_outbound_block_response(),
         Err(e) => error_response(e.status, &e.typ, &e.message, e.retry_after_ms),
     }
 }
@@ -2639,6 +2849,69 @@ async fn api_gap_custom() -> Response {
 
 async fn api_gap_proxy() -> Response {
     gap_response(dashboard_stub::PROXY_GAP)
+}
+
+/// `GET /api/vault/status` (Go HandleGetVaultStatus):
+/// enabled + sealed/plaintext credential-slot counts.
+/// Dashboard-gated by the table-wide gate like every /api.
+async fn api_vault_status(State(state): State) -> Response {
+    let raw = fresh_raw(&state);
+    let (sealed, plaintext) = router_core::config_store::vault_counts(&raw);
+    let enabled = state.vault.lock().is_ok_and(|vault| vault.enabled());
+    Json(json!({
+        "enabled": enabled,
+        "sealedCount": sealed,
+        "plaintextCount": plaintext,
+    }))
+    .into_response()
+}
+
+/// `POST /api/vault/rotate` (Go HandleRotateVault): re-wrap
+/// every DEK under the supplied new master key; failures
+/// named and left byte-identical. The new key is never
+/// logged or persisted — operator updates the env.
+async fn api_vault_rotate(State(state): State, body: String) -> Response {
+    let mut vault = match state.vault.lock() {
+        Ok(guard) => guard.clone(),
+        Err(_) => return envelope_error_response(500, "vault state unavailable"),
+    };
+    if !vault.enabled() {
+        return envelope_error_response(
+            400,
+            "Credential vault is disabled. Set ROUTER_MASTER_KEY before rotating.",
+        );
+    }
+    let master_key = serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("masterKey")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    let new_key = match router_core::vault::decode_master_key(&master_key) {
+        Ok(key) => key,
+        Err(error) => return envelope_error_response(400, &error.to_string()),
+    };
+    let mut raw = fresh_raw(&state);
+    let (rewrapped, failures) =
+        router_core::config_store::rewrap_raw_secrets(&mut raw, &vault, &new_key);
+    if let Err(response) = persist_raw_rewrapped(&state, &raw) {
+        return *response;
+    }
+    if vault.rotate(new_key).is_err() {
+        return envelope_error_response(500, "vault: rotate failed");
+    }
+    if let Ok(mut guard) = state.vault.lock() {
+        *guard = vault;
+    }
+    Json(json!({
+        "status": "ok",
+        "rewrapped": rewrapped,
+        "failures": failures,
+    }))
+    .into_response()
 }
 
 async fn api_gap_tunnel() -> Response {
@@ -3468,16 +3741,23 @@ async fn api_database_prune(State(state): State, uri: Uri) -> Response {
         "1" | "true" | "yes"
     );
     let cutoff = now_ms() - days * 86_400_000;
-    let (pruned, _carried) = state
+    // A1: a failed DB delete (e.g. locked) aborts before
+    // JSONL and reports success:false — never pruned counts
+    // for rows that would resurrect from the unpruned DB.
+    let outcome = state
         .activity
         .lock()
-        .map_or((0, 0), |mut store| store.prune_before(cutoff, dry_run));
+        .map_or(Ok((0, 0)), |mut store| store.prune_before(cutoff, dry_run));
+    let (pruned, _carried) = outcome.clone().unwrap_or((0, 0));
     let mut view = json!({
-        "success": true,
+        "success": outcome.is_ok(),
         "pruned": pruned,
         "byAge": pruned,
         "bySize": 0,
     });
+    if let Err(error) = &outcome {
+        view["error"] = json!(error);
+    }
     if dry_run {
         view["dryRun"] = json!(true);
     }
@@ -3562,40 +3842,45 @@ async fn api_database_prune_usage(State(state): State, uri: Uri, body: String) -
         }
         now - setting * 86_400_000
     };
-    let (pruned, carried) = state
+    let outcome = state
         .activity
         .lock()
-        .map_or((0, 0), |mut store| store.prune_before(cutoff, dry_run));
+        .map_or(Ok((0, 0)), |mut store| store.prune_before(cutoff, dry_run));
+    let (pruned, carried) = outcome.clone().unwrap_or((0, 0));
     let cutoff_text = dashboard_api::format_rfc3339(cutoff);
     if dry_run {
         Json(json!({
-            "success": true,
+            "success": outcome.is_ok(),
             "dryRun": true,
             "wouldDelete": pruned,
             "cutoff": cutoff_text,
         }))
         .into_response()
     } else {
-        Json(json!({
-            "success": true,
+        let mut view = json!({
+            "success": outcome.is_ok(),
             "dryRun": false,
             "pruned": pruned,
             "carriedTokens": carried,
             "cutoff": cutoff_text,
-        }))
-        .into_response()
+        });
+        if let Err(error) = &outcome {
+            view["error"] = json!(error);
+        }
+        Json(view).into_response()
     }
 }
 
 async fn api_database_vacuum(State(state): State) -> Json<Value> {
     // A1: real VACUUM on the activity SQLite store (Go
     // database_maintenance.go parity), then fresh sizes.
-    if let Ok(mut store) = state.activity.lock() {
-        store.vacuum_db();
-    }
+    let vacuum_ok = state
+        .activity
+        .lock()
+        .map_or(true, |mut store| store.vacuum_db().2);
     let (size, _count, _oldest, _newest, reclaimable) = database_sizes(&state);
     Json(json!({
-        "success": true,
+        "success": vacuum_ok,
         "databaseSizeBytes": size,
         "reclaimableBytes": reclaimable,
     }))
@@ -3974,10 +4259,12 @@ async fn api_cache_entries(uri: Uri) -> Json<Value> {
     ))
 }
 
-async fn api_compression(uri: Uri) -> Json<Value> {
+async fn api_compression(State(state): State, uri: Uri) -> Json<Value> {
     let period = query_opt(uri.query(), "period");
     let since = query_opt(uri.query(), "since");
+    let (events, _) = activity_snapshot(&state, now_ms());
     Json(dashboard_usage::compression_analytics_view(
+        &events,
         period.as_deref(),
         since.as_deref(),
         now_ms(),
@@ -4081,7 +4368,11 @@ async fn api_models_list(State(state): State) -> Json<Value> {
 
 async fn api_models_meta(State(state): State) -> Json<Value> {
     let (catalog, _, raw) = models_inputs(&state);
-    Json(dashboard_models::meta_view(&catalog, &raw))
+    Json(dashboard_models::meta_view(
+        &catalog,
+        &raw,
+        &synced_snapshot(&state),
+    ))
 }
 
 async fn api_models_disabled(State(state): State) -> Json<Value> {
@@ -4113,7 +4404,8 @@ async fn api_models_health(State(state): State) -> Json<Value> {
 async fn api_models_caps(State(state): State, uri: Uri) -> Response {
     let (catalog, _, raw) = models_inputs(&state);
     let provider = dashboard::query_get(uri.query(), "provider");
-    let (status, view) = dashboard_models::caps_view(&catalog, &raw, &provider);
+    let (status, view) =
+        dashboard_models::caps_view(&catalog, &raw, &provider, &synced_snapshot(&state));
     reply_response(
         status,
         Some("application/json"),
@@ -4545,7 +4837,21 @@ async fn models(req: HttpRequest, State(state): State) -> Response {
     let mut data: Vec<Value> = models
         .iter()
         .map(|m| {
-            let mut object = json!({ "id": m.id, "object": "model", "owned_by": m.source });
+            // Go /v1/models entry: capabilities +
+            // context_length/max_completion_tokens mirrors,
+            // synced snapshot overlaid fill-only.
+            let (caps, context, output) = dashboard_models::model_capabilities_value(m, &synced);
+            let mut object = json!({
+                "id": m.id,
+                "object": "model",
+                "owned_by": m.source,
+                "capabilities": caps,
+                "context_length": context,
+                "max_completion_tokens": output,
+            });
+            if m.reasoning {
+                object["thinking_levels"] = json!(["none", "low", "medium", "high"]);
+            }
             if let Some(pricing) = dashboard_models::model_pricing_value(
                 &router_core::pricing::canonical_provider(&m.source),
                 &m.id,
@@ -4567,6 +4873,13 @@ async fn models(req: HttpRequest, State(state): State) -> Response {
             "object": "model",
             "owned_by": "combo",
         });
+        if let Some((caps, context, output)) =
+            dashboard_models::combo_capabilities_value(&models, &combos, combo, &synced)
+        {
+            object["capabilities"] = caps;
+            object["context_length"] = json!(context);
+            object["max_completion_tokens"] = json!(output);
+        }
         if let Some(pricing) =
             dashboard_models::combo_pricing_value(&models, &combos, combo, &user, &synced)
         {
@@ -4601,6 +4914,16 @@ fn error_response(status: i64, typ: &str, message: &str, retry_after_ms: i64) ->
     builder.body(body.to_string())
 }
 
+/// RTK savings for one request, recorded on the main/judge
+/// activity row only (legs stay zero: RTK ran once pre-combo,
+/// counting it per leg would double count). Counts only.
+#[derive(Clone, Default)]
+struct RtkSavings {
+    tokens_saved: i64,
+    original_tokens: i64,
+    categories: rtk::CategoryCounts,
+}
+
 /// One fusion panel leg's activity row data (recorded before
 /// the judge row; requested model is the combo, model is the
 /// leg). Cost is priced at leg completion so dashboard totals
@@ -4619,6 +4942,7 @@ struct ActivityLeg {
 }
 
 /// A buffered upstream reply, before wire translation.
+#[derive(Clone)]
 struct UpstreamReply {
     status: u16,
     content_type: Option<String>,
@@ -4641,6 +4965,11 @@ struct ForwardError {
     model: String,
     source: String,
     extra_activity: Box<[ActivityLeg]>,
+    /// Outbound guardrail block (451): lanes answer the exact
+    /// Go envelope instead of their lane error shape, and the
+    /// failure is non-retryable by construction (the scan runs
+    /// after every combo/fusion attempt, on the final reply).
+    guardrail_blocked: bool,
 }
 
 fn forward_error(status: i64, message: String) -> ForwardError {
@@ -4652,6 +4981,7 @@ fn forward_error(status: i64, message: String) -> ForwardError {
         model: String::new(),
         source: String::new(),
         extra_activity: Box::default(),
+        guardrail_blocked: false,
     }
 }
 
@@ -4673,7 +5003,10 @@ async fn chat_completions(
         Ok(identity) => identity,
         Err(refusal) => return *refusal,
     };
-    guardrails_inbound(&state, identity.as_ref(), &body);
+    let body = match guardrails_apply(&state, identity.as_ref(), body) {
+        Ok(body) => body,
+        Err(response) => return *response,
+    };
     let Some(parsed) = parse_request_body(&body) else {
         return error_response(400, "", "invalid request body", 0);
     };
@@ -4704,6 +5037,7 @@ async fn chat_completions(
                     });
             reply_response(status, content_type.as_deref(), body)
         }
+        Err(e) if e.guardrail_blocked => guardrails_outbound_block_response(),
         Err(e) => error_response(e.status, &e.typ, &e.message, e.retry_after_ms),
     }
 }
@@ -4799,7 +5133,56 @@ async fn forward_chat(
             upstream: source_of(&requested),
         })
     });
-    let result = forward_chat_inner(state, caller_headers, parsed, identity).await;
+    let (mut result, savings) = forward_chat_inner(state, caller_headers, parsed, identity).await;
+    // Outbound guardrails (non-stream only): scan the final
+    // reply once, after every combo/fusion attempt, so a
+    // block is non-retryable by construction (no failover
+    // leg ever sees refused content). The reply normalizes
+    // to chat shape first (forced-stream SSE folds, responses
+    // wire decodes); masking rewrites that shape and each
+    // lane renders its wire shape from it. Unmutated replies
+    // keep their original bytes. Streaming responses are
+    // not scanned (no audit either — stated remainder), and
+    // upstream error replies pass unscanned.
+    let stream_requested = parsed
+        .get("stream")
+        .and_then(TtValue::as_bool)
+        .unwrap_or(false);
+    let mut guardrail_block: Option<(Option<dashboard::TokenUsage>, f64)> = None;
+    if !stream_requested
+        && guardrails_enabled_now(state)
+        && let Ok(reply) = &mut result
+        && (200..300).contains(&reply.status)
+    {
+        let (norm_status, _norm_ct, norm_body) = transform_chat_reply(reply.clone(), parsed);
+        if (200..300).contains(&norm_status) {
+            let norm_text = String::from_utf8_lossy(&norm_body);
+            match guardrails_outbound(state, identity, &requested, &norm_text) {
+                guardrails::Verdict::Pass => {}
+                guardrails::Verdict::Masked(masked) => {
+                    reply.body = masked.into_bytes();
+                    reply.content_type = Some("application/json".to_string());
+                    reply.responses_wire = false;
+                }
+                guardrails::Verdict::Block => {
+                    let usage = usage_from_reply(reply);
+                    let cost = activity_cost(state, reply, usage);
+                    guardrail_block = Some((usage, cost));
+                    let mut error = forward_error(
+                        451,
+                        "Response blocked by a configured guardrail policy.".to_string(),
+                    );
+                    error.typ = "guardrail_error".to_string();
+                    error.model.clone_from(&reply.model_id);
+                    error.source.clone_from(&reply.source);
+                    error.extra_activity =
+                        std::mem::take(&mut reply.extra_activity).into_boxed_slice();
+                    error.guardrail_blocked = true;
+                    result = Err(error);
+                }
+            }
+        }
+    }
     let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
     if let Ok(mut store) = state.activity.lock() {
         store.end_request(flight);
@@ -4863,6 +5246,9 @@ async fn forward_chat(
                             requested.clone()
                         },
                         client,
+                        tokens_saved: savings.tokens_saved,
+                        rtk_original_tokens: savings.original_tokens,
+                        rtk_category_counts: savings.categories.clone(),
                         api_key_id: api_key_id.clone(),
                         api_key_name: api_key_name.clone(),
                         api_key_display: api_key_display.clone(),
@@ -4881,16 +5267,36 @@ async fn forward_chat(
                 } else {
                     error.source.clone()
                 };
+                // Guardrail-blocked turn: the provider did the
+                // work, so usage/cost stay on the error row
+                // (truthful billing, no fabricated success);
+                // finish_reason names the refusal.
+                let (usage, cost) = guardrail_block.unwrap_or((None, 0.0));
                 store.record(
                     activity::Input {
                         kind: kind.to_string(),
                         model,
                         requested_model: requested.clone(),
                         upstream,
+                        input_tokens: usage.map_or(0, |u| u.input),
+                        output_tokens: usage.map_or(0, |u| u.output),
+                        cached_tokens: usage.map(|u| u.cached),
+                        cache_creation_tokens: usage.map(|u| u.cache_creation),
+                        cache_creation_1h_tokens: usage.map(|u| u.cache_creation_1h),
+                        reasoning_tokens: usage.map(|u| u.reasoning),
+                        cost,
                         duration_ms,
                         status: "error".to_string(),
                         status_code: Some(error.status),
+                        finish_reason: if error.guardrail_blocked {
+                            "guardrail_blocked".to_string()
+                        } else {
+                            String::new()
+                        },
                         client,
+                        tokens_saved: savings.tokens_saved,
+                        rtk_original_tokens: savings.original_tokens,
+                        rtk_category_counts: savings.categories.clone(),
                         api_key_id,
                         api_key_name,
                         api_key_display,
@@ -5552,7 +5958,7 @@ async fn forward_chat_inner(
     caller_headers: &CallerHeaders,
     parsed: &router_translator::value::Value,
     identity: Option<&keys::AuthIdentity>,
-) -> Result<UpstreamReply, ForwardError> {
+) -> (Result<UpstreamReply, ForwardError>, RtkSavings) {
     let requested = parsed
         .get("model")
         .and_then(|m| m.as_str())
@@ -5565,6 +5971,7 @@ async fn forward_chat_inner(
     })
     .cloned();
     let mut body = parsed.clone();
+    let mut savings = RtkSavings::default();
     // T1a style savers (Go applyTokenSavers persona order),
     // once per request before combo custom-prompt prefixing;
     // the X-9Router-Token-Saver opt-out header skips them.
@@ -5580,7 +5987,13 @@ async fn forward_chat_inner(
         // off or nothing compresses the body is untouched.
         if stored.plugins.rtk.enabled {
             let cfg = rtk::stored_config(&raw, &stored.plugins.rtk.level);
-            body = rtk::compress_messages(&body, &cfg).0;
+            let outcome = rtk::compress_messages(&body, &cfg);
+            body = outcome.body;
+            savings = RtkSavings {
+                tokens_saved: outcome.tokens_saved,
+                original_tokens: outcome.original_tokens,
+                categories: outcome.categories,
+            };
         }
         let scopes = tokensaver::resolve_caveman_scopes(raw.get("cavemanScopes"));
         let (caveman_enabled, caveman_level) = tokensaver::caveman_scoped(
@@ -5621,7 +6034,7 @@ async fn forward_chat_inner(
         body = tokensaver::apply_style_savers(&body, &cfg, false);
     }
     let Some(combo) = &combo else {
-        return attempt_driver(
+        let result = attempt_driver(
             state,
             caller_headers,
             &body,
@@ -5631,6 +6044,7 @@ async fn forward_chat_inner(
             &AttemptOpts::default(),
         )
         .await;
+        return (result, savings);
     };
     // Strategy honouring (F1): per-combo raw strategy over
     // global, round-robin rotates start member per request.
@@ -5705,7 +6119,7 @@ async fn forward_chat_inner(
         body = next;
     }
     if strategy == "fusion" {
-        return fusion_driver(
+        let result = fusion_driver(
             state,
             caller_headers,
             &body,
@@ -5717,9 +6131,12 @@ async fn forward_chat_inner(
             &requested,
         )
         .await;
+        return (result, savings);
     }
-    let queue = failover::combo_queue(combo, &catalog, &combos)
-        .map_err(|message| forward_error(400, message))?;
+    let queue = match failover::combo_queue(combo, &catalog, &combos) {
+        Ok(queue) => queue,
+        Err(message) => return (Err(forward_error(400, message)), savings),
+    };
     let mut opts = AttemptOpts {
         trigger_override: cfg.fallback_codes.clone(),
         sticky_precedence: strategy == "sticky",
@@ -5738,7 +6155,7 @@ async fn forward_chat_inner(
             usize::try_from(sticky_limit).unwrap_or(1),
         )
     };
-    attempt_driver(
+    let result = attempt_driver(
         state,
         caller_headers,
         &body,
@@ -5747,7 +6164,8 @@ async fn forward_chat_inner(
         &requested,
         &opts,
     )
-    .await
+    .await;
+    (result, savings)
 }
 
 /// Attempt driver: same-model retry + failover over an
@@ -6867,7 +7285,10 @@ async fn messages(
         Ok(identity) => identity,
         Err(refusal) => return *refusal,
     };
-    guardrails_inbound(&state, identity.as_ref(), &body);
+    let body = match guardrails_apply(&state, identity.as_ref(), body) {
+        Ok(body) => body,
+        Err(response) => return *response,
+    };
     // Go seeds (len(body)+3)/4 as the terminal-usage input
     // fallback (chat_messages.go @82f140b).
     let prompt_estimate = i64::try_from(body.len().div_ceil(4)).unwrap_or(0);
@@ -6914,6 +7335,7 @@ async fn messages(
     .await
     {
         Ok(reply) => reply,
+        Err(e) if e.guardrail_blocked => return guardrails_outbound_block_response(),
         Err(e) => {
             let status = u16::try_from(e.status).unwrap_or(502);
             return anthropic_error_response(status, &e.message);
@@ -7067,7 +7489,10 @@ async fn responses(
         Ok(identity) => identity,
         Err(refusal) => return *refusal,
     };
-    guardrails_inbound(&state, identity.as_ref(), &body);
+    let body = match guardrails_apply(&state, identity.as_ref(), body) {
+        Ok(body) => body,
+        Err(response) => return *response,
+    };
     let parsed = tokio::task::spawn_blocking(move || {
         let value = TtValue::parse(&body).map_err(|_| "invalid JSON body".to_string())?;
         let envelope = router_translator::responses::parse_responses_turn(&value);
@@ -7125,6 +7550,7 @@ async fn responses(
     .await
     {
         Ok(reply) => reply,
+        Err(e) if e.guardrail_blocked => return guardrails_outbound_block_response(),
         Err(e) => return responses_forward_error(e.status, &e.message),
     };
     let status = reply.status;
@@ -9197,6 +9623,118 @@ mod tests {
             cookie_a
         };
         assert!(loser_cookie.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one probe, many surfaces
+    async fn vault_status_rotate_and_secret_surfaces() {
+        let dir = std::env::temp_dir().join(format!("vault-srv-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let seed = br#"{"kiloApiKey":"synthetic-kilo","tunnelToken":"synthetic-tunnel","localUpstreams":[{"name":"lab","baseUrl":"http://127.0.0.1:9","apiKey":"synthetic-local"}]}"#;
+        std::fs::write(dir.join("config.json"), seed).expect("seed");
+        let (mut stored, _) = router_core::config_store::load_from_bytes(Some(seed));
+        let vault = router_core::vault::Vault::new([7u8; 32]);
+        router_core::config_store::apply_vault(&dir, &mut stored, &vault);
+        let config = Config {
+            data_dir: dir.clone(),
+            stored,
+            vault: vault.clone(),
+            ..Config::default()
+        };
+        // Status counts, no material.
+        let (status, text) = call(&config, "GET", "/api/vault/status", None).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert!(text.contains(r#""enabled":true"#), "{text}");
+        assert!(text.contains(r#""sealedCount":2"#), "{text}");
+        assert!(text.contains(r#""plaintextCount":0"#), "{text}");
+        assert!(!text.contains("synthetic"), "{text}");
+        // Settings + export strip plaintext, ciphertext, tunnel.
+        for uri in ["/api/settings", "/api/settings/database"] {
+            let (status, text) = call(&config, "GET", uri, None).await;
+            assert_eq!(status, StatusCode::OK, "{uri} {text}");
+            for needle in [
+                "synthetic-kilo",
+                "synthetic-local",
+                "synthetic-tunnel",
+                "Ciphertext",
+                "WrappedDek",
+                "tunnelToken",
+            ] {
+                assert!(!text.contains(needle), "{uri} leaks {needle}: {text}");
+            }
+        }
+        // Rotate to a new master; file re-wrapped, counts hold.
+        let new_key = router_core::vault::b64_encode(&[8u8; 32]);
+        let (status, text) = call(
+            &config,
+            "POST",
+            "/api/vault/rotate",
+            Some(&format!(r#"{{"masterKey":"{new_key}"}}"#)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert!(text.contains(r#""rewrapped":2"#), "{text}");
+        assert!(text.contains(r#""failures":[]"#), "{text}");
+        let persisted = std::fs::read_to_string(dir.join("config.json")).expect("file");
+        assert!(!persisted.contains("synthetic"), "{persisted}");
+        // Bad rotate key refused; disabled vault refused.
+        let (status, _) = call(
+            &config,
+            "POST",
+            "/api/vault/rotate",
+            Some(r#"{"masterKey":"bogus"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let disabled = Config {
+            data_dir: dir.clone(),
+            ..Config::default()
+        };
+        let (status, text) = call(
+            &disabled,
+            "POST",
+            "/api/vault/rotate",
+            Some(&format!(r#"{{"masterKey":"{new_key}"}}"#)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert!(text.contains("vault is disabled"), "{text}");
+        // 1b-0: unused secret writes named 501.
+        let (status, text) = call(
+            &config,
+            "PUT",
+            "/api/settings",
+            Some(r#"{"webhookSecret":"synthetic-hook"}"#),
+        )
+        .await;
+        assert_eq!(status.as_u16(), 501, "{text}");
+        assert!(text.contains("webhookSecret"), "{text}");
+        assert!(!text.contains("synthetic-hook"), "{text}");
+        // Secret override header blocked.
+        let (status, text) = call(
+            &config,
+            "PUT",
+            "/api/providers/kilocode/overrides",
+            Some(r#"{"headers":{"X-Api-Key":"synthetic"}}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        // Import sanitizes connectionState/customModels secrets.
+        let (status, text) = call(
+            &config,
+            "POST",
+            "/api/settings/database",
+            Some(
+                r#"{"connectionState":{"opencode":{"isActive":true,"apiKey":"synthetic-conn"}},"customModels":[{"providerAlias":"oc","id":"m1","type":"llm","apiKey":"synthetic-cm","name":"M"}]}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let persisted = std::fs::read_to_string(dir.join("config.json")).expect("file");
+        assert!(!persisted.contains("synthetic-conn"), "{persisted}");
+        assert!(!persisted.contains("synthetic-cm"), "{persisted}");
+        assert!(persisted.contains("isActive"), "{persisted}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

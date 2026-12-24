@@ -262,6 +262,13 @@ fn print_stored_config(config: &Config) {
         }
     );
     println!(
+        "{}",
+        router_core::config_store::vault_doctor_line(&stored.vault)
+    );
+    for error in &stored.vault.errors {
+        println!("warning:  {error}");
+    }
+    println!(
         "kilo:     key {} models {}",
         if stored.kilo_api_key.is_empty() {
             "unset"

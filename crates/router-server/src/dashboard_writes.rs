@@ -214,6 +214,32 @@ pub fn settings_write(raw: &Map<String, Value>, body: &str) -> WriteOutcome {
     updates.remove("newPassword");
     updates.remove("currentPassword");
     updates.remove("requireLogin");
+    // Secret-shaped plants never land in raw config through
+    // a settings write (mitmSudoEncrypted is protected
+    // above; these drop silently like the auth fields).
+    // kiloApiKey/localUpstreams/oidcClientSecret are the
+    // legitimate stored secrets; sealed-pair keys pass
+    // through so seal_raw_secrets refuses them by name.
+    for key in crate::dashboard_api::SECRET_KEYS {
+        if !matches!(
+            key,
+            "kiloApiKey"
+                | "localUpstreams"
+                | "oidcClientSecret"
+                | "kiloApiKeyWrappedDek"
+                | "kiloApiKeyCiphertext"
+                | "password"
+                | "tokenVersion"
+                | "mitmSudoEncrypted"
+                | "ssoLastTestOk"
+                | "webhookSecret"
+                | "tunnelToken"
+                | "tunnelCfApiToken"
+                | "tailscaleAuthKey"
+        ) {
+            updates.remove(key);
+        }
+    }
     if let Some(thinking) = updates.get_mut("providerThinking") {
         let Some(providers) = thinking.as_object_mut() else {
             return error(400, "providerThinking must be an object");
@@ -286,16 +312,39 @@ pub fn settings_write(raw: &Map<String, Value>, body: &str) -> WriteOutcome {
             return error(400, &format!("setting {key} must be a number"));
         }
     }
+    // 1b-0: webhook/tunnel/tailscale features do not exist
+    // here, so their secrets are refused by name (501)
+    // instead of stored unused; blank is the profile form's
+    // routine no-op and drops.
+    for key in [
+        "webhookSecret",
+        "tunnelToken",
+        "tunnelCfApiToken",
+        "tailscaleAuthKey",
+    ] {
+        match updates.get(key) {
+            Some(Value::String(value)) if !value.trim().is_empty() => {
+                return error(
+                    501,
+                    &format!(
+                        "setting {key} is not supported: webhook/tunnel/tailscale secrets are not stored (named gap)"
+                    ),
+                );
+            }
+            Some(_) => {
+                updates.remove(key);
+            }
+            None => {}
+        }
+    }
     // Blank secrets preserve the stored value (Go drops them
     // from the update instead of clearing).
-    for key in ["oidcClientSecret", "webhookSecret"] {
-        if updates
-            .get(key)
-            .and_then(Value::as_str)
-            .is_some_and(|v| v.trim().is_empty())
-        {
-            updates.remove(key);
-        }
+    if updates
+        .get("oidcClientSecret")
+        .and_then(Value::as_str)
+        .is_some_and(|v| v.trim().is_empty())
+    {
+        updates.remove("oidcClientSecret");
     }
     // codexPlanOrderTiers: non-array drops the key; array is
     // lowercased/trimmed/deduped, unknown tiers dropped.

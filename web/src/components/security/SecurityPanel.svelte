@@ -13,9 +13,9 @@
 
   const SCOPES = [
     { id: 'global', label: 'Global', hint: 'Applies to every request' },
-    { id: 'provider', label: 'Provider', hint: 'Stored, not resolved inbound (global + API key only)' },
-    { id: 'model', label: 'Model', hint: 'Stored, not resolved inbound (global + API key only)' },
-    { id: 'chain', label: 'Chain', hint: 'Stored, not resolved inbound (global + API key only)' },
+    { id: 'provider', label: 'Provider', hint: 'Stored, not resolved (provider/chain are dead scopes)' },
+    { id: 'model', label: 'Model', hint: 'Resolves outbound by requested model' },
+    { id: 'chain', label: 'Chain', hint: 'Stored, not resolved (provider/chain are dead scopes)' },
     { id: 'apikey', label: 'API key', hint: 'One client key' }
   ] as const
 
@@ -29,9 +29,9 @@
   const ACTIONS = [
     { id: 'allow', label: 'Allow', hint: 'Detect but never act' },
     { id: 'log_only', label: 'Log only', hint: 'Record the decision (default)' },
-    { id: 'warn', label: 'Warn', hint: 'Stored; effective action is log only' },
-    { id: 'mask', label: 'Mask', hint: 'Stored; effective action is log only (no masking yet)' },
-    { id: 'block', label: 'Block', hint: 'Stored; effective action is log only (no blocking yet)' }
+    { id: 'warn', label: 'Warn', hint: 'Audit only — request forwarded unchanged' },
+    { id: 'mask', label: 'Mask', hint: 'Replace matches with [REDACTED] inbound + outbound' },
+    { id: 'block', label: 'Block', hint: 'Reject inbound 400 / outbound non-stream 451' }
   ] as const
 
   let vault = $state<VaultStatus | null>(null)
@@ -53,7 +53,8 @@
   let isTotpBusy = $state(false)
 
   // Mirrors settings.guardrailsEnabled. Default false: the tap is
-  // opt-in (log-only), so an unwritten setting reads as off.
+  // opt-in, so an unwritten setting reads as off. Stored
+  // warn/mask/block policies enforce immediately once on.
   let guardrailsEnabled = $state(false)
   let isToggling = $state(false)
 
@@ -125,7 +126,7 @@
     return idx === -1 ? SCOPES.length : idx
   }
 
-  // The switch stops the log-only tap without deleting the policy,
+  // The switch stops inbound + outbound enforcement without deleting the policy,
   // because deleting the policy also deletes the audit trail that explains why
   // it was turned on in the first place.
   async function toggleGuardrails(next: boolean) {
@@ -134,7 +135,7 @@
     try {
       await api.updateSettings({ guardrailsEnabled: next })
       guardrailsEnabled = next
-      notice = next ? 'Guardrails logging (log-only).' : 'Guardrails paused — policies kept.'
+      notice = next ? 'Guardrails enforcing inbound + outbound non-stream (warn/mask/block).' : 'Guardrails paused — policies kept.'
     } catch (err) {
       error = err instanceof Error ? err.message : String(err)
     } finally {
@@ -526,7 +527,7 @@
       <div class="font-code text-[10px] uppercase tracking-wider text-text-subtle">Guardrails</div>
       <div class="mt-1 text-2xl font-semibold text-text-main">{policies.length}</div>
       <p class="mt-1 text-xs text-text-muted">
-        {guardrailsEnabled ? 'Policies logging (log-only)' : 'Policies paused'}
+        {guardrailsEnabled ? 'Policies enforcing in + out (non-stream)' : 'Policies paused'}
       </p>
     </div>
   </div>
@@ -664,8 +665,8 @@
       </div>
     </Card>
 
-    <!-- Guardrails (log-only) -->
-    <Card title="Guardrails" subtitle="Offline detection, log-only — never masks or blocks" padding="md" elev>
+    <!-- Guardrails (inbound + outbound non-stream enforcement) -->
+    <Card title="Guardrails" subtitle="Offline detection — inbound + outbound non-stream warn/mask/block" padding="md" elev>
       {#snippet icon()}
         <ShieldCheck size={16} />
       {/snippet}
@@ -673,7 +674,7 @@
         <Toggle
           checked={guardrailsEnabled}
           disabled={isToggling}
-          label="Enable guardrails logging"
+          label="Enable guardrails enforcement"
           onchange={toggleGuardrails}
         />
       {/snippet}
@@ -681,13 +682,15 @@
       <div class="space-y-3">
         <p class="text-sm text-text-muted">
           {guardrailsEnabled
-            ? 'Policies scan inbound requests and log findings only — requests are never masked or blocked (warn/mask/block are stored, effective action log only).'
+            ? 'Policies enforce inbound and on non-streaming responses: warn audits only, mask rewrites matches to [REDACTED], block rejects inbound with 400 before the provider and outbound with 451 (non-retryable). Stored warn/mask/block policies enforce immediately while this is on.'
             : 'Policies are kept but not scanning.'}
         </p>
         <p class="text-xs leading-relaxed text-text-subtle">
-          Inbound resolution is global → API key only; provider/model/chain policies are
-          stored but not resolved inbound. Audit rows are retained 90 days (max 10,000);
-          matched text is never logged.
+          Inbound resolution is global → API key; outbound is global → model → API key
+          (requested model). Provider/chain policies are stored but not resolved, and
+          streaming responses are not scanned. Oversize bodies forward unscanned
+          (fail-open, audited). Audit rows are
+          retained 90 days (max 10,000); matched text is never logged.
         </p>
       </div>
     </Card>
@@ -940,7 +943,7 @@
       <div>
         <h2 class="text-base font-semibold text-text-main">Guardrail policies</h2>
         <p class="mt-0.5 text-sm text-text-muted">
-          One policy per scope — inbound resolves global + API key; other scopes are stored only.
+          One policy per scope — inbound global + API key, outbound global + model + API key; provider/chain stored only.
         </p>
       </div>
       <div class="flex items-center gap-2">
