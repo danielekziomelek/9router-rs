@@ -196,7 +196,17 @@ pub fn connection_update(raw: &Map<String, Value>, id: &str, body: &str) -> Writ
             _ => false,
         };
         if bound {
-            return error(400, "Proxy pool not found");
+            let pid = pool.as_str().map_or("", str::trim);
+            let exists = raw
+                .get("proxyPools")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_object)
+                .any(|p| p.get("id").and_then(Value::as_str) == Some(pid));
+            if !exists {
+                return error(400, "Proxy pool not found");
+            }
         }
     }
     // Expiry registry validation, Go order/messages.
@@ -1680,7 +1690,7 @@ pub fn notifications_action(raw: &Map<String, Value>, body: &str, now_ms: i64) -
 /// `GET /api/proxy-pools[?includeUsage=true]`: empty shape.
 #[must_use]
 pub fn proxy_pools_view() -> Value {
-    json!({ "proxyPools": [] })
+    crate::proxy::proxy_pools_view(&Map::new())
 }
 
 /// `GET /api/jailbreak/models/catalog`: sorted routable ids
@@ -2595,7 +2605,7 @@ pub fn apply_stub_op(
     now_ms: i64,
 ) -> Option<WriteOutcome> {
     let outcome = match op {
-        "connection_update" => connection_update(raw, id, body),
+        "connection_update" => crate::proxy::connection_update_with_pools(raw, id, body),
         "connection_reorder" => connection_reorder(raw, id, body),
         "connection_create" | "connection_delete" | "provider_validate" => gap(CUSTOM_GAP),
         "node_availability" => node_availability(body),
